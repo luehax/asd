@@ -1,7 +1,7 @@
 name: DonutEconomy
 version: 1.0.0
 main: com.yourserver.economy.EconomyPlugin
-api-version: '1.21'
+api-version: '26.2'
 description: Economy core for a survival SMP - balances, pay, baltop, sell.
 
 commands:
