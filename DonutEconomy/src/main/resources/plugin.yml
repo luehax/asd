@@ -1,0 +1,43 @@
+name: DonutEconomy
+version: 1.0.0
+main: com.yourserver.economy.EconomyPlugin
+api-version: '1.21'
+description: Economy core for a survival SMP - balances, pay, baltop, sell.
+
+commands:
+  balance:
+    description: Check your balance or another player's
+    aliases: [bal, money]
+    usage: /balance [player]
+  pay:
+    description: Send money to a player
+    usage: /pay <player> <amount>
+  baltop:
+    description: Show the richest players
+    usage: /baltop
+  sell:
+    description: Sell items for money
+    usage: /sell <hand|all>
+  worth:
+    description: See what the item in your hand sells for
+    usage: /worth
+  eco:
+    description: Admin economy commands
+    usage: /eco <give|take|set> <player> <amount>
+    permission: donuteconomy.admin
+
+  ah:
+    description: Open the auction house or manage your listings
+    aliases: [auction]
+    usage: /ah [sell <price>|mine|cancel <id>]
+  shop:
+    description: Open the server shop
+    usage: /shop
+  sidebar:
+    description: Toggle the money sidebar
+    usage: /sidebar
+
+permissions:
+  donuteconomy.admin:
+    description: Use /eco
+    default: op

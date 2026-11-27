@@ -1,0 +1,49 @@
+# Money new players start with
+starting-balance: 100
+
+# Price paid PER ITEM when a player uses /sell. Add any material name you want.
+# Material names: https://jd.papermc.io/paper/1.21.8/org/bukkit/Material.html
+sell-prices:
+  WHEAT: 2
+  CARROT: 2
+  POTATO: 2
+  COAL: 5
+  COPPER_INGOT: 6
+  IRON_INGOT: 15
+  GOLD_INGOT: 25
+  REDSTONE: 4
+  LAPIS_LAZULI: 6
+  DIAMOND: 120
+  EMERALD: 80
+  NETHERITE_SCRAP: 300
+  BONE: 3
+  GUNPOWDER: 8
+  ENDER_PEARL: 30
+  BLAZE_ROD: 25
+
+# Sidebar text
+server-name: "MY SMP"
+sidebar-footer: "play.yourserver.net"
+
+# Auction house
+auction:
+  max-listings: 10
+  tax-percent: 5.0   # taken from the seller's payout on every sale (a money sink)
+
+# Items sold in /shop. Price is per item. Add or remove any material you want.
+shop-prices:
+  BREAD: 10
+  COOKED_BEEF: 15
+  OAK_LOG: 8
+  COBBLESTONE: 3
+  TORCH: 2
+  IRON_INGOT: 60
+  GOLD_INGOT: 100
+  DIAMOND: 500
+  ENDER_PEARL: 150
+  OBSIDIAN: 80
+  TNT: 120
+  ARROW: 5
+  GOLDEN_APPLE: 400
+  EXPERIENCE_BOTTLE: 60
+  ELYTRA: 50000
