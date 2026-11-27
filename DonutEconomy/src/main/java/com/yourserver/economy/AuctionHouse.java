@@ -1,8 +1,10 @@
 package com.yourserver.economy;
 
+import io.papermc.paper.event.player.AsyncChatEvent;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextDecoration;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.configuration.ConfigurationSection;
@@ -25,7 +27,9 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class AuctionHouse implements Listener {
 
@@ -49,11 +53,13 @@ public class AuctionHouse implements Listener {
 
     private static final class AhHolder implements InventoryHolder {
         final int page;
+        final boolean mine;
         final Map<Integer, Integer> slotToId = new HashMap<>();
         Inventory inv;
 
-        AhHolder(int page) {
+        AhHolder(int page, boolean mine) {
             this.page = page;
+            this.mine = mine;
         }
 
         @Override
@@ -66,6 +72,7 @@ public class AuctionHouse implements Listener {
     private final Map<Integer, Listing> listings = new LinkedHashMap<>();
     private final File file;
     private int nextId = 1;
+    private final Set<UUID> pendingSell = ConcurrentHashMap.newKeySet();
 
     public AuctionHouse(EconomyPlugin plugin) {
         this.plugin = plugin;
@@ -197,14 +204,21 @@ public class AuctionHouse implements Listener {
     // ---------- GUI ----------
 
     public void open(Player p, int page) {
-        List<Listing> all = new ArrayList<>(listings.values());
+        open(p, page, false);
+    }
+
+    public void open(Player p, int page, boolean mine) {
+        List<Listing> all = new ArrayList<>();
+        for (Listing l : listings.values()) {
+            if (!mine || l.seller.equals(p.getUniqueId())) all.add(l);
+        }
         all.sort(Comparator.comparingInt((Listing l) -> l.id).reversed());
         int pages = Math.max(1, (int) Math.ceil(all.size() / (double) PAGE_SIZE));
         page = Math.max(0, Math.min(page, pages - 1));
 
-        AhHolder holder = new AhHolder(page);
+        AhHolder holder = new AhHolder(page, mine);
         Inventory inv = Bukkit.createInventory(holder, 54,
-                Component.text("Auction House - Page " + (page + 1) + "/" + pages));
+                Component.text((mine ? "Your Listings" : "Auction House") + " - Page " + (page + 1) + "/" + pages));
         holder.inv = inv;
 
         int start = page * PAGE_SIZE;
@@ -217,8 +231,9 @@ public class AuctionHouse implements Listener {
             lore.add(line("Price: ", EconomyPlugin.format(l.price), NamedTextColor.GREEN));
             lore.add(line("Seller: ", l.sellerName, NamedTextColor.WHITE));
             lore.add(line("ID: ", String.valueOf(l.id), NamedTextColor.DARK_GRAY));
-            lore.add(Component.text("Click to buy", NamedTextColor.YELLOW)
-                    .decoration(TextDecoration.ITALIC, false));
+            boolean own = l.seller.equals(p.getUniqueId());
+            lore.add(Component.text(own ? "Your listing - click to remove" : "Click to buy",
+                    own ? NamedTextColor.RED : NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false));
             meta.lore(lore);
             display.setItemMeta(meta);
             inv.setItem(i, display);
@@ -232,6 +247,10 @@ public class AuctionHouse implements Listener {
         inv.setItem(49, named(Material.GOLD_INGOT,
                 "Balance: " + EconomyPlugin.format(plugin.getBalance(p.getUniqueId())), NamedTextColor.GOLD));
 
+        inv.setItem(47, named(mine ? Material.BARREL : Material.CHEST,
+                mine ? "Back to all listings" : "Your listings", NamedTextColor.AQUA));
+        inv.setItem(51, named(Material.EMERALD, "Sell item in hand", NamedTextColor.GREEN));
+
         p.openInventory(inv);
     }
 
@@ -244,17 +263,27 @@ public class AuctionHouse implements Listener {
 
         int slot = e.getRawSlot();
         if (slot == 45 && h.page > 0) {
-            Bukkit.getScheduler().runTask(plugin, () -> open(p, h.page - 1));
+            Bukkit.getScheduler().runTask(plugin, () -> open(p, h.page - 1, h.mine));
             return;
         }
         if (slot == 53) {
-            Bukkit.getScheduler().runTask(plugin, () -> open(p, h.page + 1));
+            Bukkit.getScheduler().runTask(plugin, () -> open(p, h.page + 1, h.mine));
+            return;
+        }
+        if (slot == 47) {
+            Bukkit.getScheduler().runTask(plugin, () -> open(p, 0, !h.mine));
+            return;
+        }
+        if (slot == 51) {
+            startSell(p);
             return;
         }
         Integer id = h.slotToId.get(slot);
         if (id != null) {
-            buy(p, id);
-            Bukkit.getScheduler().runTask(plugin, () -> open(p, h.page));
+            Listing clicked = listings.get(id);
+            if (clicked != null && clicked.seller.equals(p.getUniqueId())) removeOwn(p, id);
+            else buy(p, id);
+            Bukkit.getScheduler().runTask(plugin, () -> open(p, h.page, h.mine));
         }
     }
 
@@ -292,6 +321,58 @@ public class AuctionHouse implements Listener {
             seller.sendMessage(plugin.msg(p.getName() + " bought your " + l.item.getType().name()
                     + ". You received " + EconomyPlugin.format(payout) + " after " + tax + "% tax."));
         }
+    }
+
+    // ---------- own listings / chat price input / market data ----------
+
+    private void removeOwn(Player p, int id) {
+        Listing l = listings.remove(id);
+        if (l == null) return;
+        giveItem(p, l.item);
+        save();
+        p.sendMessage(plugin.msg("Listing " + id + " removed and the item returned to you."));
+    }
+
+    private void startSell(Player p) {
+        ItemStack hand = p.getInventory().getItemInMainHand();
+        if (hand.getType().isAir()) {
+            p.sendMessage(plugin.msg("Hold the item you want to sell first, then click Sell item again."));
+            return;
+        }
+        double unit = plugin.getPrices().sellUnit(hand);
+        pendingSell.add(p.getUniqueId());
+        String hint = unit > 0 ? " Server value: " + EconomyPlugin.formatDecimal(unit * hand.getAmount()) + "." : "";
+        p.sendMessage(plugin.msg("Type your price for " + hand.getAmount() + "x " + hand.getType().name()
+                + " in chat (like 5k or 2.5m), or type cancel." + hint));
+        Bukkit.getScheduler().runTask(plugin, p::closeInventory);
+    }
+
+    @EventHandler
+    public void onChat(AsyncChatEvent e) {
+        Player p = e.getPlayer();
+        if (!pendingSell.contains(p.getUniqueId())) return;
+        e.setCancelled(true);
+        pendingSell.remove(p.getUniqueId());
+        String text = PlainTextComponentSerializer.plainText().serialize(e.message()).trim();
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            if (text.equalsIgnoreCase("cancel")) {
+                p.sendMessage(plugin.msg("Listing cancelled."));
+                return;
+            }
+            sell(p, new String[]{"sell", text});
+        });
+    }
+
+    /** Middle price per item of plain (unenchanted, unnamed) listings of this type, or null if none. */
+    public Double medianUnitPrice(Material m) {
+        List<Double> unitPrices = new ArrayList<>();
+        for (Listing l : listings.values()) {
+            if (l.item.getType() != m || l.item.hasItemMeta()) continue;
+            unitPrices.add(l.price / (double) l.item.getAmount());
+        }
+        if (unitPrices.isEmpty()) return null;
+        unitPrices.sort(Double::compare);
+        return unitPrices.get(unitPrices.size() / 2);
     }
 
     // ---------- helpers ----------

@@ -1,34 +1,34 @@
 # Money new players start with
 starting-balance: 100
 
-# Price paid PER ITEM when a player uses /sell. Add any material name you want.
-# Material names: https://jd.papermc.io/paper/1.21.8/org/bukkit/Material.html
-sell-prices:
-  WHEAT: 2
-  CARROT: 2
-  POTATO: 2
-  COAL: 5
-  COPPER_INGOT: 6
-  IRON_INGOT: 15
-  GOLD_INGOT: 25
-  REDSTONE: 4
-  LAPIS_LAZULI: 6
-  DIAMOND: 120
-  EMERALD: 80
-  NETHERITE_SCRAP: 300
-  BONE: 3
-  GUNPOWDER: 8
-  ENDER_PEARL: 30
-  BLAZE_ROD: 25
+# Chat prefix shown before plugin messages
+chat-prefix: "[StrudSMP]"
 
 # Sidebar text
-server-name: "MY SMP"
+server-name: "STRUDSMP"
 sidebar-footer: "play.yourserver.net"
 
 # Auction house
 auction:
   max-listings: 10
   tax-percent: 5.0   # taken from the seller's payout on every sale (a money sink)
+
+# /sell menu
+# Every item in the game already has a built-in value. When items of that type are listed
+# on the auction house, the sell price follows the AH market, kept inside a safe band
+# around the item's real value so nobody can inflate prices with fake listings.
+sell:
+  payout-percent: 100   # 100 = pay the full value, 50 = pay half (turn down to fight inflation)
+  ah-ratio: 0.6         # server pays this share of the typical AH unit price
+  ah-min-factor: 0.5    # never below 50% of the item's value
+  ah-max-factor: 2.0    # never above 200% of the item's value
+
+# Optional: override the value of any item (price per ONE item). Everything not listed
+# here is priced automatically. Material names: https://jd.papermc.io/paper/
+prices:
+  DIAMOND: 120
+  NETHERITE_INGOT: 1400
+  ELYTRA: 25000
 
 # Items sold in /shop. Price is per item. Add or remove any material you want.
 shop-prices:

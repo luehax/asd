@@ -36,6 +36,8 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
     private ShopGui shop;
     private SidebarManager sidebar;
     private DonationEffects donations;
+    private PriceManager prices;
+    private SellMenu sellMenu;
 
     @Override
     public void onEnable() {
@@ -49,13 +51,16 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
             getCommand(name).setTabCompleter(this);
         }
         getServer().getPluginManager().registerEvents(this, this);
+        prices = new PriceManager(this);
         auctions = new AuctionHouse(this);
         shop = new ShopGui(this);
         sidebar = new SidebarManager(this);
         donations = new DonationEffects(this);
+        sellMenu = new SellMenu(this);
         getServer().getPluginManager().registerEvents(auctions, this);
         getServer().getPluginManager().registerEvents(shop, this);
         getServer().getPluginManager().registerEvents(sidebar, this);
+        getServer().getPluginManager().registerEvents(sellMenu, this);
         sidebar.start();
 
         // Autosave every 5 minutes
@@ -66,6 +71,7 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
     public void onDisable() {
         save();
         if (auctions != null) auctions.save();
+        if (sidebar != null) sidebar.shutdown();
     }
 
     // ---------- storage ----------
@@ -124,8 +130,16 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
 
     // ---------- helpers ----------
 
+    public AuctionHouse getAuctions() {
+        return auctions;
+    }
+
+    public PriceManager getPrices() {
+        return prices;
+    }
+
     public String msg(String text) {
-        return ChatColor.GOLD + "[Economy] " + ChatColor.YELLOW + text;
+        return ChatColor.GOLD + getConfig().getString("chat-prefix", "[StrudSMP]") + " " + ChatColor.YELLOW + text;
     }
 
     /** Formats 1500 -> $1.5K, 2000000 -> $2M, 1000000000 -> $1B */
@@ -134,6 +148,12 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
         if (amount >= 1_000_000L) return "$" + trim(amount / 1_000_000.0) + "M";
         if (amount >= 1_000L) return "$" + trim(amount / 1_000.0) + "K";
         return "$" + amount;
+    }
+
+    /** Like format(), but keeps cents for small numbers (0.5 -> $0.5, 1500.7 -> $1.5K). */
+    public static String formatDecimal(double d) {
+        if (d >= 100) return format(Math.round(d));
+        return "$" + trim(d);
     }
 
     private static String trim(double d) {
@@ -158,10 +178,6 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
         }
     }
 
-    private long priceOf(Material material) {
-        return getConfig().getLong("sell-prices." + material.name(), 0);
-    }
-
     // ---------- commands ----------
 
     @Override
@@ -170,7 +186,17 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
             case "balance" -> handleBalance(sender, args);
             case "pay" -> handlePay(sender, args);
             case "baltop" -> handleBaltop(sender);
-            case "sell" -> handleSell(sender, args);
+            case "sell" -> {
+                if (!(sender instanceof Player sp)) {
+                    sender.sendMessage("Players only.");
+                } else if (args.length == 0) {
+                    sellMenu.open(sp);
+                } else if (args[0].equalsIgnoreCase("hand")) {
+                    sellMenu.quickSell(sp);
+                } else {
+                    sp.sendMessage(msg("Usage: /sell (opens the sell menu) or /sell hand"));
+                }
+            }
             case "worth" -> handleWorth(sender);
             case "eco" -> handleEco(sender, args);
             case "ah" -> {
@@ -261,57 +287,21 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
             return;
         }
         ItemStack hand = p.getInventory().getItemInMainHand();
-        long price = priceOf(hand.getType());
-        if (hand.getType() == Material.AIR || price <= 0) {
+        if (hand.getType().isAir()) {
+            p.sendMessage(msg("Hold an item to see what it's worth."));
+            return;
+        }
+        double unit = prices.sellUnit(hand);
+        if (unit <= 0) {
             p.sendMessage(msg("That item can't be sold."));
             return;
         }
-        p.sendMessage(msg(hand.getType().name() + " sells for " + ChatColor.GREEN + format(price)
-                + ChatColor.YELLOW + " each (stack of " + hand.getAmount() + " = "
-                + ChatColor.GREEN + format(price * hand.getAmount()) + ChatColor.YELLOW + ")."));
-    }
-
-    private void handleSell(CommandSender sender, String[] args) {
-        if (!(sender instanceof Player p)) {
-            sender.sendMessage("Players only.");
-            return;
-        }
-        if (args.length != 1 || !(args[0].equalsIgnoreCase("hand") || args[0].equalsIgnoreCase("all"))) {
-            p.sendMessage(msg("Usage: /sell <hand|all>"));
-            return;
-        }
-        PlayerInventory inv = p.getInventory();
-        long total = 0;
-
-        if (args[0].equalsIgnoreCase("hand")) {
-            ItemStack hand = inv.getItemInMainHand();
-            long price = priceOf(hand.getType());
-            if (hand.getType() == Material.AIR || price <= 0) {
-                p.sendMessage(msg("That item can't be sold."));
-                return;
-            }
-            total = price * hand.getAmount();
-            inv.setItemInMainHand(null);
-        } else {
-            ItemStack[] contents = inv.getStorageContents();
-            for (int i = 0; i < contents.length; i++) {
-                ItemStack item = contents[i];
-                if (item == null || item.getType() == Material.AIR) continue;
-                long price = priceOf(item.getType());
-                if (price <= 0) continue;
-                total += price * item.getAmount();
-                contents[i] = null;
-            }
-            inv.setStorageContents(contents);
-        }
-
-        if (total <= 0) {
-            p.sendMessage(msg("Nothing sellable found."));
-            return;
-        }
-        deposit(p.getUniqueId(), total);
-        p.sendMessage(msg("Sold for " + ChatColor.GREEN + format(total)
-                + ChatColor.YELLOW + ". New balance: " + ChatColor.GREEN + format(getBalance(p.getUniqueId()))));
+        String line = hand.getType().name() + " sells for " + ChatColor.GREEN + formatDecimal(unit)
+                + ChatColor.YELLOW + " each (" + hand.getAmount() + " = " + ChatColor.GREEN
+                + format((long) Math.floor(unit * hand.getAmount())) + ChatColor.YELLOW + ")";
+        Double ah = auctions.medianUnitPrice(hand.getType());
+        if (ah != null) line += ". Typical AH price: " + ChatColor.GREEN + formatDecimal(ah) + ChatColor.YELLOW;
+        p.sendMessage(msg(line));
     }
 
     private void handleEco(CommandSender sender, String[] args) {
@@ -351,7 +341,7 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
         String name = cmd.getName().toLowerCase(Locale.ROOT);
         List<String> out = new ArrayList<>();
         if (name.equals("sell") && args.length == 1) {
-            out.addAll(List.of("hand", "all"));
+            out.add("hand");
         } else if (name.equals("ah") && args.length == 1) {
             out.addAll(List.of("sell", "cancel", "mine"));
         } else if (name.equals("eco") && args.length == 1) {
