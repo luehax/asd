@@ -344,7 +344,7 @@ public class AuctionHouse implements Listener {
         String hint = unit > 0 ? " Server value: " + EconomyPlugin.formatDecimal(unit * hand.getAmount()) + "." : "";
         p.sendMessage(plugin.msg("Type your price for " + hand.getAmount() + "x " + hand.getType().name()
                 + " in chat (like 5k or 2.5m), or type cancel." + hint));
-        Bukkit.getScheduler().runTask(plugin, p::closeInventory);
+        Bukkit.getScheduler().runTask(plugin, () -> p.closeInventory());
     }
 
     @EventHandler

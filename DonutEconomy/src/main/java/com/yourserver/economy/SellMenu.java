@@ -135,7 +135,7 @@ public class SellMenu implements Listener {
         if (raw >= TOP && raw < 54) {
             e.setCancelled(true);
             if (raw == CONFIRM) confirm(p, h);
-            else if (raw == CANCEL) Bukkit.getScheduler().runTask(plugin, p::closeInventory);
+            else if (raw == CANCEL) Bukkit.getScheduler().runTask(plugin, () -> p.closeInventory());
             return;
         }
         if (e.getAction() == InventoryAction.COLLECT_TO_CURSOR) {
@@ -196,7 +196,7 @@ public class SellMenu implements Listener {
                 + ChatColor.YELLOW + ". New balance: " + ChatColor.GREEN
                 + EconomyPlugin.format(plugin.getBalance(p.getUniqueId()))));
         refresh(h.inv);
-        Bukkit.getScheduler().runTask(plugin, p::closeInventory);
+        Bukkit.getScheduler().runTask(plugin, () -> p.closeInventory());
     }
 
     /** /sell hand */
