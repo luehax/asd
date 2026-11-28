@@ -11,26 +11,45 @@ sidebar-footer: "play.yourserver.net"
 # Auction house
 auction:
   max-listings: 10
-  tax-percent: 5.0   # taken from the seller's payout on every sale (a money sink)
+  sale-tax-percent: 0.0   # 0 = no tax. Anything above 0 is taken from the seller's payout.
+
+# Shop: items without a price under shop-prices cost (item value x buy-markup).
+shop:
+  buy-markup: 1.5
+
+# Inflation: when an item sells on the auction house for MORE than the shop price,
+# that item's price (shop AND sell) rises a little. It never goes down on its own.
+inflation:
+  enabled: true
+  rate: 0.1               # how fast prices follow the AH (0.1 = 10% of the gap per sale)
+  max-multiplier: 5.0     # no item can ever cost more than 5x its normal price
+  max-ratio-per-sale: 2.0 # one huge sale can only count as 2x the shop price
 
 # /sell menu
-# Every item in the game already has a built-in value. When items of that type are listed
-# on the auction house, the sell price follows the AH market, kept inside a safe band
-# around the item's real value so nobody can inflate prices with fake listings.
 sell:
-  payout-percent: 100   # 100 = pay the full value, 50 = pay half (turn down to fight inflation)
-  ah-ratio: 0.6         # server pays this share of the typical AH unit price
-  ah-min-factor: 0.5    # never below 50% of the item's value
-  ah-max-factor: 2.0    # never above 200% of the item's value
+  payout-percent: 100
+  ah-ratio: 0.6
+  ah-min-factor: 0.5
+  ah-max-factor: 2.0
 
-# Optional: override the value of any item (price per ONE item). Everything not listed
-# here is priced automatically. Material names: https://jd.papermc.io/paper/
+# Buy orders
+orders:
+  max-amount: 100000
+  max-per-player: 10
+
+# Price of ONE level of an enchantment in the shop. Anything not listed uses a built-in value.
+enchant-prices:
+  mending: 3000
+
+# Optional: override the value of any item (price per ONE item).
 prices:
   DIAMOND: 120
   NETHERITE_INGOT: 1400
   ELYTRA: 25000
 
-# Items sold in /shop. Price is per item. Add or remove any material you want.
+# First-run shop contents. After the first start the shop is edited IN-GAME
+# (admins click an empty slot) and saved in shop.yml, so changes here do nothing.
+# Price here overrides the automatic shop price for that item.
 shop-prices:
   BREAD: 10
   COOKED_BEEF: 15

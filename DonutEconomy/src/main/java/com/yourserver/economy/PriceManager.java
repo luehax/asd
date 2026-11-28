@@ -2,6 +2,8 @@ package com.yourserver.economy;
 
 import org.bukkit.Material;
 import org.bukkit.block.Container;
+import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.BlockStateMeta;
 import org.bukkit.inventory.meta.BundleMeta;
@@ -9,6 +11,8 @@ import org.bukkit.inventory.meta.Damageable;
 import org.bukkit.inventory.meta.EnchantmentStorageMeta;
 import org.bukkit.inventory.meta.ItemMeta;
 
+import java.io.File;
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -143,9 +147,102 @@ public class PriceManager {
 
     private final EconomyPlugin plugin;
     private final Map<Material, Double> cache = new ConcurrentHashMap<>();
+    private final Map<Material, Double> inflation = new ConcurrentHashMap<>();
+    private final File inflationFile;
 
     public PriceManager(EconomyPlugin plugin) {
         this.plugin = plugin;
+        this.inflationFile = new File(plugin.getDataFolder(), "inflation.yml");
+        if (inflationFile.exists()) {
+            YamlConfiguration yaml = YamlConfiguration.loadConfiguration(inflationFile);
+            for (String key : yaml.getKeys(false)) {
+                Material m = Material.matchMaterial(key);
+                if (m != null) inflation.put(m, yaml.getDouble(key, 1.0));
+            }
+        }
+    }
+
+    // ---------- inflation ----------
+
+    /** 1.0 = normal price. Rises when players sell on the auction house above the shop price. */
+    public double multiplier(Material m) {
+        return inflation.getOrDefault(m, 1.0);
+    }
+
+    /** Called after every auction house sale of a plain item. Only ever pushes prices UP. */
+    public synchronized void recordSale(Material m, double unitPrice) {
+        if (!plugin.getConfig().getBoolean("inflation.enabled", true)) return;
+        long ref = buyUnit(m);
+        if (ref <= 0 || unitPrice <= ref) return;
+        double ratio = Math.min(unitPrice / ref, plugin.getConfig().getDouble("inflation.max-ratio-per-sale", 2.0));
+        double rate = plugin.getConfig().getDouble("inflation.rate", 0.1);
+        double max = plugin.getConfig().getDouble("inflation.max-multiplier", 5.0);
+        double old = multiplier(m);
+        inflation.put(m, Math.min(max, old * (1.0 + (ratio - 1.0) * rate)));
+    }
+
+    public synchronized void saveInflation() {
+        YamlConfiguration yaml = new YamlConfiguration();
+        for (Map.Entry<Material, Double> e : inflation.entrySet()) yaml.set(e.getKey().name(), e.getValue());
+        try {
+            plugin.getDataFolder().mkdirs();
+            yaml.save(inflationFile);
+        } catch (IOException ex) {
+            plugin.getLogger().severe("Could not save inflation: " + ex.getMessage());
+        }
+    }
+
+    /** What the SHOP charges for one of this item (whole dollars, includes inflation). 0 = not for sale. */
+    public long buyUnit(Material m) {
+        double base = baseValue(m);
+        if (base <= 0) return 0;
+        double v;
+        if (plugin.getConfig().contains("shop-prices." + m.name())) {
+            v = plugin.getConfig().getDouble("shop-prices." + m.name());
+        } else {
+            v = base * plugin.getConfig().getDouble("shop.buy-markup", 1.5);
+        }
+        return Math.max(1, (long) Math.ceil(v * multiplier(m)));
+    }
+
+    // ---------- shulker boxes and other containers ----------
+
+    /** The contents of a shulker box (or other container item) if it holds anything, else null. */
+    public ItemStack[] containerContents(ItemStack item) {
+        if (item == null || !item.hasItemMeta()) return null;
+        ItemMeta meta = item.getItemMeta();
+        if (meta instanceof BlockStateMeta bs && bs.hasBlockState()
+                && bs.getBlockState() instanceof Container c && !c.getInventory().isEmpty()) {
+            return c.getInventory().getContents();
+        }
+        return null;
+    }
+
+    /** Total sell value of everything sellable inside a container item. */
+    public double containerValue(ItemStack item) {
+        ItemStack[] contents = containerContents(item);
+        if (contents == null) return 0;
+        double total = 0;
+        for (ItemStack it : contents) {
+            if (it == null || it.getType().isAir()) continue;
+            total += sellValue(it);
+        }
+        return total;
+    }
+
+    /** Removes everything sellable from inside a container item (the box itself stays). */
+    public void emptySellable(ItemStack item) {
+        if (item == null || !item.hasItemMeta()) return;
+        ItemMeta meta = item.getItemMeta();
+        if (meta instanceof BlockStateMeta bs && bs.hasBlockState() && bs.getBlockState() instanceof Container c) {
+            Inventory ci = c.getInventory();
+            for (int i = 0; i < ci.getSize(); i++) {
+                ItemStack in = ci.getItem(i);
+                if (in != null && !in.getType().isAir() && sellValue(in) > 0) ci.setItem(i, null);
+            }
+            bs.setBlockState(c);
+            item.setItemMeta(bs);
+        }
     }
 
     // ---------- public API ----------
@@ -166,7 +263,8 @@ public class PriceManager {
         ItemMeta meta = item.hasItemMeta() ? item.getItemMeta() : null;
         if (meta != null && holdsContents(meta)) return 0;
 
-        double value = base * plugin.getConfig().getDouble("sell.payout-percent", 100.0) / 100.0;
+        double value = base * plugin.getConfig().getDouble("sell.payout-percent", 100.0) / 100.0
+                * multiplier(item.getType());
 
         // Follow the auction house market, but keep it inside a safe band around the item's real value
         if (meta == null) {

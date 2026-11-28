@@ -38,6 +38,8 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
     private DonationEffects donations;
     private PriceManager prices;
     private SellMenu sellMenu;
+    private OrderBook orders;
+    private PriceHud hud;
 
     @Override
     public void onEnable() {
@@ -46,7 +48,7 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
         dataFile = new File(getDataFolder(), "balances.yml");
         load();
 
-        for (String name : List.of("balance", "pay", "baltop", "sell", "worth", "eco", "ah", "shop", "sidebar")) {
+        for (String name : List.of("balance", "pay", "baltop", "sell", "worth", "eco", "ah", "shop", "sidebar", "orders")) {
             getCommand(name).setExecutor(this);
             getCommand(name).setTabCompleter(this);
         }
@@ -57,10 +59,14 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
         sidebar = new SidebarManager(this);
         donations = new DonationEffects(this);
         sellMenu = new SellMenu(this);
+        orders = new OrderBook(this);
+        hud = new PriceHud(this);
         getServer().getPluginManager().registerEvents(auctions, this);
         getServer().getPluginManager().registerEvents(shop, this);
         getServer().getPluginManager().registerEvents(sidebar, this);
         getServer().getPluginManager().registerEvents(sellMenu, this);
+        getServer().getPluginManager().registerEvents(orders, this);
+        getServer().getPluginManager().registerEvents(hud, this);
         sidebar.start();
 
         // Autosave every 5 minutes
@@ -88,6 +94,7 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
     }
 
     private synchronized void save() {
+        if (prices != null) prices.saveInflation();
         YamlConfiguration yaml = new YamlConfiguration();
         for (Map.Entry<UUID, Long> e : balances.entrySet()) {
             yaml.set(e.getKey().toString(), e.getValue());
@@ -205,6 +212,10 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
             }
             case "shop" -> {
                 if (sender instanceof Player p) shop.open(p, 0);
+                else sender.sendMessage("Players only.");
+            }
+            case "orders" -> {
+                if (sender instanceof Player op) orders.handleCommand(op, args);
                 else sender.sendMessage("Players only.");
             }
             case "sidebar" -> {
@@ -342,6 +353,8 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
         List<String> out = new ArrayList<>();
         if (name.equals("sell") && args.length == 1) {
             out.add("hand");
+        } else if (name.equals("orders")) {
+            out.addAll(orders.tab(args));
         } else if (name.equals("ah") && args.length == 1) {
             out.addAll(List.of("sell", "cancel", "mine"));
         } else if (name.equals("eco") && args.length == 1) {

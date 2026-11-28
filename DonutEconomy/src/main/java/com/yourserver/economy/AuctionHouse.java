@@ -308,18 +308,21 @@ public class AuctionHouse implements Listener {
         }
         listings.remove(id);
 
-        double tax = plugin.getConfig().getDouble("auction.tax-percent", 5.0);
+        double tax = plugin.getConfig().getDouble("auction.sale-tax-percent", 0.0);
         long payout = l.price - (long) Math.floor(l.price * tax / 100.0);
         plugin.deposit(l.seller, payout);
         giveItem(p, l.item);
         save();
+        if (!l.item.hasItemMeta()) {
+            plugin.getPrices().recordSale(l.item.getType(), l.price / (double) l.item.getAmount());
+        }
 
         p.sendMessage(plugin.msg("Bought " + l.item.getAmount() + "x " + l.item.getType().name()
                 + " for " + EconomyPlugin.format(l.price) + "."));
         Player seller = Bukkit.getPlayer(l.seller);
         if (seller != null) {
             seller.sendMessage(plugin.msg(p.getName() + " bought your " + l.item.getType().name()
-                    + ". You received " + EconomyPlugin.format(payout) + " after " + tax + "% tax."));
+                    + ". You received " + EconomyPlugin.format(payout) + (tax > 0 ? " after " + tax + "% tax." : ".")));
         }
     }
 

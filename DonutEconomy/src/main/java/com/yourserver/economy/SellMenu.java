@@ -62,7 +62,14 @@ public class SellMenu implements Listener {
 
     // ---------- live total ----------
 
+    private void add(Map<Material, double[]> agg, Material m, int amount, double value) {
+        double[] a = agg.computeIfAbsent(m, k -> new double[2]);
+        a[0] += amount;
+        a[1] += value;
+    }
+
     private void refresh(Inventory inv) {
+        PriceManager pm = plugin.getPrices();
         double total = 0;
         int stuck = 0;
         Map<Material, double[]> agg = new LinkedHashMap<>();
@@ -70,12 +77,24 @@ public class SellMenu implements Listener {
         for (int i = 0; i < TOP; i++) {
             ItemStack it = inv.getItem(i);
             if (it == null || it.getType().isAir()) continue;
-            double v = plugin.getPrices().sellValue(it);
+
+            ItemStack[] inside = pm.containerContents(it);
+            if (inside != null) {
+                // shulker box: its contents are sold, the box comes back to the player
+                for (ItemStack in : inside) {
+                    if (in == null || in.getType().isAir()) continue;
+                    double v = pm.sellValue(in);
+                    if (v > 0) {
+                        total += v;
+                        add(agg, in.getType(), in.getAmount(), v);
+                    }
+                }
+                continue;
+            }
+            double v = pm.sellValue(it);
             if (v > 0) {
                 total += v;
-                double[] a = agg.computeIfAbsent(it.getType(), k -> new double[2]);
-                a[0] += it.getAmount();
-                a[1] += v;
+                add(agg, it.getType(), it.getAmount(), v);
             } else {
                 stuck++;
             }
@@ -83,10 +102,11 @@ public class SellMenu implements Listener {
 
         long payout = (long) Math.floor(total);
 
-        // info book: shows how the total was worked out
         List<Component> infoLore = new ArrayList<>();
         infoLore.add(grayLine("Prices follow each item's value and the"));
         infoLore.add(grayLine("Auction House market. Damaged items pay less."));
+        infoLore.add(grayLine("Shulker boxes: the items inside are sold"));
+        infoLore.add(grayLine("and the box comes back to you."));
         infoLore.add(Component.empty());
         int shown = 0;
         for (Map.Entry<Material, double[]> e : agg.entrySet()) {
@@ -105,7 +125,6 @@ public class SellMenu implements Listener {
         info.setItemMeta(im);
         inv.setItem(INFO, info);
 
-        // confirm button
         boolean ok = payout >= 1;
         ItemStack btn = new ItemStack(ok ? Material.EMERALD_BLOCK : Material.GRAY_CONCRETE);
         ItemMeta bm = btn.getItemMeta();
@@ -134,8 +153,11 @@ public class SellMenu implements Listener {
         int raw = e.getRawSlot();
         if (raw >= TOP && raw < 54) {
             e.setCancelled(true);
-            if (raw == CONFIRM) confirm(p, h);
-            else if (raw == CANCEL) Bukkit.getScheduler().runTask(plugin, () -> p.closeInventory());
+            if (raw == CONFIRM) {
+                confirm(p, h);
+            } else if (raw == CANCEL) {
+                Bukkit.getScheduler().runTask(plugin, () -> p.closeInventory());
+            }
             return;
         }
         if (e.getAction() == InventoryAction.COLLECT_TO_CURSOR) {
@@ -173,12 +195,18 @@ public class SellMenu implements Listener {
 
     // ---------- selling ----------
 
+    private double slotValue(PriceManager pm, ItemStack it) {
+        if (pm.containerContents(it) != null) return pm.containerValue(it);
+        return pm.sellValue(it);
+    }
+
     private void confirm(Player p, SellHolder h) {
+        PriceManager pm = plugin.getPrices();
         double total = 0;
         for (int i = 0; i < TOP; i++) {
             ItemStack it = h.inv.getItem(i);
             if (it == null || it.getType().isAir()) continue;
-            total += plugin.getPrices().sellValue(it);
+            total += slotValue(pm, it);
         }
         long payout = (long) Math.floor(total);
         if (payout < 1) {
@@ -188,7 +216,13 @@ public class SellMenu implements Listener {
         for (int i = 0; i < TOP; i++) {
             ItemStack it = h.inv.getItem(i);
             if (it == null || it.getType().isAir()) continue;
-            if (plugin.getPrices().sellValue(it) > 0) h.inv.setItem(i, null);
+            if (pm.containerContents(it) != null) {
+                // empty the sellable items out of the box; the box stays in the menu and is returned on close
+                pm.emptySellable(it);
+                h.inv.setItem(i, it);
+            } else if (pm.sellValue(it) > 0) {
+                h.inv.setItem(i, null);
+            }
         }
         plugin.deposit(p.getUniqueId(), payout);
         p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 1f, 1f);
@@ -201,10 +235,28 @@ public class SellMenu implements Listener {
 
     /** /sell hand */
     public void quickSell(Player p) {
-        ItemStack hand = p.getInventory().getItemInMainHand();
-        double v = plugin.getPrices().sellValue(hand);
-        long payout = (long) Math.floor(v);
-        if (hand.getType().isAir() || payout < 1) {
+        PriceManager pm = plugin.getPrices();
+        ItemStack hand = p.getInventory().getItemInMainHand().clone();
+        if (hand.getType().isAir()) {
+            p.sendMessage(plugin.msg("Hold the item you want to sell."));
+            return;
+        }
+        if (pm.containerContents(hand) != null) {
+            long payout = (long) Math.floor(pm.containerValue(hand));
+            if (payout < 1) {
+                p.sendMessage(plugin.msg("Nothing sellable inside that."));
+                return;
+            }
+            pm.emptySellable(hand);
+            p.getInventory().setItemInMainHand(hand);
+            plugin.deposit(p.getUniqueId(), payout);
+            p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 1f, 1f);
+            p.sendMessage(plugin.msg("Sold the contents for " + ChatColor.GREEN + EconomyPlugin.format(payout)
+                    + ChatColor.YELLOW + ". The box stays with you."));
+            return;
+        }
+        long payout = (long) Math.floor(pm.sellValue(hand));
+        if (payout < 1) {
             p.sendMessage(plugin.msg("That item can't be sold."));
             return;
         }

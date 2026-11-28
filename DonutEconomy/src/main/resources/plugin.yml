@@ -36,6 +36,10 @@ commands:
   sidebar:
     description: Toggle the money sidebar
     usage: /sidebar
+  orders:
+    description: Place and fill buy orders
+    aliases: [order]
+    usage: /orders [create <item> <amount> <price each>|mine|cancel <id>]
 
 permissions:
   donuteconomy.admin:
