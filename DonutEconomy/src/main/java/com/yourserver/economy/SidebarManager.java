@@ -5,12 +5,14 @@ import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextDecoration;
 import org.bukkit.Bukkit;
+import org.bukkit.Statistic;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.plugin.Plugin;
 import org.bukkit.scoreboard.Criteria;
 import org.bukkit.scoreboard.DisplaySlot;
 import org.bukkit.scoreboard.Objective;
@@ -19,27 +21,28 @@ import org.bukkit.scoreboard.Team;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
-/**
- * Sidebar (IGN, ping, money, playtime) and the balance shown above every player's head.
- * The head display uses a scoreboard team suffix, so it shows next to the name tag and in the tab list too.
- */
 public class SidebarManager implements Listener {
 
-    private static final int LINES = 7;
+    private static final int MAX_LINES = 10;
 
     private final EconomyPlugin plugin;
     private final Map<UUID, Scoreboard> boards = new HashMap<>();
     private final Set<UUID> hidden = new HashSet<>();
-    private final Map<UUID, Long> totals = new ConcurrentHashMap<>(); // seconds from finished sessions
-    private final Map<UUID, Long> joined = new ConcurrentHashMap<>(); // join time in millis
+    private final Map<UUID, Long> totals = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> joined = new ConcurrentHashMap<>();
     private final File file;
+
+    private YamlConfiguration cachedCoreData = new YamlConfiguration();
+    private long lastCoreReadMs = 0L;
 
     public SidebarManager(EconomyPlugin plugin) {
         this.plugin = plugin;
@@ -54,8 +57,6 @@ public class SidebarManager implements Listener {
             }
         }
     }
-
-    // ---------- lifecycle ----------
 
     public void start() {
         for (Player p : Bukkit.getOnlinePlayers()) joined.putIfAbsent(p.getUniqueId(), System.currentTimeMillis());
@@ -89,8 +90,6 @@ public class SidebarManager implements Listener {
         }
     }
 
-    // ---------- commands ----------
-
     public void toggle(Player p) {
         if (hidden.remove(p.getUniqueId())) {
             p.sendMessage(plugin.msg("Sidebar shown."));
@@ -100,8 +99,6 @@ public class SidebarManager implements Listener {
         }
         updateAll();
     }
-
-    // ---------- playtime ----------
 
     private String playtime(UUID id) {
         long secs = totals.getOrDefault(id, 0L);
@@ -114,27 +111,41 @@ public class SidebarManager implements Listener {
         return d + "d " + h + "h";
     }
 
-    // ---------- scoreboard ----------
+    private void refreshCoreDataIfNeeded() {
+        long now = System.currentTimeMillis();
+        if (now - lastCoreReadMs < 1000L) return;
+        lastCoreReadMs = now;
+
+        Plugin core = Bukkit.getPluginManager().getPlugin("StrudSMPCore");
+        if (core != null) {
+            File coreFile = new File(core.getDataFolder(), "playerdata.yml");
+            if (coreFile.exists()) {
+                cachedCoreData = YamlConfiguration.loadConfiguration(coreFile);
+            }
+        }
+    }
+
+    private boolean isSettingOn(UUID uuid, String key, boolean def) {
+        return cachedCoreData.getBoolean(uuid.toString() + ".booleans." + key, def);
+    }
+
+    private int getCoreInt(UUID uuid, String key) {
+        return cachedCoreData.getInt(uuid.toString() + "." + key, 0);
+    }
 
     private Scoreboard create() {
         Scoreboard b = Bukkit.getScoreboardManager().getNewScoreboard();
-        String title = plugin.getConfig().getString("server-name", "STRUDSMP");
+        String title = plugin.getConfig().getString("server-name", "STRUD SMP");
         Objective o = b.registerNewObjective("eco", Criteria.DUMMY,
                 Component.text(title, NamedTextColor.GOLD, TextDecoration.BOLD));
         o.numberFormat(NumberFormat.blank());
         o.setDisplaySlot(DisplaySlot.SIDEBAR);
-        for (int i = 0; i < LINES; i++) {
+        for (int i = 0; i < MAX_LINES; i++) {
             String entry = "\u00a7" + i;
             Team t = b.registerNewTeam("l" + i);
             t.addEntry(entry);
-            o.getScore(entry).setScore(LINES - i);
         }
         return b;
-    }
-
-    private void set(Scoreboard b, int line, Component text) {
-        Team t = b.getTeam("l" + line);
-        if (t != null) t.prefix(text);
     }
 
     private static String teamName(UUID id) {
@@ -142,38 +153,82 @@ public class SidebarManager implements Listener {
     }
 
     private void updateAll() {
+        refreshCoreDataIfNeeded();
+
         for (Player viewer : Bukkit.getOnlinePlayers()) {
-            Scoreboard b = boards.computeIfAbsent(viewer.getUniqueId(), id -> create());
+            UUID id = viewer.getUniqueId();
+            Scoreboard b = boards.computeIfAbsent(id, k -> create());
             if (viewer.getScoreboard() != b) viewer.setScoreboard(b);
 
-            if (hidden.contains(viewer.getUniqueId())) {
+            boolean sbEnabled = isSettingOn(id, "sb_enabled", true);
+            if (hidden.contains(id) || !sbEnabled) {
                 b.clearSlot(DisplaySlot.SIDEBAR);
             } else {
                 Objective o = b.getObjective("eco");
-                if (o != null) o.setDisplaySlot(DisplaySlot.SIDEBAR);
-                drawSidebar(viewer, b);
+                if (o != null) {
+                    o.setDisplaySlot(DisplaySlot.SIDEBAR);
+                    drawSidebar(viewer, b, o);
+                }
             }
             for (Player target : Bukkit.getOnlinePlayers()) nameTag(b, target);
         }
     }
 
-    private void drawSidebar(Player p, Scoreboard b) {
+    private void drawSidebar(Player p, Scoreboard b, Objective o) {
+        UUID id = p.getUniqueId();
         int ping = p.getPing();
         NamedTextColor pingColor = ping < 60 ? NamedTextColor.GREEN : ping < 120 ? NamedTextColor.YELLOW : NamedTextColor.RED;
 
-        set(b, 0, Component.empty());
-        set(b, 1, Component.text("IGN: ", NamedTextColor.GRAY).append(Component.text(p.getName(), NamedTextColor.WHITE)));
-        set(b, 2, Component.text("Ping: ", NamedTextColor.GRAY).append(Component.text(ping + "ms", pingColor)));
-        set(b, 3, Component.text("Money: ", NamedTextColor.GRAY)
-                .append(Component.text(EconomyPlugin.format(plugin.getBalance(p.getUniqueId())), NamedTextColor.GREEN)));
-        set(b, 4, Component.text("Playtime: ", NamedTextColor.GRAY)
-                .append(Component.text(playtime(p.getUniqueId()), NamedTextColor.WHITE)));
-        set(b, 5, Component.empty());
-        set(b, 6, Component.text(plugin.getConfig().getString("sidebar-footer", "play.yourserver.net"),
+        List<Component> lines = new ArrayList<>();
+        lines.add(Component.empty());
+        lines.add(Component.text("IGN: ", NamedTextColor.GRAY).append(Component.text(p.getName(), NamedTextColor.WHITE)));
+        lines.add(Component.text("Ping: ", NamedTextColor.GRAY).append(Component.text(ping + "ms", pingColor)));
+
+        if (isSettingOn(id, "sb_money", true)) {
+            lines.add(Component.text("Money: ", NamedTextColor.GRAY)
+                    .append(Component.text(EconomyPlugin.format(plugin.getBalance(id)), NamedTextColor.GREEN)));
+        }
+
+        if (isSettingOn(id, "sb_sins", true)) {
+            int sins = getCoreInt(id, "sins");
+            lines.add(Component.text("Sins: ", NamedTextColor.GRAY)
+                    .append(Component.text(String.valueOf(sins), NamedTextColor.LIGHT_PURPLE)));
+        }
+
+        if (isSettingOn(id, "sb_kills", true)) {
+            int kills = Math.max(getCoreInt(id, "kills"), p.getStatistic(Statistic.PLAYER_KILLS));
+            lines.add(Component.text("Kills: ", NamedTextColor.GRAY)
+                    .append(Component.text(String.valueOf(kills), NamedTextColor.RED)));
+        }
+
+        if (isSettingOn(id, "sb_deaths", true)) {
+            int deaths = Math.max(getCoreInt(id, "deaths"), p.getStatistic(Statistic.DEATHS));
+            lines.add(Component.text("Deaths: ", NamedTextColor.GRAY)
+                    .append(Component.text(String.valueOf(deaths), NamedTextColor.DARK_RED)));
+        }
+
+        if (isSettingOn(id, "sb_playtime", true)) {
+            lines.add(Component.text("Playtime: ", NamedTextColor.GRAY)
+                    .append(Component.text(playtime(id), NamedTextColor.WHITE)));
+        }
+
+        lines.add(Component.empty());
+        lines.add(Component.text(plugin.getConfig().getString("sidebar-footer", "play.strudsmp.net"),
                 NamedTextColor.YELLOW));
+
+        int total = Math.min(lines.size(), MAX_LINES);
+        for (int i = 0; i < MAX_LINES; i++) {
+            String entry = "\u00a7" + i;
+            Team t = b.getTeam("l" + i);
+            if (i < total) {
+                if (t != null) t.prefix(lines.get(i));
+                o.getScore(entry).setScore(total - i);
+            } else {
+                b.resetScores(entry);
+            }
+        }
     }
 
-    /** Puts the target's balance next to their name tag on this viewer's scoreboard. */
     private void nameTag(Scoreboard b, Player target) {
         String name = teamName(target.getUniqueId());
         Team t = b.getTeam(name);
@@ -184,8 +239,6 @@ public class SidebarManager implements Listener {
         t.suffix(Component.text(" " + EconomyPlugin.format(plugin.getBalance(target.getUniqueId())),
                 NamedTextColor.GREEN));
     }
-
-    // ---------- events ----------
 
     @EventHandler
     public void onJoin(PlayerJoinEvent e) {
