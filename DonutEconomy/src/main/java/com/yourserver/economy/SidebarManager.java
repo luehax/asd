@@ -16,6 +16,7 @@ import org.bukkit.plugin.Plugin;
 import org.bukkit.scoreboard.Criteria;
 import org.bukkit.scoreboard.DisplaySlot;
 import org.bukkit.scoreboard.Objective;
+import org.bukkit.scoreboard.Score;
 import org.bukkit.scoreboard.Scoreboard;
 import org.bukkit.scoreboard.Team;
 
@@ -153,6 +154,11 @@ public class SidebarManager implements Listener {
                 Component.text(title, NamedTextColor.GOLD, TextDecoration.BOLD));
         o.numberFormat(NumberFormat.blank());
         o.setDisplaySlot(DisplaySlot.SIDEBAR);
+
+        // Separate line above the player's name for their money balance
+        Objective below = b.registerNewObjective("bal_tag", Criteria.DUMMY, Component.empty());
+        below.setDisplaySlot(DisplaySlot.BELOW_NAME);
+
         for (int i = 0; i < MAX_LINES; i++) {
             String entry = "\u00a7" + i;
             Team t = b.registerNewTeam("l" + i);
@@ -242,7 +248,7 @@ public class SidebarManager implements Listener {
         }
     }
 
-    /** Renders the rank prefix BEFORE the player's name above their head AND keeps balance suffix AFTER their name. */
+    /** Places the formatted balance on its own line above the player's name, with the rank directly beside their name. */
     private void nameTag(Scoreboard b, Player target) {
         String name = teamName(target.getUniqueId());
         Team t = b.getTeam(name);
@@ -260,8 +266,17 @@ public class SidebarManager implements Listener {
             t.prefix(Component.empty());
         }
 
-        t.suffix(Component.text(" " + EconomyPlugin.format(plugin.getBalance(target.getUniqueId())),
-                NamedTextColor.GREEN));
+        // Clear horizontal suffix so balance is no longer spaced out beside the name
+        t.suffix(Component.empty());
+
+        Objective below = b.getObjective("bal_tag");
+        if (below != null) {
+            Score score = below.getScore(target.getName());
+            score.setScore(0);
+            score.numberFormat(NumberFormat.fixed(
+                    Component.text(EconomyPlugin.format(plugin.getBalance(target.getUniqueId())), NamedTextColor.GREEN)
+            ));
+        }
     }
 
     @EventHandler
