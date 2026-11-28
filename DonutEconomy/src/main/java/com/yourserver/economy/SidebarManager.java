@@ -21,6 +21,7 @@ import org.bukkit.scoreboard.Team;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -133,6 +134,18 @@ public class SidebarManager implements Listener {
         return cachedCoreData.getInt(uuid.toString() + "." + key, 0);
     }
 
+    private String getRankName(UUID uuid) {
+        Plugin ranks = Bukkit.getPluginManager().getPlugin("StrudsRanks");
+        if (ranks != null && ranks.isEnabled()) {
+            try {
+                Method m = ranks.getClass().getMethod("getRankName", UUID.class);
+                Object res = m.invoke(ranks, uuid);
+                if (res instanceof String s) return s;
+            } catch (Exception ignored) {}
+        }
+        return "DEFAULT";
+    }
+
     private Scoreboard create() {
         Scoreboard b = Bukkit.getScoreboardManager().getNewScoreboard();
         String title = plugin.getConfig().getString("server-name", "STRUD SMP");
@@ -229,6 +242,7 @@ public class SidebarManager implements Listener {
         }
     }
 
+    /** Renders the rank prefix BEFORE the player's name above their head AND keeps balance suffix AFTER their name. */
     private void nameTag(Scoreboard b, Player target) {
         String name = teamName(target.getUniqueId());
         Team t = b.getTeam(name);
@@ -236,6 +250,16 @@ public class SidebarManager implements Listener {
             t = b.registerNewTeam(name);
             t.addEntry(target.getName());
         }
+
+        String rank = getRankName(target.getUniqueId());
+        if (rank.equals("OWNER")) {
+            t.prefix(Component.text("[OWNER] ", NamedTextColor.RED, TextDecoration.BOLD));
+        } else if (rank.equals("MEDIA")) {
+            t.prefix(Component.text("[▶ MEDIA] ", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD));
+        } else {
+            t.prefix(Component.empty());
+        }
+
         t.suffix(Component.text(" " + EconomyPlugin.format(plugin.getBalance(target.getUniqueId())),
                 NamedTextColor.GREEN));
     }
