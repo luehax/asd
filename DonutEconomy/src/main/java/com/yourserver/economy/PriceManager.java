@@ -170,6 +170,13 @@ public class PriceManager {
      * Increases inflation gradually by +5% per completed sale until it reaches the sold AH price,
      * with anti-wash-trading cooldowns between the same buyer and seller.
      */
+    public synchronized void recordMarketActivity(Material m, double unitPrice, double weight) {
+    // Unfulfilled listings/orders do not inflate prices
+}
+
+public synchronized void recordSale(Material m, double unitPrice) {
+    recordCompletedSale(m, unitPrice, null, null);
+}
     public synchronized void recordCompletedSale(Material m, double soldUnitPrice, UUID buyer, UUID seller) {
         if (!plugin.getConfig().getBoolean("inflation.enabled", true)) return;
         if (buyer != null && buyer.equals(seller)) return;
