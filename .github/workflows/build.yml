@@ -13,6 +13,949 @@ jobs:
         with:
           java-version: '21'
           distribution: 'temurin'
+          - name: Write Dynamic AH-Synced PriceManager and AuctionHouse
+        run: |
+          cat << 'EOF' > DonutEconomy/src/main/java/com/yourserver/economy/PriceManager.java
+          package com.yourserver.economy;
+
+          import org.bukkit.Material;
+          import org.bukkit.block.Container;
+          import org.bukkit.configuration.file.YamlConfiguration;
+          import org.bukkit.inventory.Inventory;
+          import org.bukkit.inventory.ItemStack;
+          import org.bukkit.inventory.meta.BlockStateMeta;
+          import org.bukkit.inventory.meta.BundleMeta;
+          import org.bukkit.inventory.meta.Damageable;
+          import org.bukkit.inventory.meta.EnchantmentStorageMeta;
+          import org.bukkit.inventory.meta.ItemMeta;
+
+          import java.io.File;
+          import java.io.IOException;
+          import java.util.HashMap;
+          import java.util.Map;
+          import java.util.concurrent.ConcurrentHashMap;
+
+          public class PriceManager {
+
+              private static final Map<String, Double> FIXED = new HashMap<>();
+
+              private static void p(double value, String... names) {
+                  for (String n : names) FIXED.put(n, value);
+              }
+
+              static {
+                  p(1, "STICK", "SNOWBALL", "BONE_MEAL", "BAMBOO", "KELP", "SEAGRASS", "DIRT", "COARSE_DIRT", "ROOTED_DIRT",
+                          "COBBLESTONE", "COBBLED_DEEPSLATE", "SAND", "RED_SAND", "GRAVEL", "NETHERRACK", "SHORT_GRASS",
+                          "TALL_GRASS", "FERN", "LARGE_FERN", "VINE", "LILY_PAD", "DEAD_BUSH", "ROTTEN_FLESH", "SNOW",
+                          "WHEAT_SEEDS", "BEETROOT_SEEDS", "PUMPKIN_SEEDS", "MELON_SEEDS");
+                  p(2, "EGG", "POTATO", "CARROT", "BEETROOT", "WHEAT", "POISONOUS_POTATO", "SWEET_BERRIES", "MELON_SLICE",
+                          "DRIED_KELP", "CLAY_BALL", "FLINT", "BOWL", "TORCH", "LEVER", "IRON_NUGGET", "ICE", "TUFF",
+                          "STONE", "DEEPSLATE", "ANDESITE", "DIORITE", "GRANITE", "END_STONE", "BLACKSTONE", "BASALT");
+                  p(3, "SUGAR", "SUGAR_CANE", "CACTUS", "STRING", "FEATHER", "BONE", "PAPER", "BRICK", "NETHER_BRICK",
+                          "COOKIE", "COCOA_BEANS", "GOLD_NUGGET", "GLASS_BOTTLE", "GLOWSTONE_DUST", "ARROW", "SOUL_TORCH",
+                          "SOUL_SAND", "SOUL_SOIL", "INK_SAC", "LEATHER_HORSE_ARMOR");
+                  p(4, "SPIDER_EYE", "COD", "COOKED_COD", "REDSTONE_TORCH");
+                  p(5, "COAL", "REDSTONE", "CHICKEN", "RABBIT", "MUTTON", "SALMON", "BAKED_POTATO", "CANDLE", "WRITTEN_BOOK");
+                  p(6, "APPLE", "BEEF", "PORKCHOP", "COPPER_INGOT", "LAPIS_LAZULI", "LEATHER");
+                  p(8, "GUNPOWDER", "SLIME_BALL", "QUARTZ", "AMETHYST_SHARD", "PRISMARINE_SHARD", "PUMPKIN", "TORCHFLOWER",
+                          "FIREWORK_ROCKET", "FIREWORK_STAR", "COOKED_SALMON");
+                  p(10, "BREAD", "RAW_IRON", "BOOK", "COOKED_RABBIT", "CHORUS_FRUIT", "PRISMARINE_CRYSTALS");
+                  p(12, "MELON", "COOKED_CHICKEN", "COOKED_MUTTON", "HONEY_BOTTLE", "MUSHROOM_STEW", "BEETROOT_SOUP", "CHEST", "GLOWSTONE");
+                  p(15, "COOKED_BEEF", "COOKED_PORKCHOP", "IRON_INGOT", "BUCKET", "LANTERN", "MAGMA_CREAM", "PUFFERFISH",
+                          "WRITABLE_BOOK", "WIND_CHARGE", "REPEATER", "FISHING_ROD");
+                  p(18, "RAW_GOLD", "PUMPKIN_PIE", "HAY_BLOCK");
+                  p(20, "PHANTOM_MEMBRANE", "COBWEB", "FILLED_MAP", "MAP", "SHEARS", "SOUL_LANTERN", "SUSPICIOUS_STEW", "DISPENSER");
+                  p(25, "GOLD_INGOT", "BLAZE_ROD", "MILK_BUCKET", "SEA_LANTERN", "RABBIT_STEW", "BOW", "FLINT_AND_STEEL");
+                  p(30, "ENDER_PEARL", "ARMADILLO_SCUTE", "TURTLE_SCUTE", "SCUTE", "OBSERVER", "PISTON", "SPYGLASS",
+                          "DAYLIGHT_DETECTOR", "LECTERN");
+                  p(40, "RABBIT_FOOT", "BREEZE_ROD", "EXPERIENCE_BOTTLE", "CAKE", "BOOKSHELF", "STICKY_PISTON",
+                          "SHIELD", "COMPASS", "CROSSBOW", "BLUE_ICE", "OBSIDIAN", "COMPARATOR");
+                  p(45, "ENDER_EYE", "BREWING_STAND", "COAL_BLOCK", "REDSTONE_BLOCK");
+                  p(50, "GOLDEN_CARROT");
+                  p(54, "COPPER_BLOCK", "LAPIS_BLOCK");
+                  p(60, "TNT", "GHAST_TEAR", "NAUTILUS_SHELL", "POTION", "CLOCK");
+                  p(72, "SLIME_BLOCK");
+                  p(80, "EMERALD");
+                  p(90, "CRYING_OBSIDIAN");
+                  p(100, "NAME_TAG", "CAULDRON", "HOPPER", "SCULK_SENSOR", "DISC_FRAGMENT_5");
+                  p(120, "DIAMOND", "SPLASH_POTION", "SCULK_CATALYST");
+                  p(135, "IRON_BLOCK");
+                  p(150, "SCULK_SHRIEKER");
+                  p(200, "ANVIL", "SADDLE", "SPONGE", "WET_SPONGE", "ECHO_SHARD");
+                  p(225, "GOLD_BLOCK");
+                  p(300, "NETHERITE_SCRAP", "OMINOUS_BOTTLE", "WOLF_ARMOR");
+                  p(350, "ANCIENT_DEBRIS");
+                  p(400, "ENDER_CHEST", "RESPAWN_ANCHOR", "SHULKER_SHELL", "LINGERING_POTION");
+                  p(450, "GOLDEN_APPLE");
+                  p(500, "ENCHANTED_BOOK", "TRIAL_KEY");
+                  p(720, "EMERALD_BLOCK");
+                  p(800, "ENCHANTING_TABLE", "END_CRYSTAL", "NETHERITE_UPGRADE_SMITHING_TEMPLATE");
+                  p(1080, "DIAMOND_BLOCK");
+                  p(1400, "NETHERITE_INGOT");
+                  p(1500, "LODESTONE", "WITHER_SKELETON_SKULL", "RECOVERY_COMPASS", "OMINOUS_TRIAL_KEY");
+                  p(2500, "HEAVY_CORE");
+                  p(3000, "HEART_OF_THE_SEA");
+                  p(4000, "TRIDENT");
+                  p(5000, "TOTEM_OF_UNDYING");
+                  p(6000, "CONDUIT", "MACE");
+                  p(8000, "NETHER_STAR");
+                  p(10000, "SPAWNER", "TRIAL_SPAWNER");
+                  p(12000, "BEACON");
+                  p(12600, "NETHERITE_BLOCK");
+                  p(15000, "ENCHANTED_GOLDEN_APPLE");
+                  p(20000, "DRAGON_HEAD");
+                  p(25000, "ELYTRA");
+                  p(100000, "DRAGON_EGG");
+                  p(90, "RAW_IRON_BLOCK");
+                  p(162, "RAW_GOLD_BLOCK");
+                  p(36, "RAW_COPPER_BLOCK");
+                  p(32, "QUARTZ_BLOCK", "AMETHYST_BLOCK");
+                  p(27, "BONE_BLOCK");
+                  p(48, "HONEY_BLOCK");
+                  p(30, "GLISTERING_MELON_SLICE");
+              }
+
+              private static final String[] SUFFIXES = {
+                      "_LOG", "_STEM", "_WOOD", "_HYPHAE", "_PLANKS", "_SAPLING", "_PROPAGULE", "_LEAVES", "_WOOL", "_CARPET",
+                      "_BED", "_CONCRETE_POWDER", "_CONCRETE", "_GLAZED_TERRACOTTA", "_TERRACOTTA", "_STAINED_GLASS_PANE",
+                      "_STAINED_GLASS", "_BANNER", "_DYE", "_CANDLE", "_CHEST_BOAT", "_CHEST_RAFT", "_BOAT", "_RAFT",
+                      "_HANGING_SIGN", "_SIGN", "_DOOR", "_TRAPDOOR", "_FENCE_GATE", "_FENCE", "_BUTTON", "_PRESSURE_PLATE",
+                      "_CORAL_BLOCK", "_CORAL_FAN", "_CORAL", "_HEAD", "_SKULL", "_SEEDS", "_RAIL", "_MINECART", "_BUCKET"
+              };
+              private static final double[] SUFFIX_VALUES = {
+                      6, 6, 6, 6, 2, 3, 3, 1, 4, 2,
+                      20, 2, 2, 6, 3, 1,
+                      3, 15, 3, 5, 25, 25, 12, 12,
+                      12, 8, 8, 8, 7, 5, 2, 4,
+                      8, 8, 8, 300, 300, 1, 6, 50, 20
+              };
+
+              private static final String[] SHAPES = {"_SLAB", "_STAIRS", "_WALL"};
+              private static final double[] SHAPE_FACTORS = {0.5, 0.75, 1.0};
+
+              private static final String[] PREFIXES = {"WAXED_", "EXPOSED_", "WEATHERED_", "OXIDIZED_", "STRIPPED_",
+                      "INFESTED_", "POLISHED_", "CHISELED_", "CRACKED_", "MOSSY_", "SMOOTH_", "CUT_"};
+              private static final double[] PREFIX_FACTORS = {1, 1, 1, 1, 1, 1, 1.3, 1.3, 1.2, 1.2, 1.2, 1.2};
+
+              private static final String[] TIERS = {"WOODEN", "STONE", "COPPER", "IRON", "GOLDEN", "DIAMOND", "NETHERITE"};
+              private static final double[] TOOL_BASE = {4, 4, 15, 50, 70, 400, 1800};
+              private static final Map<String, Double> TOOL_FACTORS = Map.of(
+                      "PICKAXE", 1.0, "AXE", 1.0, "SWORD", 0.67, "SHOVEL", 0.34, "HOE", 0.67, "SPEAR", 0.67);
+
+              private static final String[] ARMOR_TIERS = {"LEATHER", "CHAINMAIL", "COPPER", "IRON", "GOLDEN", "DIAMOND", "TURTLE"};
+              private static final double[] ARMOR_UNIT = {5, 20, 6, 15, 25, 120, 30};
+              private static final Map<String, Integer> ARMOR_PIECES = Map.of(
+                      "HELMET", 5, "CHESTPLATE", 8, "LEGGINGS", 7, "BOOTS", 4);
+
+              private static final Map<String, Double> ORES = Map.of(
+                      "COAL", 5.0, "IRON", 10.0, "COPPER", 4.0, "GOLD", 18.0, "REDSTONE", 20.0,
+                      "LAPIS", 36.0, "DIAMOND", 130.0, "EMERALD", 90.0, "NETHER_GOLD", 15.0, "NETHER_QUARTZ", 10.0);
+
+              private final EconomyPlugin plugin;
+              private final Map<Material, Double> cache = new ConcurrentHashMap<>();
+              private final Map<Material, Double> inflation = new ConcurrentHashMap<>();
+              private final File inflationFile;
+
+              public PriceManager(EconomyPlugin plugin) {
+                  this.plugin = plugin;
+                  this.inflationFile = new File(plugin.getDataFolder(), "inflation.yml");
+                  if (inflationFile.exists()) {
+                      YamlConfiguration yaml = YamlConfiguration.loadConfiguration(inflationFile);
+                      for (String key : yaml.getKeys(false)) {
+                          Material m = Material.matchMaterial(key);
+                          if (m != null) inflation.put(m, yaml.getDouble(key, 1.0));
+                      }
+                  }
+              }
+
+              // ---------- active AH-linked inflation ----------
+
+              public double multiplier(Material m) {
+                  return inflation.getOrDefault(m, 1.0);
+              }
+
+              /** Uninflated base shop price before AH listings & inflation. */
+              private double rawShopUnit(Material m) {
+                  double base = baseValue(m);
+                  if (base <= 0) return 0;
+                  if (plugin.getConfig().contains("shop-prices." + m.name())) {
+                      return plugin.getConfig().getDouble("shop-prices." + m.name());
+                  }
+                  return base * plugin.getConfig().getDouble("shop.buy-markup", 1.5);
+              }
+
+              /** Called when an item is bought on /ah or filled on /orders. */
+              public synchronized void recordSale(Material m, double unitPrice) {
+                  recordMarketActivity(m, unitPrice, 1.0);
+              }
+
+              /** Called whenever an item is listed or bought on /ah or /orders. */
+              public synchronized void recordMarketActivity(Material m, double unitPrice, double weight) {
+                  if (!plugin.getConfig().getBoolean("inflation.enabled", true)) return;
+                  double raw = rawShopUnit(m);
+                  if (raw <= 0 || unitPrice <= raw) return;
+
+                  // Pull the multiplier toward matching the market unit price
+                  double targetMult = (unitPrice * 1.10) / raw;
+                  double oldMult = multiplier(m);
+                  if (targetMult <= oldMult) return;
+
+                  // Listing moves 75% toward AH price immediately; completing a sale moves 100%
+                  double step = Math.min(1.0, Math.max(0.25, weight));
+                  double nextMult = oldMult + (targetMult - oldMult) * step;
+                  inflation.put(m, nextMult);
+                  saveInflation();
+              }
+
+              public synchronized void saveInflation() {
+                  YamlConfiguration yaml = new YamlConfiguration();
+                  for (Map.Entry<Material, Double> e : inflation.entrySet()) yaml.set(e.getKey().name(), e.getValue());
+                  try {
+                      plugin.getDataFolder().mkdirs();
+                      yaml.save(inflationFile);
+                  } catch (IOException ex) {
+                      plugin.getLogger().severe("Could not save inflation: " + ex.getMessage());
+                  }
+              }
+
+              /** What /shop charges for one of this item: automatically tracks active AH listings AND saved inflation! */
+              public long buyUnit(Material m) {
+                  double raw = rawShopUnit(m);
+                  if (raw <= 0) return 0;
+
+                  double price = raw * multiplier(m);
+
+                  // Live check against active /ah listings so /shop never undercuts active AH listings
+                  if (plugin.getAuctions() != null) {
+                      Double ahMedian = plugin.getAuctions().medianUnitPrice(m);
+                      if (ahMedian != null && ahMedian > 0) {
+                          double ahShopTarget = ahMedian * 1.10;
+                          if (ahShopTarget > price) {
+                              price = ahShopTarget;
+                              inflation.put(m, price / raw);
+                          }
+                      }
+                  }
+
+                  return Math.max(1, (long) Math.ceil(price));
+              }
+
+              // ---------- shulker boxes and other containers ----------
+
+              public ItemStack[] containerContents(ItemStack item) {
+                  if (item == null || !item.hasItemMeta()) return null;
+                  ItemMeta meta = item.getItemMeta();
+                  if (meta instanceof BlockStateMeta bs && bs.hasBlockState()
+                          && bs.getBlockState() instanceof Container c && !c.getInventory().isEmpty()) {
+                      return c.getInventory().getContents();
+                  }
+                  return null;
+              }
+
+              public double containerValue(ItemStack item) {
+                  ItemStack[] contents = containerContents(item);
+                  if (contents == null) return 0;
+                  double total = 0;
+                  for (ItemStack it : contents) {
+                      if (it == null || it.getType().isAir()) continue;
+                      total += sellValue(it);
+                  }
+                  return total;
+              }
+
+              public void emptySellable(ItemStack item) {
+                  if (item == null || !item.hasItemMeta()) return;
+                  ItemMeta meta = item.getItemMeta();
+                  if (meta instanceof BlockStateMeta bs && bs.hasBlockState() && bs.getBlockState() instanceof Container c) {
+                      Inventory ci = c.getInventory();
+                      for (int i = 0; i < ci.getSize(); i++) {
+                          ItemStack in = ci.getItem(i);
+                          if (in != null && !in.getType().isAir() && sellValue(in) > 0) ci.setItem(i, null);
+                      }
+                      bs.setBlockState(c);
+                      item.setItemMeta(bs);
+                  }
+              }
+
+              // ---------- public API ----------
+
+              public double baseValue(Material m) {
+                  String n = m.name();
+                  if (n.startsWith("LEGACY_") || m.isAir() || !m.isItem()) return 0;
+                  return cache.computeIfAbsent(m, this::compute);
+              }
+
+              public double sellUnit(ItemStack item) {
+                  if (item == null || item.getType().isAir()) return 0;
+                  double base = baseValue(item.getType());
+                  if (base <= 0) return 0;
+
+                  ItemMeta meta = item.hasItemMeta() ? item.getItemMeta() : null;
+                  if (meta != null && holdsContents(meta)) return 0;
+
+                  double value = base * plugin.getConfig().getDouble("sell.payout-percent", 100.0) / 100.0
+                          * multiplier(item.getType());
+
+                  Double ref = plugin.getAuctions() != null ? plugin.getAuctions().medianUnitPrice(item.getType()) : null;
+                  if (ref != null) {
+                      double target = ref * plugin.getConfig().getDouble("sell.ah-ratio", 0.6);
+                      double lo = value * plugin.getConfig().getDouble("sell.ah-min-factor", 0.5);
+                      double hi = value * plugin.getConfig().getDouble("sell.ah-max-factor", 2.5);
+                      value = Math.max(lo, Math.min(hi, target));
+                  }
+
+                  if (meta instanceof Damageable d && item.getType().getMaxDurability() > 0) {
+                      double left = 1.0 - d.getDamage() / (double) item.getType().getMaxDurability();
+                      value *= Math.max(0.1, left);
+                  }
+                  if (meta != null && meta.hasEnchants()) {
+                      value *= 1.0 + 0.25 * meta.getEnchants().size();
+                  }
+                  if (meta instanceof EnchantmentStorageMeta es && es.hasStoredEnchants()) {
+                      value *= 1.0 + 0.5 * es.getStoredEnchants().size();
+                  }
+                  return value;
+              }
+
+              public double sellValue(ItemStack item) {
+                  if (item == null) return 0;
+                  return sellUnit(item) * item.getAmount();
+              }
+
+              // ---------- internals ----------
+
+              private boolean holdsContents(ItemMeta meta) {
+                  if (meta instanceof BundleMeta b && b.hasItems()) return true;
+                  if (meta instanceof BlockStateMeta bs && bs.hasBlockState()
+                          && bs.getBlockState() instanceof Container c && !c.getInventory().isEmpty()) return true;
+                  return false;
+              }
+
+              private double compute(Material m) {
+                  String n = m.name();
+                  if (plugin.getConfig().contains("prices." + n)) return plugin.getConfig().getDouble("prices." + n);
+                  if (plugin.getConfig().contains("sell-prices." + n)) return plugin.getConfig().getDouble("sell-prices." + n);
+                  return Math.max(0.25, estimate(m, 0));
+              }
+
+              private double estimate(Material m, int depth) {
+                  String n = m.name();
+                  Double fixed = FIXED.get(n);
+                  if (fixed != null) return fixed;
+                  if (depth > 6) return m.isBlock() ? 2 : 4;
+
+                  if (n.endsWith("_SPAWN_EGG")) return 2500;
+                  if (n.startsWith("MUSIC_DISC_")) return 600;
+                  if (n.endsWith("_SMITHING_TEMPLATE")) return 300;
+                  if (n.endsWith("_POTTERY_SHERD")) return 150;
+                  if (n.endsWith("_BANNER_PATTERN")) return 200;
+                  if (n.endsWith("_SHULKER_BOX") || n.equals("SHULKER_BOX")) return 820;
+                  if (n.endsWith("_HORSE_ARMOR")) return 400;
+
+                  Double gear = gearValue(n);
+                  if (gear != null) return gear;
+
+                  if (n.endsWith("_ORE")) return oreValue(n);
+
+                  for (int i = 0; i < SUFFIXES.length; i++) {
+                      if (n.endsWith(SUFFIXES[i])) return SUFFIX_VALUES[i];
+                  }
+
+                  Double derived = derive(n, depth);
+                  if (derived != null) return derived;
+
+                  return m.isBlock() ? 2 : 4;
+              }
+
+              private Double gearValue(String n) {
+                  int us = n.indexOf('_');
+                  if (us < 0) return null;
+                  String tier = n.substring(0, us);
+                  String rest = n.substring(us + 1);
+
+                  Double toolFactor = TOOL_FACTORS.get(rest);
+                  if (toolFactor != null) {
+                      for (int i = 0; i < TIERS.length; i++) {
+                          if (TIERS[i].equals(tier)) return TOOL_BASE[i] * toolFactor;
+                      }
+                  }
+                  Integer pieces = ARMOR_PIECES.get(rest);
+                  if (pieces != null) {
+                      if (tier.equals("NETHERITE")) return 120.0 * pieces + 1400;
+                      for (int i = 0; i < ARMOR_TIERS.length; i++) {
+                          if (ARMOR_TIERS[i].equals(tier)) return ARMOR_UNIT[i] * pieces;
+                      }
+                  }
+                  return null;
+              }
+
+              private double oreValue(String n) {
+                  String s = n.substring(0, n.length() - 4);
+                  if (s.startsWith("DEEPSLATE_")) s = s.substring(10);
+                  Double v = ORES.get(s);
+                  return v != null ? v : 10;
+              }
+
+              private Double derive(String n, int depth) {
+                  for (int i = 0; i < SHAPES.length; i++) {
+                      if (n.endsWith(SHAPES[i])) {
+                          Double base = lookupBase(n.substring(0, n.length() - SHAPES[i].length()), depth + 1);
+                          if (base != null) return base * SHAPE_FACTORS[i];
+                      }
+                  }
+                  for (int i = 0; i < PREFIXES.length; i++) {
+                      if (n.startsWith(PREFIXES[i])) {
+                          Double base = lookupBase(n.substring(PREFIXES[i].length()), depth + 1);
+                          if (base != null) return base * PREFIX_FACTORS[i];
+                      }
+                  }
+                  return null;
+              }
+
+              private Double lookupBase(String stem, int depth) {
+                  String[] candidates = {stem, stem + "_BLOCK", stem + "S", stem + "_PLANKS", stem + "_BRICKS"};
+                  for (String c : candidates) {
+                      Material cm = Material.matchMaterial(c);
+                      if (cm != null && cm.isItem() && !cm.isAir()) return estimate(cm, depth);
+                  }
+                  return null;
+              }
+          }
+          EOF
+
+          cat << 'EOF' > DonutEconomy/src/main/java/com/yourserver/economy/AuctionHouse.java
+          package com.yourserver.economy;
+
+          import net.kyori.adventure.text.Component;
+          import net.kyori.adventure.text.format.NamedTextColor;
+          import net.kyori.adventure.text.format.TextDecoration;
+          import org.bukkit.Bukkit;
+          import org.bukkit.Material;
+          import org.bukkit.Sound;
+          import org.bukkit.configuration.ConfigurationSection;
+          import org.bukkit.configuration.file.YamlConfiguration;
+          import org.bukkit.entity.Player;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.inventory.InventoryClickEvent;
+          import org.bukkit.event.inventory.InventoryDragEvent;
+          import org.bukkit.inventory.Inventory;
+          import org.bukkit.inventory.InventoryHolder;
+          import org.bukkit.inventory.ItemStack;
+          import org.bukkit.inventory.meta.ItemMeta;
+          import org.bukkit.plugin.Plugin;
+
+          import java.io.File;
+          import java.io.IOException;
+          import java.lang.reflect.Method;
+          import java.util.*;
+
+          public class AuctionHouse implements Listener {
+
+              private static final int PAGE_SIZE = 45;
+
+              private static final class Listing {
+                  final int id;
+                  final UUID seller;
+                  final String sellerName;
+                  final ItemStack item;
+                  final long price;
+
+                  Listing(int id, UUID seller, String sellerName, ItemStack item, long price) {
+                      this.id = id;
+                      this.seller = seller;
+                      this.sellerName = sellerName;
+                      this.item = item;
+                      this.price = price;
+                  }
+              }
+
+              private static final class AhHolder implements InventoryHolder {
+                  final int page;
+                  final boolean mine;
+                  final String filter;
+                  final Map<Integer, Integer> slotToId = new HashMap<>();
+                  Inventory inv;
+
+                  AhHolder(int page, boolean mine, String filter) {
+                      this.page = page;
+                      this.mine = mine;
+                      this.filter = filter;
+                  }
+
+                  @Override
+                  public Inventory getInventory() {
+                      return inv;
+                  }
+              }
+
+              private static final class SellBuilderHolder implements InventoryHolder {
+                  ItemStack stagedItem;
+                  long price;
+                  Inventory inv;
+
+                  SellBuilderHolder(ItemStack stagedItem, long price) {
+                      this.stagedItem = stagedItem;
+                      this.price = price;
+                  }
+
+                  @Override
+                  public Inventory getInventory() {
+                      return inv;
+                  }
+              }
+
+              private final EconomyPlugin plugin;
+              private final Map<Integer, Listing> listings = new LinkedHashMap<>();
+              private final File file;
+              private int nextId = 1;
+
+              public AuctionHouse(EconomyPlugin plugin) {
+                  this.plugin = plugin;
+                  this.file = new File(plugin.getDataFolder(), "auctions.yml");
+                  load();
+              }
+
+              private void load() {
+                  if (!file.exists()) return;
+                  YamlConfiguration yaml = YamlConfiguration.loadConfiguration(file);
+                  nextId = yaml.getInt("next-id", 1);
+                  ConfigurationSection sec = yaml.getConfigurationSection("listings");
+                  if (sec == null) return;
+                  for (String key : sec.getKeys(false)) {
+                      try {
+                          ConfigurationSection s = sec.getConfigurationSection(key);
+                          ItemStack item = s.getItemStack("item");
+                          if (item == null) continue;
+                          int id = Integer.parseInt(key);
+                          listings.put(id, new Listing(id, UUID.fromString(s.getString("seller")),
+                                  s.getString("seller-name", "Unknown"), item, s.getLong("price")));
+                      } catch (Exception ignored) {
+                      }
+                  }
+              }
+
+              public synchronized void save() {
+                  YamlConfiguration yaml = new YamlConfiguration();
+                  yaml.set("next-id", nextId);
+                  for (Listing l : listings.values()) {
+                      String base = "listings." + l.id;
+                      yaml.set(base + ".seller", l.seller.toString());
+                      yaml.set(base + ".seller-name", l.sellerName);
+                      yaml.set(base + ".price", l.price);
+                      yaml.set(base + ".item", l.item);
+                  }
+                  try {
+                      plugin.getDataFolder().mkdirs();
+                      yaml.save(file);
+                  } catch (IOException ex) {
+                      plugin.getLogger().severe("Could not save auctions: " + ex.getMessage());
+                  }
+              }
+
+              private int getMaxListingsFor(UUID uuid) {
+                  Plugin ranks = Bukkit.getPluginManager().getPlugin("StrudsRanks");
+                  if (ranks != null && ranks.isEnabled()) {
+                      try {
+                          Method m = ranks.getClass().getMethod("getMaxAuctions", UUID.class);
+                          Object res = m.invoke(ranks, uuid);
+                          if (res instanceof Integer max && max > 0) return max;
+                      } catch (Exception ignored) {}
+                  }
+                  return plugin.getConfig().getInt("auction.max-listings", 10);
+              }
+
+              public void handleCommand(Player p, String[] args) {
+                  if (args.length == 0) {
+                      open(p, 0, false, "");
+                      return;
+                  }
+                  String sub = args[0].toLowerCase(Locale.ROOT);
+                  switch (sub) {
+                      case "sell" -> {
+                          if (args.length == 1) {
+                              openSellBuilder(p, p.getInventory().getItemInMainHand());
+                          } else {
+                              sell(p, args);
+                          }
+                      }
+                      case "cancel" -> cancel(p, args);
+                      case "mine" -> open(p, 0, true, "");
+                      default -> {
+                          String query = String.join(" ", args).trim();
+                          open(p, 0, false, query);
+                      }
+                  }
+              }
+
+              public List<String> tab(String[] args) {
+                  List<String> out = new ArrayList<>();
+                  if (args.length == 1) {
+                      out.addAll(List.of("sell", "mine", "cancel"));
+                      String prefix = args[0].toLowerCase(Locale.ROOT);
+                      for (Material m : Material.values()) {
+                          if (out.size() >= 45) break;
+                          if (m.name().startsWith("LEGACY_") || m.isAir() || !m.isItem()) continue;
+                          String name = m.name().toLowerCase(Locale.ROOT).replace('_', ' ');
+                          if (name.startsWith(prefix) || m.name().toLowerCase(Locale.ROOT).startsWith(prefix)) {
+                              out.add(name);
+                          }
+                      }
+                  }
+                  return out;
+              }
+
+              private void sell(Player p, String[] args) {
+                  if (args.length != 2) {
+                      openSellBuilder(p, p.getInventory().getItemInMainHand());
+                      return;
+                  }
+                  long price = plugin.parseAmount(args[1]);
+                  if (price < 1) {
+                      p.sendMessage(plugin.msg("Invalid price. Examples: 500, 5k, 2.5m"));
+                      return;
+                  }
+                  createListingFromHand(p, price);
+              }
+
+              private boolean createListingFromHand(Player p, long price) {
+                  ItemStack hand = p.getInventory().getItemInMainHand();
+                  if (hand.getType() == Material.AIR) {
+                      p.sendMessage(plugin.msg("Hold the item you want to list in your main hand."));
+                      return false;
+                  }
+                  int max = getMaxListingsFor(p.getUniqueId());
+                  long owned = listings.values().stream().filter(l -> l.seller.equals(p.getUniqueId())).count();
+                  if (owned >= max) {
+                      p.sendMessage(plugin.msg("You can only have " + max + " listings at once."));
+                      return false;
+                  }
+
+                  ItemStack listedItem = hand.clone();
+                  Listing l = new Listing(nextId++, p.getUniqueId(), p.getName(), listedItem, price);
+                  listings.put(l.id, l);
+                  p.getInventory().setItemInMainHand(null);
+                  save();
+
+                  // Immediately push shop price & inflation upward for ANY item listed on AH
+                  plugin.getPrices().recordMarketActivity(listedItem.getType(), price / (double) listedItem.getAmount(), 0.85);
+
+                  p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
+                  p.sendMessage(plugin.msg("Listed " + listedItem.getAmount() + "x " + pretty(listedItem.getType().name())
+                          + " for " + EconomyPlugin.format(price) + " (ID " + l.id + ")."));
+                  return true;
+              }
+
+              private void cancel(Player p, String[] args) {
+                  if (args.length != 2) {
+                      p.sendMessage(plugin.msg("Usage: /ah cancel <id>"));
+                      return;
+                  }
+                  int id;
+                  try {
+                      id = Integer.parseInt(args[1]);
+                  } catch (NumberFormatException e) {
+                      p.sendMessage(plugin.msg("Invalid ID."));
+                      return;
+                  }
+                  Listing l = listings.get(id);
+                  if (l == null) {
+                      p.sendMessage(plugin.msg("No listing with that ID."));
+                      return;
+                  }
+                  if (!l.seller.equals(p.getUniqueId()) && !p.hasPermission("donuteconomy.admin")) {
+                      p.sendMessage(plugin.msg("That's not your listing."));
+                      return;
+                  }
+                  listings.remove(id);
+                  giveItem(p, l.item);
+                  save();
+                  p.sendMessage(plugin.msg("Listing " + id + " cancelled and the item returned."));
+              }
+
+              public void open(Player p, int page) {
+                  open(p, page, false, "");
+              }
+
+              public void open(Player p, int page, boolean mine) {
+                  open(p, page, mine, "");
+              }
+
+              public void open(Player p, int page, boolean mine, String filter) {
+                  String cleanFilter = (filter == null) ? "" : filter.trim();
+                  String normFilter = cleanFilter.toLowerCase(Locale.ROOT).replace('_', ' ');
+
+                  List<Listing> all = new ArrayList<>();
+                  for (Listing l : listings.values()) {
+                      if (mine && !l.seller.equals(p.getUniqueId())) continue;
+                      if (!normFilter.isEmpty()) {
+                          String matName = l.item.getType().name().toLowerCase(Locale.ROOT).replace('_', ' ');
+                          if (!matName.contains(normFilter)) continue;
+                      }
+                      all.add(l);
+                  }
+
+                  all.sort(Comparator.comparingInt((Listing l) -> l.id).reversed());
+                  int pages = Math.max(1, (int) Math.ceil(all.size() / (double) PAGE_SIZE));
+                  page = Math.max(0, Math.min(page, pages - 1));
+
+                  AhHolder holder = new AhHolder(page, mine, cleanFilter);
+                  String header = mine ? "Your Listings"
+                          : (!cleanFilter.isEmpty() ? "AH Search: " + cleanFilter : "Auction House");
+                  Inventory inv = Bukkit.createInventory(holder, 54,
+                          Component.text(header + " - Page " + (page + 1) + "/" + pages));
+                  holder.inv = inv;
+
+                  int start = page * PAGE_SIZE;
+                  for (int i = 0; i < PAGE_SIZE && start + i < all.size(); i++) {
+                      Listing l = all.get(start + i);
+                      ItemStack display = l.item.clone();
+                      ItemMeta meta = display.getItemMeta();
+                      List<Component> lore = meta.hasLore() ? new ArrayList<>(meta.lore()) : new ArrayList<>();
+                      lore.add(Component.empty());
+                      lore.add(line("Price: ", EconomyPlugin.format(l.price), NamedTextColor.GREEN));
+                      lore.add(line("Seller: ", l.sellerName, NamedTextColor.WHITE));
+                      lore.add(line("ID: ", String.valueOf(l.id), NamedTextColor.DARK_GRAY));
+                      boolean own = l.seller.equals(p.getUniqueId());
+                      lore.add(Component.text(own ? "Your listing - click to remove" : "Click to buy",
+                              own ? NamedTextColor.RED : NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false));
+                      meta.lore(lore);
+                      display.setItemMeta(meta);
+                      inv.setItem(i, display);
+                      holder.slotToId.put(i, l.id);
+                  }
+
+                  ItemStack filler = named(Material.GRAY_STAINED_GLASS_PANE, " ", NamedTextColor.GRAY);
+                  for (int s = 45; s < 54; s++) inv.setItem(s, filler);
+                  if (page > 0) inv.setItem(45, named(Material.ARROW, "Previous page", NamedTextColor.YELLOW));
+                  if (page < pages - 1) inv.setItem(53, named(Material.ARROW, "Next page", NamedTextColor.YELLOW));
+
+                  inv.setItem(47, named(mine ? Material.BARREL : Material.CHEST,
+                          mine ? "Back to all listings" : "Your listings", NamedTextColor.AQUA));
+
+                  if (!cleanFilter.isEmpty()) {
+                      inv.setItem(48, named(Material.BARRIER, "Clear Search (" + cleanFilter + ")", NamedTextColor.RED));
+                  }
+
+                  inv.setItem(49, named(Material.GOLD_INGOT,
+                          "Balance: " + EconomyPlugin.format(plugin.getBalance(p.getUniqueId())), NamedTextColor.GOLD));
+
+                  ItemStack sellBtn = named(Material.EMERALD, "Sell item in hand (GUI)", NamedTextColor.GREEN);
+                  ItemMeta sm = sellBtn.getItemMeta();
+                  sm.lore(List.of(Component.text("Click to open the price builder GUI", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false)));
+                  sellBtn.setItemMeta(sm);
+                  inv.setItem(51, sellBtn);
+
+                  p.openInventory(inv);
+              }
+
+              public void openSellBuilder(Player p, ItemStack itemToSell) {
+                  if (itemToSell == null || itemToSell.getType() == Material.AIR) {
+                      p.sendMessage(plugin.msg("Hold the item you want to sell in your main hand first!"));
+                      return;
+                  }
+                  long suggested = Math.max(10L, Math.round(plugin.getPrices().buyUnit(itemToSell.getType()) * itemToSell.getAmount()));
+                  SellBuilderHolder holder = new SellBuilderHolder(itemToSell.clone(), suggested);
+                  Inventory inv = Bukkit.createInventory(holder, 36, Component.text("List Item on Auction House"));
+                  holder.inv = inv;
+                  renderSellBuilder(p, holder);
+                  p.openInventory(inv);
+              }
+
+              private void renderSellBuilder(Player p, SellBuilderHolder h) {
+                  ItemStack filler = named(Material.BLACK_STAINED_GLASS_PANE, " ", NamedTextColor.GRAY);
+                  for (int i = 0; i < 36; i++) h.inv.setItem(i, filler);
+
+                  ItemStack preview = h.stagedItem.clone();
+                  ItemMeta pm = preview.getItemMeta();
+                  pm.lore(List.of(
+                          line("Listing Price: ", EconomyPlugin.format(h.price), NamedTextColor.GREEN),
+                          line("Shop Value: ", EconomyPlugin.format(plugin.getPrices().buyUnit(h.stagedItem.getType()) * h.stagedItem.getAmount()), NamedTextColor.GRAY)
+                  ));
+                  preview.setItemMeta(pm);
+                  h.inv.setItem(13, preview);
+
+                  h.inv.setItem(9, named(Material.RED_STAINED_GLASS_PANE, "-$10,000", NamedTextColor.RED));
+                  h.inv.setItem(10, named(Material.RED_STAINED_GLASS_PANE, "-$1,000", NamedTextColor.RED));
+                  h.inv.setItem(11, named(Material.RED_STAINED_GLASS_PANE, "-$100", NamedTextColor.RED));
+                  h.inv.setItem(12, named(Material.ORANGE_STAINED_GLASS_PANE, "Half Price (/2)", NamedTextColor.GOLD));
+
+                  h.inv.setItem(14, named(Material.LIME_STAINED_GLASS_PANE, "Double Price (x2)", NamedTextColor.GREEN));
+                  h.inv.setItem(15, named(Material.LIME_STAINED_GLASS_PANE, "+$100", NamedTextColor.GREEN));
+                  h.inv.setItem(16, named(Material.LIME_STAINED_GLASS_PANE, "+$1,000", NamedTextColor.GREEN));
+                  h.inv.setItem(17, named(Material.LIME_STAINED_GLASS_PANE, "+$10,000", NamedTextColor.GREEN));
+
+                  h.inv.setItem(28, named(Material.LIME_DYE, "+$100,000", NamedTextColor.GREEN));
+                  h.inv.setItem(29, named(Material.EMERALD, "+$1,000,000", NamedTextColor.GREEN));
+
+                  h.inv.setItem(31, named(Material.BARRIER, "Cancel", NamedTextColor.RED));
+                  ItemStack confirm = named(Material.EMERALD_BLOCK, "CONFIRM LISTING (" + EconomyPlugin.format(h.price) + ")", NamedTextColor.GREEN);
+                  h.inv.setItem(33, confirm);
+              }
+
+              @EventHandler
+              public void onClick(InventoryClickEvent e) {
+                  if (!(e.getWhoClicked() instanceof Player p)) return;
+
+                  if (e.getInventory().getHolder() instanceof SellBuilderHolder sh) {
+                      e.setCancelled(true);
+                      if (e.getClickedInventory() != e.getInventory()) return;
+                      p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      switch (e.getRawSlot()) {
+                          case 9 -> sh.price = Math.max(1, sh.price - 10_000);
+                          case 10 -> sh.price = Math.max(1, sh.price - 1_000);
+                          case 11 -> sh.price = Math.max(1, sh.price - 100);
+                          case 12 -> sh.price = Math.max(1, sh.price / 2);
+                          case 14 -> sh.price = Math.min(1_000_000_000_000L, sh.price * 2);
+                          case 15 -> sh.price += 100;
+                          case 16 -> sh.price += 1_000;
+                          case 17 -> sh.price += 10_000;
+                          case 28 -> sh.price += 100_000;
+                          case 29 -> sh.price += 1_000_000;
+                          case 31 -> {
+                              Bukkit.getScheduler().runTask(plugin, () -> open(p, 0, false, ""));
+                              return;
+                          }
+                          case 33 -> {
+                              Bukkit.getScheduler().runTask(plugin, () -> {
+                                  p.closeInventory();
+                                  if (createListingFromHand(p, sh.price)) {
+                                      open(p, 0, false, "");
+                                  }
+                              });
+                              return;
+                          }
+                      }
+                      renderSellBuilder(p, sh);
+                      return;
+                  }
+
+                  if (!(e.getInventory().getHolder() instanceof AhHolder h)) return;
+                  e.setCancelled(true);
+                  if (e.getClickedInventory() == null || e.getClickedInventory() != e.getInventory()) return;
+
+                  int slot = e.getRawSlot();
+                  if (slot == 45 && h.page > 0) {
+                      Bukkit.getScheduler().runTask(plugin, () -> open(p, h.page - 1, h.mine, h.filter));
+                      return;
+                  }
+                  if (slot == 53) {
+                      Bukkit.getScheduler().runTask(plugin, () -> open(p, h.page + 1, h.mine, h.filter));
+                      return;
+                  }
+                  if (slot == 47) {
+                      Bukkit.getScheduler().runTask(plugin, () -> open(p, 0, !h.mine, ""));
+                      return;
+                  }
+                  if (slot == 48 && !h.filter.isEmpty()) {
+                      Bukkit.getScheduler().runTask(plugin, () -> open(p, 0, false, ""));
+                      return;
+                  }
+                  if (slot == 51) {
+                      Bukkit.getScheduler().runTask(plugin, () -> openSellBuilder(p, p.getInventory().getItemInMainHand()));
+                      return;
+                  }
+                  Integer id = h.slotToId.get(slot);
+                  if (id != null) {
+                      Listing clicked = listings.get(id);
+                      if (clicked != null && clicked.seller.equals(p.getUniqueId())) removeOwn(p, id);
+                      else buy(p, id);
+                      Bukkit.getScheduler().runTask(plugin, () -> open(p, h.page, h.mine, h.filter));
+                  }
+              }
+
+              @EventHandler
+              public void onDrag(InventoryDragEvent e) {
+                  if (e.getInventory().getHolder() instanceof AhHolder || e.getInventory().getHolder() instanceof SellBuilderHolder) {
+                      e.setCancelled(true);
+                  }
+              }
+
+              private void buy(Player p, int id) {
+                  Listing l = listings.get(id);
+                  if (l == null) {
+                      p.sendMessage(plugin.msg("That item was already sold or removed."));
+                      return;
+                  }
+                  if (l.seller.equals(p.getUniqueId())) {
+                      p.sendMessage(plugin.msg("That's your own listing. Use /ah cancel " + id + " to take it back."));
+                      return;
+                  }
+                  if (!plugin.withdraw(p.getUniqueId(), l.price)) {
+                      p.sendMessage(plugin.msg("You don't have enough money."));
+                      return;
+                  }
+                  listings.remove(id);
+
+                  double tax = plugin.getConfig().getDouble("auction.sale-tax-percent", 0.0);
+                  long payout = l.price - (long) Math.floor(l.price * tax / 100.0);
+                  plugin.deposit(l.seller, payout);
+                  giveItem(p, l.item);
+                  save();
+
+                  // Sync shop price & inflation for ANY item sold on AH
+                  plugin.getPrices().recordSale(l.item.getType(), l.price / (double) l.item.getAmount());
+
+                  p.sendMessage(plugin.msg("Bought " + l.item.getAmount() + "x " + pretty(l.item.getType().name())
+                          + " for " + EconomyPlugin.format(l.price) + "."));
+                  Player seller = Bukkit.getPlayer(l.seller);
+                  if (seller != null) {
+                      seller.sendMessage(plugin.msg(p.getName() + " bought your " + pretty(l.item.getType().name())
+                              + ". You received " + EconomyPlugin.format(payout) + (tax > 0 ? " after " + tax + "% tax." : ".")));
+                  }
+              }
+
+              private void removeOwn(Player p, int id) {
+                  Listing l = listings.remove(id);
+                  if (l == null) return;
+                  giveItem(p, l.item);
+                  save();
+                  p.sendMessage(plugin.msg("Listing " + id + " removed and the item returned to you."));
+              }
+
+              /** Median price per item across ALL active listings of this Material on /ah. */
+              public Double medianUnitPrice(Material m) {
+                  List<Double> unitPrices = new ArrayList<>();
+                  for (Listing l : listings.values()) {
+                      if (l.item.getType() != m) continue;
+                      unitPrices.add(l.price / (double) l.item.getAmount());
+                  }
+                  if (unitPrices.isEmpty()) return null;
+                  unitPrices.sort(Double::compare);
+                  return unitPrices.get(unitPrices.size() / 2);
+              }
+
+              private void giveItem(Player p, ItemStack item) {
+                  Map<Integer, ItemStack> leftover = p.getInventory().addItem(item.clone());
+                  for (ItemStack extra : leftover.values()) {
+                      p.getWorld().dropItemNaturally(p.getLocation(), extra);
+                  }
+              }
+
+              private String pretty(String raw) {
+                  StringBuilder sb = new StringBuilder();
+                  for (String part : raw.toLowerCase(Locale.ROOT).split("_")) {
+                      if (part.isEmpty()) continue;
+                      if (sb.length() > 0) sb.append(' ');
+                      sb.append(Character.toUpperCase(part.charAt(0))).append(part.substring(1));
+                  }
+                  return sb.toString();
+              }
+
+              private Component line(String label, String value, NamedTextColor valueColor) {
+                  return Component.text(label, NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false)
+                          .append(Component.text(value, valueColor).decoration(TextDecoration.ITALIC, false));
+              }
+
+              private ItemStack named(Material m, String name, NamedTextColor color) {
+                  ItemStack item = new ItemStack(m);
+                  ItemMeta meta = item.getItemMeta();
+                  meta.displayName(Component.text(name, color).decoration(TextDecoration.ITALIC, false));
+                  item.setItemMeta(meta);
+                  return item;
+              }
+          }
+          EOF
 
       - name: Write Clean EconomyPlugin.java
         run: |
