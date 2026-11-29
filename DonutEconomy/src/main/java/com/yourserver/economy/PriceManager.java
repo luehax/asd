@@ -17,16 +17,6 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-/**
- * Gives EVERY item in the game a price.
- *
- * Order of lookup:
- *   1. your own override in config.yml under "prices:" (or the old "sell-prices:")
- *   2. the built-in table of fixed values
- *   3. rules by name (tools, armor, ores, wood, wool, slabs/stairs from their base block, ...)
- *   4. a default (blocks 2, items 4)
- * Because of step 3 and 4, items added in future Minecraft updates are priced automatically.
- */
 public class PriceManager {
 
     private static final Map<String, Double> FIXED = new HashMap<>();
@@ -47,8 +37,7 @@ public class PriceManager {
                 "COOKIE", "COCOA_BEANS", "GOLD_NUGGET", "GLASS_BOTTLE", "GLOWSTONE_DUST", "ARROW", "SOUL_TORCH",
                 "SOUL_SAND", "SOUL_SOIL", "INK_SAC", "LEATHER_HORSE_ARMOR");
         p(4, "SPIDER_EYE", "COD", "COOKED_COD", "REDSTONE_TORCH");
-        p(5, "COAL", "REDSTONE", "CHICKEN", "RABBIT", "MUTTON", "SALMON", "BAKED_POTATO", "CANDLE", "BAKED_POTATO",
-                "WRITTEN_BOOK");
+        p(5, "COAL", "REDSTONE", "CHICKEN", "RABBIT", "MUTTON", "SALMON", "BAKED_POTATO", "CANDLE", "WRITTEN_BOOK");
         p(6, "APPLE", "BEEF", "PORKCHOP", "COPPER_INGOT", "LAPIS_LAZULI", "LEATHER");
         p(8, "GUNPOWDER", "SLIME_BALL", "QUARTZ", "AMETHYST_SHARD", "PRISMARINE_SHARD", "PUMPKIN", "TORCHFLOWER",
                 "FIREWORK_ROCKET", "FIREWORK_STAR", "COOKED_SALMON");
@@ -99,7 +88,6 @@ public class PriceManager {
         p(20000, "DRAGON_HEAD");
         p(25000, "ELYTRA");
         p(100000, "DRAGON_EGG");
-        // raw ore blocks and other 9x blocks
         p(90, "RAW_IRON_BLOCK");
         p(162, "RAW_GOLD_BLOCK");
         p(36, "RAW_COPPER_BLOCK");
@@ -162,23 +150,34 @@ public class PriceManager {
         }
     }
 
-    // ---------- inflation ----------
+    // ---------- active inflation ----------
 
-    /** 1.0 = normal price. Rises when players sell on the auction house above the shop price. */
     public double multiplier(Material m) {
         return inflation.getOrDefault(m, 1.0);
     }
 
-    /** Called after every auction house sale of a plain item. Only ever pushes prices UP. */
+    /** Called when an item is bought on /ah or filled on /orders. Pushes shop price toward market price. */
     public synchronized void recordSale(Material m, double unitPrice) {
+        recordMarketActivity(m, unitPrice, 1.0);
+    }
+
+    /** Called when an item is listed on /ah or ordered on /orders (weight = 0.35) or sold/filled (weight = 1.0). */
+    public synchronized void recordMarketActivity(Material m, double unitPrice, double weight) {
         if (!plugin.getConfig().getBoolean("inflation.enabled", true)) return;
         long ref = buyUnit(m);
         if (ref <= 0 || unitPrice <= ref) return;
-        double ratio = Math.min(unitPrice / ref, plugin.getConfig().getDouble("inflation.max-ratio-per-sale", 2.0));
-        double rate = plugin.getConfig().getDouble("inflation.rate", 0.1);
-        double max = plugin.getConfig().getDouble("inflation.max-multiplier", 5.0);
-        double old = multiplier(m);
-        inflation.put(m, Math.min(max, old * (1.0 + (ratio - 1.0) * rate)));
+
+        double maxRatio = plugin.getConfig().getDouble("inflation.max-ratio-per-sale", 3.0);
+        double ratio = Math.min(unitPrice / ref, maxRatio);
+        double rate = plugin.getConfig().getDouble("inflation.rate", 0.18) * weight;
+        double maxMult = plugin.getConfig().getDouble("inflation.max-multiplier", 25.0);
+
+        double oldMult = multiplier(m);
+        double nextMult = Math.min(maxMult, oldMult * (1.0 + (ratio - 1.0) * rate));
+        if (nextMult > oldMult) {
+            inflation.put(m, nextMult);
+            saveInflation();
+        }
     }
 
     public synchronized void saveInflation() {
@@ -192,7 +191,7 @@ public class PriceManager {
         }
     }
 
-    /** What the SHOP charges for one of this item (whole dollars, includes inflation). 0 = not for sale. */
+    /** What the SHOP charges for one of this item (includes active market inflation). */
     public long buyUnit(Material m) {
         double base = baseValue(m);
         if (base <= 0) return 0;
@@ -207,7 +206,6 @@ public class PriceManager {
 
     // ---------- shulker boxes and other containers ----------
 
-    /** The contents of a shulker box (or other container item) if it holds anything, else null. */
     public ItemStack[] containerContents(ItemStack item) {
         if (item == null || !item.hasItemMeta()) return null;
         ItemMeta meta = item.getItemMeta();
@@ -218,7 +216,6 @@ public class PriceManager {
         return null;
     }
 
-    /** Total sell value of everything sellable inside a container item. */
     public double containerValue(ItemStack item) {
         ItemStack[] contents = containerContents(item);
         if (contents == null) return 0;
@@ -230,7 +227,6 @@ public class PriceManager {
         return total;
     }
 
-    /** Removes everything sellable from inside a container item (the box itself stays). */
     public void emptySellable(ItemStack item) {
         if (item == null || !item.hasItemMeta()) return;
         ItemMeta meta = item.getItemMeta();
@@ -247,14 +243,12 @@ public class PriceManager {
 
     // ---------- public API ----------
 
-    /** The base value of one item of this type, or 0 if it can't be priced (air, etc). */
     public double baseValue(Material m) {
         String n = m.name();
         if (n.startsWith("LEGACY_") || m.isAir() || !m.isItem()) return 0;
         return cache.computeIfAbsent(m, this::compute);
     }
 
-    /** What the server pays for ONE of this exact item (handles AH prices, damage, enchants). 0 = unsellable. */
     public double sellUnit(ItemStack item) {
         if (item == null || item.getType().isAir()) return 0;
         double base = baseValue(item.getType());
@@ -266,13 +260,12 @@ public class PriceManager {
         double value = base * plugin.getConfig().getDouble("sell.payout-percent", 100.0) / 100.0
                 * multiplier(item.getType());
 
-        // Follow the auction house market, but keep it inside a safe band around the item's real value
         if (meta == null) {
             Double ref = plugin.getAuctions().medianUnitPrice(item.getType());
             if (ref != null) {
                 double target = ref * plugin.getConfig().getDouble("sell.ah-ratio", 0.6);
                 double lo = value * plugin.getConfig().getDouble("sell.ah-min-factor", 0.5);
-                double hi = value * plugin.getConfig().getDouble("sell.ah-max-factor", 2.0);
+                double hi = value * plugin.getConfig().getDouble("sell.ah-max-factor", 2.5);
                 value = Math.max(lo, Math.min(hi, target));
             }
         }
@@ -290,7 +283,6 @@ public class PriceManager {
         return value;
     }
 
-    /** What the server pays for the whole stack. */
     public double sellValue(ItemStack item) {
         if (item == null) return 0;
         return sellUnit(item) * item.getAmount();
@@ -370,7 +362,6 @@ public class PriceManager {
         return v != null ? v : 10;
     }
 
-    /** Slabs, stairs, walls and worked variants take their value from the base block. */
     private Double derive(String n, int depth) {
         for (int i = 0; i < SHAPES.length; i++) {
             if (n.endsWith(SHAPES[i])) {
