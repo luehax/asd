@@ -90,8 +90,6 @@ public class AuctionHouse implements Listener {
         load();
     }
 
-    // ---------- storage ----------
-
     private void load() {
         if (!file.exists()) return;
         YamlConfiguration yaml = YamlConfiguration.loadConfiguration(file);
@@ -141,8 +139,6 @@ public class AuctionHouse implements Listener {
         return plugin.getConfig().getInt("auction.max-listings", 10);
     }
 
-    // ---------- commands & tab completion ----------
-
     public void handleCommand(Player p, String[] args) {
         if (args.length == 0) {
             open(p, 0, false, "");
@@ -160,7 +156,6 @@ public class AuctionHouse implements Listener {
             case "cancel" -> cancel(p, args);
             case "mine" -> open(p, 0, true, "");
             default -> {
-                // Any other argument (e.g. "/ah crafting table" or "/ah diamond sword") opens filtered AH
                 String query = String.join(" ", args).trim();
                 open(p, 0, false, query);
             }
@@ -194,12 +189,7 @@ public class AuctionHouse implements Listener {
             p.sendMessage(plugin.msg("Invalid price. Examples: 500, 5k, 2.5m"));
             return;
         }
-        ItemStack hand = p.getInventory().getItemInMainHand();
-        if (hand.getType() == Material.AIR) {
-            p.sendMessage(plugin.msg("Hold the item you want to sell."));
-            return;
-        }
-        if (!createListingFromHand(p, price)) return;
+        createListingFromHand(p, price);
     }
 
     private boolean createListingFromHand(Player p, long price) {
@@ -221,10 +211,7 @@ public class AuctionHouse implements Listener {
         p.getInventory().setItemInMainHand(null);
         save();
 
-        // Active inflation: listing items above shop price nudges shop price upward
-        if (!listedItem.hasItemMeta()) {
-            plugin.getPrices().recordMarketActivity(listedItem.getType(), price / (double) listedItem.getAmount(), 0.35);
-        }
+        plugin.getPrices().recordMarketActivity(listedItem.getType(), price / (double) listedItem.getAmount(), 0.85);
 
         p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
         p.sendMessage(plugin.msg("Listed " + listedItem.getAmount() + "x " + pretty(listedItem.getType().name())
@@ -259,8 +246,6 @@ public class AuctionHouse implements Listener {
         p.sendMessage(plugin.msg("Listing " + id + " cancelled and the item returned."));
     }
 
-    // ---------- MAIN & SEARCHED AUCTION GUI ----------
-
     public void open(Player p, int page) {
         open(p, page, false, "");
     }
@@ -283,7 +268,6 @@ public class AuctionHouse implements Listener {
             all.add(l);
         }
 
-        // Most recently listed first
         all.sort(Comparator.comparingInt((Listing l) -> l.id).reversed());
         int pages = Math.max(1, (int) Math.ceil(all.size() / (double) PAGE_SIZE));
         page = Math.max(0, Math.min(page, pages - 1));
@@ -338,8 +322,6 @@ public class AuctionHouse implements Listener {
         p.openInventory(inv);
     }
 
-    // ---------- ZERO-CHAT-TYPING SELL GUI ----------
-
     public void openSellBuilder(Player p, ItemStack itemToSell) {
         if (itemToSell == null || itemToSell.getType() == Material.AIR) {
             p.sendMessage(plugin.msg("Hold the item you want to sell in your main hand first!"));
@@ -357,7 +339,6 @@ public class AuctionHouse implements Listener {
         ItemStack filler = named(Material.BLACK_STAINED_GLASS_PANE, " ", NamedTextColor.GRAY);
         for (int i = 0; i < 36; i++) h.inv.setItem(i, filler);
 
-        // Center preview of item being sold
         ItemStack preview = h.stagedItem.clone();
         ItemMeta pm = preview.getItemMeta();
         pm.lore(List.of(
@@ -367,23 +348,19 @@ public class AuctionHouse implements Listener {
         preview.setItemMeta(pm);
         h.inv.setItem(13, preview);
 
-        // Subtract buttons (Left side)
         h.inv.setItem(9, named(Material.RED_STAINED_GLASS_PANE, "-$10,000", NamedTextColor.RED));
         h.inv.setItem(10, named(Material.RED_STAINED_GLASS_PANE, "-$1,000", NamedTextColor.RED));
         h.inv.setItem(11, named(Material.RED_STAINED_GLASS_PANE, "-$100", NamedTextColor.RED));
         h.inv.setItem(12, named(Material.ORANGE_STAINED_GLASS_PANE, "Half Price (/2)", NamedTextColor.GOLD));
 
-        // Add buttons (Right side)
         h.inv.setItem(14, named(Material.LIME_STAINED_GLASS_PANE, "Double Price (x2)", NamedTextColor.GREEN));
         h.inv.setItem(15, named(Material.LIME_STAINED_GLASS_PANE, "+$100", NamedTextColor.GREEN));
         h.inv.setItem(16, named(Material.LIME_STAINED_GLASS_PANE, "+$1,000", NamedTextColor.GREEN));
         h.inv.setItem(17, named(Material.LIME_STAINED_GLASS_PANE, "+$10,000", NamedTextColor.GREEN));
 
-        // Big jump buttons on bottom row
         h.inv.setItem(28, named(Material.LIME_DYE, "+$100,000", NamedTextColor.GREEN));
         h.inv.setItem(29, named(Material.EMERALD, "+$1,000,000", NamedTextColor.GREEN));
 
-        // Cancel & Confirm
         h.inv.setItem(31, named(Material.BARRIER, "Cancel", NamedTextColor.RED));
         ItemStack confirm = named(Material.EMERALD_BLOCK, "CONFIRM LISTING (" + EconomyPlugin.format(h.price) + ")", NamedTextColor.GREEN);
         h.inv.setItem(33, confirm);
@@ -488,9 +465,8 @@ public class AuctionHouse implements Listener {
         plugin.deposit(l.seller, payout);
         giveItem(p, l.item);
         save();
-        if (!l.item.hasItemMeta()) {
-            plugin.getPrices().recordSale(l.item.getType(), l.price / (double) l.item.getAmount());
-        }
+
+        plugin.getPrices().recordSale(l.item.getType(), l.price / (double) l.item.getAmount());
 
         p.sendMessage(plugin.msg("Bought " + l.item.getAmount() + "x " + pretty(l.item.getType().name())
                 + " for " + EconomyPlugin.format(l.price) + "."));
@@ -512,7 +488,7 @@ public class AuctionHouse implements Listener {
     public Double medianUnitPrice(Material m) {
         List<Double> unitPrices = new ArrayList<>();
         for (Listing l : listings.values()) {
-            if (l.item.getType() != m || l.item.hasItemMeta()) continue;
+            if (l.item.getType() != m) continue;
             unitPrices.add(l.price / (double) l.item.getAmount());
         }
         if (unitPrices.isEmpty()) return null;
