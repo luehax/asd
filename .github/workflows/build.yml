@@ -16,7 +16,8 @@ jobs:
 
       - name: Write Clean EconomyPlugin.java
         run: |
-          cat << 'EOF' > DonutEconomy/src/main/java/com/yourserver/economy/EconomyPlugin.java
+          mkdir -p src/main/java/com/yourserver/economy
+          cat << 'EOF' > src/main/java/com/yourserver/economy/EconomyPlugin.java
           package com.yourserver.economy;
 
           import org.bukkit.Bukkit;
@@ -378,12 +379,13 @@ jobs:
           }
           EOF
 
-      - name: Build with Gradle
-        working-directory: DonutEconomy
-        run: chmod +x gradlew && ./gradlew build
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Run gradle build
+        run: gradle build
 
       - name: Upload JAR
         uses: actions/upload-artifact@v4
         with:
           name: DonutEconomy
-          path: DonutEconomy/build/libs/*.jar
+          path: build/libs/*.jar
