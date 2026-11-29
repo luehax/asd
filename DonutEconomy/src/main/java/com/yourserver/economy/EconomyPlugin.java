@@ -281,7 +281,7 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
     }
 
     private void handleBaltop(CommandSender sender) {
-        List> sorted = new ArrayList<>(balances.entrySet());
+        var sorted = new ArrayList<>(balances.entrySet());
         sorted.sort(Map.Entry.<UUID, Long>comparingByValue(Comparator.reverseOrder()));
         sender.sendMessage(ChatColor.GOLD + "=== Richest Players ===");
         int rank = 1;
