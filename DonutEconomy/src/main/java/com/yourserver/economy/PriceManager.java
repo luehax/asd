@@ -165,23 +165,18 @@ public class PriceManager {
         return base * plugin.getConfig().getDouble("shop.buy-markup", 1.5);
     }
 
-    /**
-     * Called ONLY when a player actually purchases an item on /ah.
-     * Increases inflation gradually by +5% per completed sale until it reaches the sold AH price,
-     * with anti-wash-trading cooldowns between the same buyer and seller.
-     */
     public synchronized void recordMarketActivity(Material m, double unitPrice, double weight) {
-    // Unfulfilled listings/orders do not inflate prices
-}
+        // Unfulfilled listings/orders do not inflate prices
+    }
 
-public synchronized void recordSale(Material m, double unitPrice) {
-    recordCompletedSale(m, unitPrice, null, null);
-}
-   public synchronized void recordCompletedSale(Material m, double soldUnitPrice, UUID buyer, UUID seller) {
+    public synchronized void recordSale(Material m, double unitPrice) {
+        recordCompletedSale(m, unitPrice, null, null);
+    }
+
+    public synchronized void recordCompletedSale(Material m, double soldUnitPrice, UUID buyer, UUID seller) {
         if (!plugin.getConfig().getBoolean("inflation.enabled", true)) return;
         if (buyer != null && buyer.equals(seller)) return;
 
-        // Prevent two players from trading the same item back and forth to manipulate prices
         if (buyer != null && seller != null) {
             String pairKey = (buyer.compareTo(seller) < 0 ? buyer + ":" + seller : seller + ":" + buyer) + ":" + m.name();
             long now = System.currentTimeMillis();
@@ -201,7 +196,6 @@ public synchronized void recordSale(Material m, double unitPrice) {
         double maxMult = plugin.getConfig().getDouble("inflation.max-multiplier", 50.0);
 
         if (soldUnitPrice > currentShopPrice) {
-            // INFLATE UP: Buyer paid MORE than current /shop price
             double targetMult = Math.min((soldUnitPrice * 1.05) / raw, maxMult);
             if (targetMult <= currentMult) return;
 
@@ -209,7 +203,6 @@ public synchronized void recordSale(Material m, double unitPrice) {
             inflation.put(m, nextMult);
             saveInflation();
         } else if (soldUnitPrice < currentShopPrice && currentMult > 1.0) {
-            // DEFLATE DOWN: Buyer bought for LESS than current inflated /shop price (floor = 1.0x base price)
             double targetMult = Math.max(1.0, (soldUnitPrice * 1.05) / raw);
             if (targetMult >= currentMult) return;
 
@@ -217,35 +210,6 @@ public synchronized void recordSale(Material m, double unitPrice) {
             inflation.put(m, nextMult);
             saveInflation();
         }
-       
-        double raw = rawShopUnit(m);
-        if (raw <= 0) return;
-
-        double currentMult = multiplier(m);
-        double currentShopPrice = raw * currentMult;
-
-        // Only inflate if the buyer actually paid MORE than the current /shop price
-        if (soldUnitPrice <= currentShopPrice) return;
-
-        // Target multiplier is the sold price (+5% buffer above AH)
-        double targetMult = (soldUnitPrice * 1.05) / raw;
-
-        // Cap maximum multiplier so a single glitched sale can never break the server economy
-        double maxMult = plugin.getConfig().getDouble("inflation.max-multiplier", 50.0);
-        targetMult = Math.min(targetMult, maxMult);
-        if (targetMult <= currentMult) return;
-
-        // Gradual +5% step per completed purchase (e.g. 1.00 -> 1.05 -> 1.1025...)
-        double stepPercent = plugin.getConfig().getDouble("inflation.step-percent", 5.0);
-        double nextMult = currentMult * (1.0 + (stepPercent / 100.0));
-
-        // Do not overshoot the actual sold price
-        if (nextMult > targetMult) {
-            nextMult = targetMult;
-        }
-
-        inflation.put(m, nextMult);
-        saveInflation();
     }
 
     public synchronized void saveInflation() {
@@ -315,7 +279,6 @@ public synchronized void recordSale(Material m, double unitPrice) {
         ItemMeta meta = item.hasItemMeta() ? item.getItemMeta() : null;
         if (meta != null && holdsContents(meta)) return 0;
 
-        // Scales strictly with earned inflation from completed /ah sales
         double value = base * (plugin.getConfig().getDouble("sell.payout-percent", 100.0) / 100.0)
                 * multiplier(item.getType());
 
@@ -330,7 +293,6 @@ public synchronized void recordSale(Material m, double unitPrice) {
             value *= 1.0 + 0.5 * es.getStoredEnchants().size();
         }
 
-        // Never allow /sell payout to exceed 85% of /shop buy price (blocks infinite buy -> /sell money loops)
         long shopBuy = buyUnit(item.getType());
         if (shopBuy > 0 && value > shopBuy * 0.85) {
             value = shopBuy * 0.85;
