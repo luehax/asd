@@ -120,14 +120,15 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
     }
 
     public synchronized boolean withdraw(UUID id, long amount) {
-        public synchronized void wipeAccount(UUID id) {
-        balances.remove(id);
-        save();
-    }
         long bal = getBalance(id);
         if (bal < amount) return false;
         setBalance(id, bal - amount);
         return true;
+    }
+
+    public synchronized void wipeAccount(UUID id) {
+        balances.remove(id);
+        save();
     }
 
     // ---------- events ----------
@@ -291,3 +292,82 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
             sender.sendMessage(ChatColor.YELLOW + "#" + rank + " " + ChatColor.WHITE + name
                     + ChatColor.GRAY + " - " + ChatColor.GREEN + format(e.getValue()));
             rank++;
+        }
+    }
+
+    private void handleWorth(CommandSender sender) {
+        if (!(sender instanceof Player p)) {
+            sender.sendMessage("Players only.");
+            return;
+        }
+        ItemStack hand = p.getInventory().getItemInMainHand();
+        if (hand.getType().isAir()) {
+            p.sendMessage(msg("Hold an item to see what it's worth."));
+            return;
+        }
+        double unit = prices.sellUnit(hand);
+        if (unit <= 0) {
+            p.sendMessage(msg("That item can't be sold."));
+            return;
+        }
+        String line = hand.getType().name() + " sells for " + ChatColor.GREEN + formatDecimal(unit)
+                + ChatColor.YELLOW + " each (" + hand.getAmount() + " = " + ChatColor.GREEN
+                + format((long) Math.floor(unit * hand.getAmount())) + ChatColor.YELLOW + ")";
+        Double ah = auctions.medianUnitPrice(hand.getType());
+        if (ah != null) line += ". Typical AH price: " + ChatColor.GREEN + formatDecimal(ah) + ChatColor.YELLOW;
+        p.sendMessage(msg(line));
+    }
+
+    private void handleEco(CommandSender sender, String[] args) {
+        if (!sender.hasPermission("donuteconomy.admin")) {
+            sender.sendMessage(msg("No permission."));
+            return;
+        }
+        if (args.length != 3) {
+            sender.sendMessage(msg("Usage: /eco <give|take|set> <player> <amount>"));
+            return;
+        }
+        OfflinePlayer target = Bukkit.getOfflinePlayerIfCached(args[1]);
+        if (target == null) {
+            sender.sendMessage(msg("Player not found."));
+            return;
+        }
+        long amount = parseAmount(args[2]);
+        if (amount < 1) {
+            sender.sendMessage(msg("Invalid amount."));
+            return;
+        }
+        UUID id = target.getUniqueId();
+        switch (args[0].toLowerCase(Locale.ROOT)) {
+            case "give" -> deposit(id, amount);
+            case "take" -> setBalance(id, getBalance(id) - amount);
+            case "set" -> setBalance(id, amount);
+            default -> {
+                sender.sendMessage(msg("Usage: /eco <give|take|set> <player> <amount>"));
+                return;
+            }
+        }
+        sender.sendMessage(msg(target.getName() + " now has " + ChatColor.GREEN + format(getBalance(id))));
+    }
+
+    @Override
+    public List<String> onTabComplete(CommandSender sender, Command cmd, String alias, String[] args) {
+        String name = cmd.getName().toLowerCase(Locale.ROOT);
+        List<String> out = new ArrayList<>();
+        if (name.equals("sell") && args.length == 1) {
+            out.add("hand");
+        } else if (name.equals("orders")) {
+            out.addAll(orders.tab(args));
+        } else if (name.equals("ah")) {
+            out.addAll(auctions.tab(args));
+        } else if (name.equals("eco") && args.length == 1) {
+            out.addAll(List.of("give", "take", "set"));
+        } else if ((name.equals("pay") && args.length == 1) || (name.equals("eco") && args.length == 2)
+                || (name.equals("balance") && args.length == 1)) {
+            for (Player p : Bukkit.getOnlinePlayers()) out.add(p.getName());
+        }
+        String last = args.length > 0 ? args[args.length - 1].toLowerCase(Locale.ROOT) : "";
+        out.removeIf(s -> !s.toLowerCase(Locale.ROOT).startsWith(last));
+        return out;
+    }
+}
