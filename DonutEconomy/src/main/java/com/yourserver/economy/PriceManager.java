@@ -150,34 +150,36 @@ public class PriceManager {
         }
     }
 
-    // ---------- active inflation ----------
-
     public double multiplier(Material m) {
         return inflation.getOrDefault(m, 1.0);
     }
 
-    /** Called when an item is bought on /ah or filled on /orders. Pushes shop price toward market price. */
+    private double rawShopUnit(Material m) {
+        double base = baseValue(m);
+        if (base <= 0) return 0;
+        if (plugin.getConfig().contains("shop-prices." + m.name())) {
+            return plugin.getConfig().getDouble("shop-prices." + m.name());
+        }
+        return base * plugin.getConfig().getDouble("shop.buy-markup", 1.5);
+    }
+
     public synchronized void recordSale(Material m, double unitPrice) {
         recordMarketActivity(m, unitPrice, 1.0);
     }
 
-    /** Called when an item is listed on /ah or ordered on /orders (weight = 0.35) or sold/filled (weight = 1.0). */
     public synchronized void recordMarketActivity(Material m, double unitPrice, double weight) {
         if (!plugin.getConfig().getBoolean("inflation.enabled", true)) return;
-        long ref = buyUnit(m);
-        if (ref <= 0 || unitPrice <= ref) return;
+        double raw = rawShopUnit(m);
+        if (raw <= 0 || unitPrice <= raw) return;
 
-        double maxRatio = plugin.getConfig().getDouble("inflation.max-ratio-per-sale", 3.0);
-        double ratio = Math.min(unitPrice / ref, maxRatio);
-        double rate = plugin.getConfig().getDouble("inflation.rate", 0.18) * weight;
-        double maxMult = plugin.getConfig().getDouble("inflation.max-multiplier", 25.0);
-
+        double targetMult = (unitPrice * 1.10) / raw;
         double oldMult = multiplier(m);
-        double nextMult = Math.min(maxMult, oldMult * (1.0 + (ratio - 1.0) * rate));
-        if (nextMult > oldMult) {
-            inflation.put(m, nextMult);
-            saveInflation();
-        }
+        if (targetMult <= oldMult) return;
+
+        double step = Math.min(1.0, Math.max(0.25, weight));
+        double nextMult = oldMult + (targetMult - oldMult) * step;
+        inflation.put(m, nextMult);
+        saveInflation();
     }
 
     public synchronized void saveInflation() {
@@ -191,20 +193,25 @@ public class PriceManager {
         }
     }
 
-    /** What the SHOP charges for one of this item (includes active market inflation). */
     public long buyUnit(Material m) {
-        double base = baseValue(m);
-        if (base <= 0) return 0;
-        double v;
-        if (plugin.getConfig().contains("shop-prices." + m.name())) {
-            v = plugin.getConfig().getDouble("shop-prices." + m.name());
-        } else {
-            v = base * plugin.getConfig().getDouble("shop.buy-markup", 1.5);
-        }
-        return Math.max(1, (long) Math.ceil(v * multiplier(m)));
-    }
+        double raw = rawShopUnit(m);
+        if (raw <= 0) return 0;
 
-    // ---------- shulker boxes and other containers ----------
+        double price = raw * multiplier(m);
+
+        if (plugin.getAuctions() != null) {
+            Double ahMedian = plugin.getAuctions().medianUnitPrice(m);
+            if (ahMedian != null && ahMedian > 0) {
+                double ahShopTarget = ahMedian * 1.10;
+                if (ahShopTarget > price) {
+                    price = ahShopTarget;
+                    inflation.put(m, price / raw);
+                }
+            }
+        }
+
+        return Math.max(1, (long) Math.ceil(price));
+    }
 
     public ItemStack[] containerContents(ItemStack item) {
         if (item == null || !item.hasItemMeta()) return null;
@@ -241,8 +248,6 @@ public class PriceManager {
         }
     }
 
-    // ---------- public API ----------
-
     public double baseValue(Material m) {
         String n = m.name();
         if (n.startsWith("LEGACY_") || m.isAir() || !m.isItem()) return 0;
@@ -260,14 +265,12 @@ public class PriceManager {
         double value = base * plugin.getConfig().getDouble("sell.payout-percent", 100.0) / 100.0
                 * multiplier(item.getType());
 
-        if (meta == null) {
-            Double ref = plugin.getAuctions().medianUnitPrice(item.getType());
-            if (ref != null) {
-                double target = ref * plugin.getConfig().getDouble("sell.ah-ratio", 0.6);
-                double lo = value * plugin.getConfig().getDouble("sell.ah-min-factor", 0.5);
-                double hi = value * plugin.getConfig().getDouble("sell.ah-max-factor", 2.5);
-                value = Math.max(lo, Math.min(hi, target));
-            }
+        Double ref = plugin.getAuctions() != null ? plugin.getAuctions().medianUnitPrice(item.getType()) : null;
+        if (ref != null) {
+            double target = ref * plugin.getConfig().getDouble("sell.ah-ratio", 0.6);
+            double lo = value * plugin.getConfig().getDouble("sell.ah-min-factor", 0.5);
+            double hi = value * plugin.getConfig().getDouble("sell.ah-max-factor", 2.5);
+            value = Math.max(lo, Math.min(hi, target));
         }
 
         if (meta instanceof Damageable d && item.getType().getMaxDurability() > 0) {
@@ -287,8 +290,6 @@ public class PriceManager {
         if (item == null) return 0;
         return sellUnit(item) * item.getAmount();
     }
-
-    // ---------- internals ----------
 
     private boolean holdsContents(ItemMeta meta) {
         if (meta instanceof BundleMeta b && b.hasItems()) return true;
