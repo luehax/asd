@@ -217,7 +217,7 @@ public synchronized void recordSale(Material m, double unitPrice) {
             inflation.put(m, nextMult);
             saveInflation();
         }
-    }
+       
         double raw = rawShopUnit(m);
         if (raw <= 0) return;
 
