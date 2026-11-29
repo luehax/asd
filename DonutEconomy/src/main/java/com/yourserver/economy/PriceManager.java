@@ -15,6 +15,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class PriceManager {
@@ -136,6 +137,7 @@ public class PriceManager {
     private final EconomyPlugin plugin;
     private final Map<Material, Double> cache = new ConcurrentHashMap<>();
     private final Map<Material, Double> inflation = new ConcurrentHashMap<>();
+    private final Map<String, Long> recentPairSales = new ConcurrentHashMap<>();
     private final File inflationFile;
 
     public PriceManager(EconomyPlugin plugin) {
@@ -145,7 +147,7 @@ public class PriceManager {
             YamlConfiguration yaml = YamlConfiguration.loadConfiguration(inflationFile);
             for (String key : yaml.getKeys(false)) {
                 Material m = Material.matchMaterial(key);
-                if (m != null) inflation.put(m, yaml.getDouble(key, 1.0));
+                if (m != null) inflation.put(m, Math.max(1.0, yaml.getDouble(key, 1.0)));
             }
         }
     }
@@ -163,21 +165,52 @@ public class PriceManager {
         return base * plugin.getConfig().getDouble("shop.buy-markup", 1.5);
     }
 
-    public synchronized void recordSale(Material m, double unitPrice) {
-        recordMarketActivity(m, unitPrice, 1.0);
-    }
-
-    public synchronized void recordMarketActivity(Material m, double unitPrice, double weight) {
+    /**
+     * Called ONLY when a player actually purchases an item on /ah.
+     * Increases inflation gradually by +5% per completed sale until it reaches the sold AH price,
+     * with anti-wash-trading cooldowns between the same buyer and seller.
+     */
+    public synchronized void recordCompletedSale(Material m, double soldUnitPrice, UUID buyer, UUID seller) {
         if (!plugin.getConfig().getBoolean("inflation.enabled", true)) return;
+        if (buyer != null && buyer.equals(seller)) return;
+
+        // Prevent two players from trading the same item back and forth to pump inflation
+        if (buyer != null && seller != null) {
+            String pairKey = (buyer.compareTo(seller) < 0 ? buyer + ":" + seller : seller + ":" + buyer) + ":" + m.name();
+            long now = System.currentTimeMillis();
+            Long lastTrade = recentPairSales.get(pairKey);
+            if (lastTrade != null && (now - lastTrade) < 10 * 60_000L) {
+                return;
+            }
+            recentPairSales.put(pairKey, now);
+        }
+
         double raw = rawShopUnit(m);
-        if (raw <= 0 || unitPrice <= raw) return;
+        if (raw <= 0) return;
 
-        double targetMult = (unitPrice * 1.10) / raw;
-        double oldMult = multiplier(m);
-        if (targetMult <= oldMult) return;
+        double currentMult = multiplier(m);
+        double currentShopPrice = raw * currentMult;
 
-        double step = Math.min(1.0, Math.max(0.25, weight));
-        double nextMult = oldMult + (targetMult - oldMult) * step;
+        // Only inflate if the buyer actually paid MORE than the current /shop price
+        if (soldUnitPrice <= currentShopPrice) return;
+
+        // Target multiplier is the sold price (+5% buffer above AH)
+        double targetMult = (soldUnitPrice * 1.05) / raw;
+
+        // Cap maximum multiplier so a single glitched sale can never break the server economy
+        double maxMult = plugin.getConfig().getDouble("inflation.max-multiplier", 50.0);
+        targetMult = Math.min(targetMult, maxMult);
+        if (targetMult <= currentMult) return;
+
+        // Gradual +5% step per completed purchase (e.g. 1.00 -> 1.05 -> 1.1025...)
+        double stepPercent = plugin.getConfig().getDouble("inflation.step-percent", 5.0);
+        double nextMult = currentMult * (1.0 + (stepPercent / 100.0));
+
+        // Do not overshoot the actual sold price
+        if (nextMult > targetMult) {
+            nextMult = targetMult;
+        }
+
         inflation.put(m, nextMult);
         saveInflation();
     }
@@ -196,20 +229,7 @@ public class PriceManager {
     public long buyUnit(Material m) {
         double raw = rawShopUnit(m);
         if (raw <= 0) return 0;
-
         double price = raw * multiplier(m);
-
-        if (plugin.getAuctions() != null) {
-            Double ahMedian = plugin.getAuctions().medianUnitPrice(m);
-            if (ahMedian != null && ahMedian > 0) {
-                double ahShopTarget = ahMedian * 1.10;
-                if (ahShopTarget > price) {
-                    price = ahShopTarget;
-                    inflation.put(m, price / raw);
-                }
-            }
-        }
-
         return Math.max(1, (long) Math.ceil(price));
     }
 
@@ -262,16 +282,9 @@ public class PriceManager {
         ItemMeta meta = item.hasItemMeta() ? item.getItemMeta() : null;
         if (meta != null && holdsContents(meta)) return 0;
 
-        double value = base * plugin.getConfig().getDouble("sell.payout-percent", 100.0) / 100.0
+        // Scales strictly with earned inflation from completed /ah sales
+        double value = base * (plugin.getConfig().getDouble("sell.payout-percent", 100.0) / 100.0)
                 * multiplier(item.getType());
-
-        Double ref = plugin.getAuctions() != null ? plugin.getAuctions().medianUnitPrice(item.getType()) : null;
-        if (ref != null) {
-            double target = ref * plugin.getConfig().getDouble("sell.ah-ratio", 0.6);
-            double lo = value * plugin.getConfig().getDouble("sell.ah-min-factor", 0.5);
-            double hi = value * plugin.getConfig().getDouble("sell.ah-max-factor", 2.5);
-            value = Math.max(lo, Math.min(hi, target));
-        }
 
         if (meta instanceof Damageable d && item.getType().getMaxDurability() > 0) {
             double left = 1.0 - d.getDamage() / (double) item.getType().getMaxDurability();
@@ -282,6 +295,12 @@ public class PriceManager {
         }
         if (meta instanceof EnchantmentStorageMeta es && es.hasStoredEnchants()) {
             value *= 1.0 + 0.5 * es.getStoredEnchants().size();
+        }
+
+        // Never allow /sell payout to exceed 85% of /shop buy price (blocks infinite buy -> /sell money loops)
+        long shopBuy = buyUnit(item.getType());
+        if (shopBuy > 0 && value > shopBuy * 0.85) {
+            value = shopBuy * 0.85;
         }
         return value;
     }
