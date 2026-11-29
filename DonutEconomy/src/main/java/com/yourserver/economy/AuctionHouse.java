@@ -211,7 +211,7 @@ public class AuctionHouse implements Listener {
         p.getInventory().setItemInMainHand(null);
         save();
 
-        plugin.getPrices().recordMarketActivity(listedItem.getType(), price / (double) listedItem.getAmount(), 0.85);
+    
 
         p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
         p.sendMessage(plugin.msg("Listed " + listedItem.getAmount() + "x " + pretty(listedItem.getType().name())
@@ -466,7 +466,7 @@ public class AuctionHouse implements Listener {
         giveItem(p, l.item);
         save();
 
-        plugin.getPrices().recordSale(l.item.getType(), l.price / (double) l.item.getAmount());
+        plugin.getPrices().recordCompletedSale(l.item.getType(), l.price / (double) l.item.getAmount(), p.getUniqueId(), l.seller);
 
         p.sendMessage(plugin.msg("Bought " + l.item.getAmount() + "x " + pretty(l.item.getType().name())
                 + " for " + EconomyPlugin.format(l.price) + "."));
