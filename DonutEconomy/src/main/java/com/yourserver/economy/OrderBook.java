@@ -22,19 +22,8 @@ import org.bukkit.inventory.meta.ItemMeta;
 
 import java.io.File;
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.UUID;
+import java.util.*;
 
-/**
- * /orders - players post BUY orders ("I want 500 diamonds at $150 each").
- * The money is held in escrow. Other players fill an order by handing over items and are paid instantly.
- * The buyer collects the delivered items from /orders mine.
- */
 public class OrderBook implements Listener {
 
     private static final int PAGE_SIZE = 45;
@@ -68,6 +57,24 @@ public class OrderBook implements Listener {
         OrderHolder(int page, boolean mine) {
             this.page = page;
             this.mine = mine;
+        }
+
+        @Override
+        public Inventory getInventory() {
+            return inv;
+        }
+    }
+
+    private static final class OrderBuilderHolder implements InventoryHolder {
+        Material material;
+        int amount;
+        long priceEach;
+        Inventory inv;
+
+        OrderBuilderHolder(Material material, int amount, long priceEach) {
+            this.material = material;
+            this.amount = amount;
+            this.priceEach = priceEach;
         }
 
         @Override
@@ -136,11 +143,19 @@ public class OrderBook implements Listener {
             return;
         }
         switch (args[0].toLowerCase(Locale.ROOT)) {
-            case "create", "new" -> create(p, args);
+            case "create", "new" -> {
+                if (args.length == 1) {
+                    ItemStack hand = p.getInventory().getItemInMainHand();
+                    Material startMat = (!hand.getType().isAir() && plugin.getPrices().baseValue(hand.getType()) > 0)
+                            ? hand.getType() : Material.DIAMOND;
+                    openOrderBuilder(p, startMat);
+                } else {
+                    create(p, args);
+                }
+            }
             case "mine" -> open(p, 0, true);
             case "cancel" -> cancelCommand(p, args);
-            default -> p.sendMessage(plugin.msg("Usage: /orders, /orders create <item> <amount> <price each>, "
-                    + "/orders mine, /orders cancel <id>"));
+            default -> p.sendMessage(plugin.msg("Usage: /orders, /orders create, /orders mine, /orders cancel <id>"));
         }
     }
 
@@ -162,7 +177,7 @@ public class OrderBook implements Listener {
 
     private void create(Player p, String[] args) {
         if (args.length != 4) {
-            p.sendMessage(plugin.msg("Usage: /orders create <item> <amount> <price each>  (example: /orders create diamond 64 150)"));
+            openOrderBuilder(p, Material.DIAMOND);
             return;
         }
         Material m = Material.matchMaterial(args[1]);
@@ -172,33 +187,43 @@ public class OrderBook implements Listener {
         }
         long amount = plugin.parseAmount(args[2]);
         long price = plugin.parseAmount(args[3]);
+        placeOrder(p, m, (int) amount, price);
+    }
+
+    private boolean placeOrder(Player p, Material m, int amount, long price) {
         long maxAmount = plugin.getConfig().getLong("orders.max-amount", 100000);
         if (amount < 1 || amount > maxAmount || price < 1) {
             p.sendMessage(plugin.msg("Amount must be 1 to " + maxAmount + " and the price at least $1."));
-            return;
+            return false;
         }
         int maxOrders = plugin.getConfig().getInt("orders.max-per-player", 10);
         long owned = orders.values().stream().filter(o -> o.owner.equals(p.getUniqueId())).count();
         if (owned >= maxOrders) {
             p.sendMessage(plugin.msg("You can only have " + maxOrders + " orders at once."));
-            return;
+            return false;
         }
         long cost;
         try {
-            cost = Math.multiplyExact(amount, price);
+            cost = Math.multiplyExact((long) amount, price);
         } catch (ArithmeticException ex) {
             p.sendMessage(plugin.msg("That order is too big."));
-            return;
+            return false;
         }
         if (!plugin.withdraw(p.getUniqueId(), cost)) {
             p.sendMessage(plugin.msg("You need " + EconomyPlugin.format(cost) + " to place that order."));
-            return;
+            return false;
         }
-        Order o = new Order(nextId++, p.getUniqueId(), p.getName(), m, price, (int) amount, 0);
+        Order o = new Order(nextId++, p.getUniqueId(), p.getName(), m, price, amount, 0);
         orders.put(o.id, o);
         save();
+
+        // Active inflation: buy orders placed above current shop price push shop price up
+        plugin.getPrices().recordMarketActivity(m, price, 0.35);
+
+        p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
         p.sendMessage(plugin.msg("Order #" + o.id + " placed: " + amount + "x " + m.name() + " at "
-                + EconomyPlugin.format(price) + " each. " + EconomyPlugin.format(cost) + " is held until it's filled or cancelled."));
+                + EconomyPlugin.format(price) + " each. " + EconomyPlugin.format(cost) + " is held until filled or cancelled."));
+        return true;
     }
 
     private void cancelCommand(Player p, String[] args) {
@@ -271,25 +296,129 @@ public class OrderBook implements Listener {
         inv.setItem(47, named(mine ? Material.BARREL : Material.CHEST,
                 mine ? "Back to all orders" : "Your orders", NamedTextColor.AQUA));
 
-        ItemStack help = new ItemStack(Material.BOOK);
-        ItemMeta hm = help.getItemMeta();
-        hm.displayName(line("Place an order", NamedTextColor.GOLD));
+        ItemStack createBtn = new ItemStack(Material.EMERALD_BLOCK);
+        ItemMeta hm = createBtn.getItemMeta();
+        hm.displayName(line("+ Place New Order (GUI)", NamedTextColor.GREEN));
         hm.lore(List.of(
-                line("/orders create <item> <amount> <price each>", NamedTextColor.YELLOW),
-                line("Example: /orders create diamond 64 150", NamedTextColor.GRAY),
-                line("Your money is held until the order is done.", NamedTextColor.GRAY)));
-        help.setItemMeta(hm);
-        inv.setItem(49, help);
+                line("Click to choose item, quantity & price in GUI!", NamedTextColor.YELLOW),
+                line("Tip: Hold an item first or click any item inside", NamedTextColor.GRAY),
+                line("your inventory while in the builder!", NamedTextColor.GRAY)));
+        createBtn.setItemMeta(hm);
+        inv.setItem(49, createBtn);
 
         if (page < pages - 1) inv.setItem(53, named(Material.ARROW, "Next page", NamedTextColor.YELLOW));
         p.openInventory(inv);
     }
 
+    // ---------- ZERO-CHAT-TYPING ORDER BUILDER GUI ----------
+
+    public void openOrderBuilder(Player p, Material initialMat) {
+        long defaultPrice = Math.max(5L, plugin.getPrices().buyUnit(initialMat));
+        OrderBuilderHolder holder = new OrderBuilderHolder(initialMat, 64, defaultPrice);
+        Inventory inv = Bukkit.createInventory(holder, 45, Component.text("Create Buy Order"));
+        holder.inv = inv;
+        renderOrderBuilder(p, holder);
+        p.openInventory(inv);
+    }
+
+    private void renderOrderBuilder(Player p, OrderBuilderHolder h) {
+        ItemStack filler = named(Material.BLACK_STAINED_GLASS_PANE, " ", NamedTextColor.GRAY);
+        for (int i = 0; i < 45; i++) h.inv.setItem(i, filler);
+
+        long totalCost = (long) h.amount * h.priceEach;
+
+        // Top Center: Selected Item Preview (clicking any item in bottom player inventory switches the item!)
+        ItemStack preview = new ItemStack(h.material, Math.min(64, h.amount));
+        ItemMeta pm = preview.getItemMeta();
+        pm.lore(List.of(
+                line("Quantity: " + h.amount, NamedTextColor.YELLOW),
+                line("Price Each: " + EconomyPlugin.format(h.priceEach), NamedTextColor.GREEN),
+                line("Total Escrow: " + EconomyPlugin.format(totalCost), NamedTextColor.GOLD),
+                Component.empty(),
+                line("Click any item in your inventory below", NamedTextColor.AQUA),
+                line("to change the ordered item!", NamedTextColor.AQUA)
+        ));
+        preview.setItemMeta(pm);
+        h.inv.setItem(4, preview);
+
+        // Row 2: Quantity Adjusters
+        h.inv.setItem(10, named(Material.RED_STAINED_GLASS_PANE, "-64 Qty", NamedTextColor.RED));
+        h.inv.setItem(11, named(Material.RED_STAINED_GLASS_PANE, "-16 Qty", NamedTextColor.RED));
+        h.inv.setItem(12, named(Material.RED_STAINED_GLASS_PANE, "-1 Qty", NamedTextColor.RED));
+        h.inv.setItem(13, named(Material.CHEST, "Quantity: " + h.amount, NamedTextColor.YELLOW));
+        h.inv.setItem(14, named(Material.LIME_STAINED_GLASS_PANE, "+1 Qty", NamedTextColor.GREEN));
+        h.inv.setItem(15, named(Material.LIME_STAINED_GLASS_PANE, "+16 Qty", NamedTextColor.GREEN));
+        h.inv.setItem(16, named(Material.LIME_STAINED_GLASS_PANE, "+64 Qty", NamedTextColor.GREEN));
+
+        // Row 3: Price Each Adjusters
+        h.inv.setItem(19, named(Material.RED_STAINED_GLASS_PANE, "-$1,000 Each", NamedTextColor.RED));
+        h.inv.setItem(20, named(Material.RED_STAINED_GLASS_PANE, "-$100 Each", NamedTextColor.RED));
+        h.inv.setItem(21, named(Material.RED_STAINED_GLASS_PANE, "-$10 Each", NamedTextColor.RED));
+        h.inv.setItem(22, named(Material.GOLD_INGOT, "Price Each: " + EconomyPlugin.format(h.priceEach), NamedTextColor.GOLD));
+        h.inv.setItem(23, named(Material.LIME_STAINED_GLASS_PANE, "+$10 Each", NamedTextColor.GREEN));
+        h.inv.setItem(24, named(Material.LIME_STAINED_GLASS_PANE, "+$100 Each", NamedTextColor.GREEN));
+        h.inv.setItem(25, named(Material.LIME_STAINED_GLASS_PANE, "+$1,000 Each", NamedTextColor.GREEN));
+
+        // Bottom Row: Cancel & Confirm
+        h.inv.setItem(38, named(Material.BARRIER, "Cancel", NamedTextColor.RED));
+        h.inv.setItem(40, named(Material.EMERALD_BLOCK, "CONFIRM ORDER (" + EconomyPlugin.format(totalCost) + ")", NamedTextColor.GREEN));
+        h.inv.setItem(42, named(Material.LIME_DYE, "Double Price Each (x2)", NamedTextColor.AQUA));
+    }
+
     @EventHandler
     public void onClick(InventoryClickEvent e) {
+        if (!(e.getWhoClicked() instanceof Player p)) return;
+
+        if (e.getInventory().getHolder() instanceof OrderBuilderHolder ob) {
+            e.setCancelled(true);
+            // Clicking an item in player's own inventory selects that item type for the order!
+            if (e.getClickedInventory() != null && e.getClickedInventory().equals(p.getInventory())) {
+                ItemStack clicked = e.getCurrentItem();
+                if (clicked != null && !clicked.getType().isAir() && plugin.getPrices().baseValue(clicked.getType()) > 0) {
+                    ob.material = clicked.getType();
+                    ob.priceEach = Math.max(5L, plugin.getPrices().buyUnit(ob.material));
+                    p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.3f);
+                    renderOrderBuilder(p, ob);
+                }
+                return;
+            }
+            if (e.getClickedInventory() != e.getInventory()) return;
+
+            p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+            switch (e.getRawSlot()) {
+                case 10 -> ob.amount = Math.max(1, ob.amount - 64);
+                case 11 -> ob.amount = Math.max(1, ob.amount - 16);
+                case 12 -> ob.amount = Math.max(1, ob.amount - 1);
+                case 14 -> ob.amount = Math.min(100_000, ob.amount + 1);
+                case 15 -> ob.amount = Math.min(100_000, ob.amount + 16);
+                case 16 -> ob.amount = Math.min(100_000, ob.amount + 64);
+                case 19 -> ob.priceEach = Math.max(1, ob.priceEach - 1_000);
+                case 20 -> ob.priceEach = Math.max(1, ob.priceEach - 100);
+                case 21 -> ob.priceEach = Math.max(1, ob.priceEach - 10);
+                case 23 -> ob.priceEach += 10;
+                case 24 -> ob.priceEach += 100;
+                case 25 -> ob.priceEach += 1_000;
+                case 42 -> ob.priceEach = Math.min(1_000_000_000L, ob.priceEach * 2);
+                case 38 -> {
+                    Bukkit.getScheduler().runTask(plugin, () -> open(p, 0, false));
+                    return;
+                }
+                case 40 -> {
+                    Bukkit.getScheduler().runTask(plugin, () -> {
+                        p.closeInventory();
+                        if (placeOrder(p, ob.material, ob.amount, ob.priceEach)) {
+                            open(p, 0, false);
+                        }
+                    });
+                    return;
+                }
+            }
+            renderOrderBuilder(p, ob);
+            return;
+        }
+
         if (!(e.getInventory().getHolder() instanceof OrderHolder h)) return;
         e.setCancelled(true);
-        if (!(e.getWhoClicked() instanceof Player p)) return;
         if (e.getClickedInventory() != e.getInventory()) return;
 
         int raw = e.getRawSlot();
@@ -303,6 +432,13 @@ public class OrderBook implements Listener {
         }
         if (raw == 47) {
             Bukkit.getScheduler().runTask(plugin, () -> open(p, 0, !h.mine));
+            return;
+        }
+        if (raw == 49) {
+            ItemStack hand = p.getInventory().getItemInMainHand();
+            Material startMat = (!hand.getType().isAir() && plugin.getPrices().baseValue(hand.getType()) > 0)
+                    ? hand.getType() : Material.DIAMOND;
+            Bukkit.getScheduler().runTask(plugin, () -> openOrderBuilder(p, startMat));
             return;
         }
         Integer id = h.slotToId.get(raw);
@@ -322,7 +458,9 @@ public class OrderBook implements Listener {
 
     @EventHandler
     public void onDrag(InventoryDragEvent e) {
-        if (e.getInventory().getHolder() instanceof OrderHolder) e.setCancelled(true);
+        if (e.getInventory().getHolder() instanceof OrderHolder || e.getInventory().getHolder() instanceof OrderBuilderHolder) {
+            e.setCancelled(true);
+        }
     }
 
     // ---------- actions ----------
@@ -335,7 +473,6 @@ public class OrderBook implements Listener {
         return have;
     }
 
-    /** Hand over items from your inventory to someone else's order and get paid right away. */
     private void fill(Player p, Order o) {
         int have = countPlain(p, o.material);
         if (have < 1) {
@@ -362,6 +499,9 @@ public class OrderBook implements Listener {
         o.remaining -= give;
         o.delivered += give;
         save();
+
+        // Active inflation: filling orders above shop price pushes shop price up
+        plugin.getPrices().recordSale(o.material, o.priceEach);
 
         p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 1f, 1f);
         p.sendMessage(plugin.msg("You delivered " + give + "x " + o.material.name() + " and earned "
@@ -405,8 +545,6 @@ public class OrderBook implements Listener {
             left -= n;
         }
     }
-
-    // ---------- helpers ----------
 
     private Component line(String text, NamedTextColor color) {
         return Component.text(text, color).decoration(TextDecoration.ITALIC, false);
