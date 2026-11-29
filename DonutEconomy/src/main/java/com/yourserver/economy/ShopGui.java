@@ -27,24 +27,15 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
-/**
- * /shop
- *  - Admins (donuteconomy.admin) click an EMPTY slot to add any item: a picker opens with random
- *    suggestions and a chat search. Shift-right-click an item to remove it.
- *  - Items that can be enchanted open an enchantment chooser; every enchantment raises the price.
- *  - Everything else: left-click buys 1, right-click buys 16, shift-click buys 64.
- */
 public class ShopGui implements Listener {
 
     private static final int PAGE_SIZE = 45;
@@ -108,6 +99,8 @@ public class ShopGui implements Listener {
         final Material material;
         final List<Enchantment> list;
         final Map<Enchantment, Integer> selected = new LinkedHashMap<>();
+        long lastClickMs = 0L;
+        int lastSlot = -1;
         Inventory inv;
 
         EnchantHolder(Material material, List<Enchantment> list) {
@@ -152,7 +145,6 @@ public class ShopGui implements Listener {
             }
             return;
         }
-        // First run: fill the shop from the old config list so it isn't empty
         ConfigurationSection old = plugin.getConfig().getConfigurationSection("shop-prices");
         if (old != null) {
             int i = 0;
@@ -181,6 +173,10 @@ public class ShopGui implements Listener {
 
     private boolean isAdmin(Player p) {
         return p.hasPermission("donuteconomy.admin");
+    }
+
+    private boolean isBedrock(Player p) {
+        return p.getUniqueId().getMostSignificantBits() == 0L;
     }
 
     private void later(Runnable r) {
@@ -227,7 +223,6 @@ public class ShopGui implements Listener {
         return ENCHANT_PRICES.getOrDefault(key, 200L);
     }
 
-    /** Enchantments that can go on this item (curses left out). Empty = not enchantable. */
     private List<Enchantment> applicable(Material m) {
         List<Enchantment> cached = applicableCache.get(m);
         if (cached != null) return cached;
@@ -256,6 +251,7 @@ public class ShopGui implements Listener {
         holder.inv = inv;
 
         boolean admin = isAdmin(p);
+        boolean bedrock = isBedrock(p);
         for (int i = 0; i < PAGE_SIZE; i++) {
             Material m = slots.get(page * PAGE_SIZE + i);
             if (m == null) continue;
@@ -265,12 +261,16 @@ public class ShopGui implements Listener {
             long price = plugin.getPrices().buyUnit(m);
             if (!applicable(m).isEmpty()) {
                 lore.add(line("From " + EconomyPlugin.format(price), NamedTextColor.GREEN));
-                lore.add(line("Click to choose enchantments", NamedTextColor.YELLOW));
+                lore.add(line(bedrock ? "Tap to choose enchantments" : "Click to choose enchantments", NamedTextColor.YELLOW));
             } else {
                 lore.add(line("Price: " + EconomyPlugin.format(price) + " each", NamedTextColor.GREEN));
-                lore.add(line("Left-click: buy 1", NamedTextColor.GRAY));
-                lore.add(line("Right-click: buy 16", NamedTextColor.GRAY));
-                lore.add(line("Shift-click: buy 64", NamedTextColor.GRAY));
+                if (bedrock) {
+                    lore.add(line("Tap: buy 1 | Shift-tap: buy 64", NamedTextColor.GRAY));
+                } else {
+                    lore.add(line("Left-click: buy 1", NamedTextColor.GRAY));
+                    lore.add(line("Right-click: buy 16", NamedTextColor.GRAY));
+                    lore.add(line("Shift-click: buy 64", NamedTextColor.GRAY));
+                }
             }
             if (admin) lore.add(line("Admin: shift-right-click to remove", NamedTextColor.RED));
             meta.lore(lore);
@@ -324,9 +324,16 @@ public class ShopGui implements Listener {
             later(() -> openEnchant(p, m));
             return;
         }
-        int amount = (click == ClickType.SHIFT_LEFT || click == ClickType.SHIFT_RIGHT) ? 64
-                : click == ClickType.RIGHT ? 16 : click == ClickType.LEFT ? 1 : 0;
+
+        int amount;
+        if (isBedrock(p)) {
+            amount = (click == ClickType.SHIFT_LEFT || click == ClickType.SHIFT_RIGHT) ? 64 : 1;
+        } else {
+            amount = (click == ClickType.SHIFT_LEFT || click == ClickType.SHIFT_RIGHT) ? 64
+                    : click == ClickType.RIGHT ? 16 : click == ClickType.LEFT ? 1 : 0;
+        }
         if (amount == 0) return;
+
         long cost = plugin.getPrices().buyUnit(m) * amount;
         if (!plugin.withdraw(p.getUniqueId(), cost)) {
             p.sendMessage(plugin.msg("You need " + EconomyPlugin.format(cost) + " to buy that."));
@@ -353,7 +360,6 @@ public class ShopGui implements Listener {
         return allItems;
     }
 
-    /** Random suggestions to scroll through before searching. */
     public void openPicker(Player p, int target) {
         List<Material> list = new ArrayList<>(allItems());
         Collections.shuffle(list, rng);
@@ -488,6 +494,7 @@ public class ShopGui implements Listener {
     private void fillEnchant(Player p, EnchantHolder h) {
         Inventory inv = h.inv;
         inv.clear();
+        boolean bedrock = isBedrock(p);
         for (int i = 0; i < h.list.size() && i < PAGE_SIZE; i++) {
             Enchantment en = h.list.get(i);
             int level = h.selected.getOrDefault(en, 0);
@@ -498,8 +505,12 @@ public class ShopGui implements Listener {
             List<Component> lore = new ArrayList<>();
             lore.add(line("Max level: " + roman(en.getMaxLevel()), NamedTextColor.GRAY));
             lore.add(line("Price: " + EconomyPlugin.format(enchantPrice(en)) + " per level", NamedTextColor.GREEN));
-            lore.add(line("Left-click: level up", NamedTextColor.YELLOW));
-            lore.add(line("Right-click: level down", NamedTextColor.YELLOW));
+            if (bedrock) {
+                lore.add(line("Tap: cycle level (0 -> " + roman(en.getMaxLevel()) + ")", NamedTextColor.YELLOW));
+            } else {
+                lore.add(line("Left-click: level up", NamedTextColor.YELLOW));
+                lore.add(line("Right-click: level down", NamedTextColor.YELLOW));
+            }
             meta.lore(lore);
             icon.setItemMeta(meta);
             inv.setItem(i, icon);
@@ -553,21 +564,33 @@ public class ShopGui implements Listener {
             return;
         }
         if (raw < 0 || raw >= h.list.size() || raw >= PAGE_SIZE) return;
+
         Enchantment en = h.list.get(raw);
         int level = h.selected.getOrDefault(en, 0);
-        ClickType click = e.getClick();
-        if (click == ClickType.RIGHT || click == ClickType.SHIFT_RIGHT) {
-            level--;
-        } else if (click == ClickType.LEFT || click == ClickType.SHIFT_LEFT) {
-            level++;
+
+        if (isBedrock(p)) {
+            long now = System.currentTimeMillis();
+            if (raw == h.lastSlot && (now - h.lastClickMs) < 120L) {
+                return; // Ignore duplicate Geyser packet on the same tap
+            }
+            h.lastSlot = raw;
+            h.lastClickMs = now;
+            level = (level >= en.getMaxLevel()) ? 0 : level + 1;
         } else {
-            return;
+            ClickType click = e.getClick();
+            if (click == ClickType.RIGHT || click == ClickType.SHIFT_RIGHT) {
+                level--;
+            } else if (click == ClickType.LEFT || click == ClickType.SHIFT_LEFT) {
+                level++;
+            } else {
+                return;
+            }
+            if (level > en.getMaxLevel()) level = en.getMaxLevel();
         }
-        if (level > en.getMaxLevel()) level = en.getMaxLevel();
+
         if (level <= 0) {
             h.selected.remove(en);
         } else {
-            // enchantments that can't go together replace each other, like in vanilla
             for (Enchantment other : new ArrayList<>(h.selected.keySet())) {
                 if (!other.equals(en) && other.conflictsWith(en)) h.selected.remove(other);
             }
