@@ -120,6 +120,10 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
     }
 
     public synchronized boolean withdraw(UUID id, long amount) {
+        public synchronized void wipeAccount(UUID id) {
+        balances.remove(id);
+        save();
+    }
         long bal = getBalance(id);
         if (bal < amount) return false;
         setBalance(id, bal - amount);
