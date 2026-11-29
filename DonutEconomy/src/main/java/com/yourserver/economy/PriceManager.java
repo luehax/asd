@@ -177,11 +177,11 @@ public class PriceManager {
 public synchronized void recordSale(Material m, double unitPrice) {
     recordCompletedSale(m, unitPrice, null, null);
 }
-    public synchronized void recordCompletedSale(Material m, double soldUnitPrice, UUID buyer, UUID seller) {
+   public synchronized void recordCompletedSale(Material m, double soldUnitPrice, UUID buyer, UUID seller) {
         if (!plugin.getConfig().getBoolean("inflation.enabled", true)) return;
         if (buyer != null && buyer.equals(seller)) return;
 
-        // Prevent two players from trading the same item back and forth to pump inflation
+        // Prevent two players from trading the same item back and forth to manipulate prices
         if (buyer != null && seller != null) {
             String pairKey = (buyer.compareTo(seller) < 0 ? buyer + ":" + seller : seller + ":" + buyer) + ":" + m.name();
             long now = System.currentTimeMillis();
@@ -192,6 +192,32 @@ public synchronized void recordSale(Material m, double unitPrice) {
             recentPairSales.put(pairKey, now);
         }
 
+        double raw = rawShopUnit(m);
+        if (raw <= 0) return;
+
+        double currentMult = multiplier(m);
+        double currentShopPrice = raw * currentMult;
+        double stepPercent = plugin.getConfig().getDouble("inflation.step-percent", 5.0);
+        double maxMult = plugin.getConfig().getDouble("inflation.max-multiplier", 50.0);
+
+        if (soldUnitPrice > currentShopPrice) {
+            // INFLATE UP: Buyer paid MORE than current /shop price
+            double targetMult = Math.min((soldUnitPrice * 1.05) / raw, maxMult);
+            if (targetMult <= currentMult) return;
+
+            double nextMult = Math.min(targetMult, currentMult * (1.0 + (stepPercent / 100.0)));
+            inflation.put(m, nextMult);
+            saveInflation();
+        } else if (soldUnitPrice < currentShopPrice && currentMult > 1.0) {
+            // DEFLATE DOWN: Buyer bought for LESS than current inflated /shop price (floor = 1.0x base price)
+            double targetMult = Math.max(1.0, (soldUnitPrice * 1.05) / raw);
+            if (targetMult >= currentMult) return;
+
+            double nextMult = Math.max(targetMult, currentMult * (1.0 - (stepPercent / 100.0)));
+            inflation.put(m, nextMult);
+            saveInflation();
+        }
+    }
         double raw = rawShopUnit(m);
         if (raw <= 0) return;
 
