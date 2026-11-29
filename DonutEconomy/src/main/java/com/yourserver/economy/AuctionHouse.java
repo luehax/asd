@@ -1,12 +1,11 @@
 package com.yourserver.economy;
 
-import io.papermc.paper.event.player.AsyncChatEvent;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextDecoration;
-import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
+import org.bukkit.Sound;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
@@ -18,18 +17,12 @@ import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.plugin.Plugin;
 
 import java.io.File;
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
-import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
+import java.lang.reflect.Method;
+import java.util.*;
 
 public class AuctionHouse implements Listener {
 
@@ -54,12 +47,30 @@ public class AuctionHouse implements Listener {
     private static final class AhHolder implements InventoryHolder {
         final int page;
         final boolean mine;
+        final String filter;
         final Map<Integer, Integer> slotToId = new HashMap<>();
         Inventory inv;
 
-        AhHolder(int page, boolean mine) {
+        AhHolder(int page, boolean mine, String filter) {
             this.page = page;
             this.mine = mine;
+            this.filter = filter;
+        }
+
+        @Override
+        public Inventory getInventory() {
+            return inv;
+        }
+    }
+
+    private static final class SellBuilderHolder implements InventoryHolder {
+        ItemStack stagedItem;
+        long price;
+        Inventory inv;
+
+        SellBuilderHolder(ItemStack stagedItem, long price) {
+            this.stagedItem = stagedItem;
+            this.price = price;
         }
 
         @Override
@@ -72,7 +83,6 @@ public class AuctionHouse implements Listener {
     private final Map<Integer, Listing> listings = new LinkedHashMap<>();
     private final File file;
     private int nextId = 1;
-    private final Set<UUID> pendingSell = ConcurrentHashMap.newKeySet();
 
     public AuctionHouse(EconomyPlugin plugin) {
         this.plugin = plugin;
@@ -119,24 +129,64 @@ public class AuctionHouse implements Listener {
         }
     }
 
-    // ---------- commands ----------
+    private int getMaxListingsFor(UUID uuid) {
+        Plugin ranks = Bukkit.getPluginManager().getPlugin("StrudsRanks");
+        if (ranks != null && ranks.isEnabled()) {
+            try {
+                Method m = ranks.getClass().getMethod("getMaxAuctions", UUID.class);
+                Object res = m.invoke(ranks, uuid);
+                if (res instanceof Integer max && max > 0) return max;
+            } catch (Exception ignored) {}
+        }
+        return plugin.getConfig().getInt("auction.max-listings", 10);
+    }
+
+    // ---------- commands & tab completion ----------
 
     public void handleCommand(Player p, String[] args) {
         if (args.length == 0) {
-            open(p, 0);
+            open(p, 0, false, "");
             return;
         }
-        switch (args[0].toLowerCase()) {
-            case "sell" -> sell(p, args);
+        String sub = args[0].toLowerCase(Locale.ROOT);
+        switch (sub) {
+            case "sell" -> {
+                if (args.length == 1) {
+                    openSellBuilder(p, p.getInventory().getItemInMainHand());
+                } else {
+                    sell(p, args);
+                }
+            }
             case "cancel" -> cancel(p, args);
-            case "mine" -> mine(p);
-            default -> p.sendMessage(plugin.msg("Usage: /ah, /ah sell <price>, /ah mine, /ah cancel <id>"));
+            case "mine" -> open(p, 0, true, "");
+            default -> {
+                // Any other argument (e.g. "/ah crafting table" or "/ah diamond sword") opens filtered AH
+                String query = String.join(" ", args).trim();
+                open(p, 0, false, query);
+            }
         }
+    }
+
+    public List<String> tab(String[] args) {
+        List<String> out = new ArrayList<>();
+        if (args.length == 1) {
+            out.addAll(List.of("sell", "mine", "cancel"));
+            String prefix = args[0].toLowerCase(Locale.ROOT);
+            for (Material m : Material.values()) {
+                if (out.size() >= 45) break;
+                if (m.name().startsWith("LEGACY_") || m.isAir() || !m.isItem()) continue;
+                String name = m.name().toLowerCase(Locale.ROOT).replace('_', ' ');
+                if (name.startsWith(prefix) || m.name().toLowerCase(Locale.ROOT).startsWith(prefix)) {
+                    out.add(name);
+                }
+            }
+        }
+        return out;
     }
 
     private void sell(Player p, String[] args) {
         if (args.length != 2) {
-            p.sendMessage(plugin.msg("Usage: /ah sell <price>  (sells the whole stack in your hand)"));
+            openSellBuilder(p, p.getInventory().getItemInMainHand());
             return;
         }
         long price = plugin.parseAmount(args[1]);
@@ -149,18 +199,37 @@ public class AuctionHouse implements Listener {
             p.sendMessage(plugin.msg("Hold the item you want to sell."));
             return;
         }
-        int max = plugin.getConfig().getInt("auction.max-listings", 10);
+        if (!createListingFromHand(p, price)) return;
+    }
+
+    private boolean createListingFromHand(Player p, long price) {
+        ItemStack hand = p.getInventory().getItemInMainHand();
+        if (hand.getType() == Material.AIR) {
+            p.sendMessage(plugin.msg("Hold the item you want to list in your main hand."));
+            return false;
+        }
+        int max = getMaxListingsFor(p.getUniqueId());
         long owned = listings.values().stream().filter(l -> l.seller.equals(p.getUniqueId())).count();
         if (owned >= max) {
             p.sendMessage(plugin.msg("You can only have " + max + " listings at once."));
-            return;
+            return false;
         }
-        Listing l = new Listing(nextId++, p.getUniqueId(), p.getName(), hand.clone(), price);
+
+        ItemStack listedItem = hand.clone();
+        Listing l = new Listing(nextId++, p.getUniqueId(), p.getName(), listedItem, price);
         listings.put(l.id, l);
         p.getInventory().setItemInMainHand(null);
         save();
-        p.sendMessage(plugin.msg("Listed " + hand.getAmount() + "x " + hand.getType().name()
+
+        // Active inflation: listing items above shop price nudges shop price upward
+        if (!listedItem.hasItemMeta()) {
+            plugin.getPrices().recordMarketActivity(listedItem.getType(), price / (double) listedItem.getAmount(), 0.35);
+        }
+
+        p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
+        p.sendMessage(plugin.msg("Listed " + listedItem.getAmount() + "x " + pretty(listedItem.getType().name())
                 + " for " + EconomyPlugin.format(price) + " (ID " + l.id + ")."));
+        return true;
     }
 
     private void cancel(Player p, String[] args) {
@@ -190,35 +259,40 @@ public class AuctionHouse implements Listener {
         p.sendMessage(plugin.msg("Listing " + id + " cancelled and the item returned."));
     }
 
-    private void mine(Player p) {
-        boolean any = false;
-        for (Listing l : listings.values()) {
-            if (!l.seller.equals(p.getUniqueId())) continue;
-            any = true;
-            p.sendMessage(plugin.msg("ID " + l.id + ": " + l.item.getAmount() + "x " + l.item.getType().name()
-                    + " for " + EconomyPlugin.format(l.price)));
-        }
-        if (!any) p.sendMessage(plugin.msg("You have no active listings."));
-    }
-
-    // ---------- GUI ----------
+    // ---------- MAIN & SEARCHED AUCTION GUI ----------
 
     public void open(Player p, int page) {
-        open(p, page, false);
+        open(p, page, false, "");
     }
 
     public void open(Player p, int page, boolean mine) {
+        open(p, page, mine, "");
+    }
+
+    public void open(Player p, int page, boolean mine, String filter) {
+        String cleanFilter = (filter == null) ? "" : filter.trim();
+        String normFilter = cleanFilter.toLowerCase(Locale.ROOT).replace('_', ' ');
+
         List<Listing> all = new ArrayList<>();
         for (Listing l : listings.values()) {
-            if (!mine || l.seller.equals(p.getUniqueId())) all.add(l);
+            if (mine && !l.seller.equals(p.getUniqueId())) continue;
+            if (!normFilter.isEmpty()) {
+                String matName = l.item.getType().name().toLowerCase(Locale.ROOT).replace('_', ' ');
+                if (!matName.contains(normFilter)) continue;
+            }
+            all.add(l);
         }
+
+        // Most recently listed first
         all.sort(Comparator.comparingInt((Listing l) -> l.id).reversed());
         int pages = Math.max(1, (int) Math.ceil(all.size() / (double) PAGE_SIZE));
         page = Math.max(0, Math.min(page, pages - 1));
 
-        AhHolder holder = new AhHolder(page, mine);
+        AhHolder holder = new AhHolder(page, mine, cleanFilter);
+        String header = mine ? "Your Listings"
+                : (!cleanFilter.isEmpty() ? "AH Search: " + cleanFilter : "Auction House");
         Inventory inv = Bukkit.createInventory(holder, 54,
-                Component.text((mine ? "Your Listings" : "Auction House") + " - Page " + (page + 1) + "/" + pages));
+                Component.text(header + " - Page " + (page + 1) + "/" + pages));
         holder.inv = inv;
 
         int start = page * PAGE_SIZE;
@@ -244,38 +318,137 @@ public class AuctionHouse implements Listener {
         for (int s = 45; s < 54; s++) inv.setItem(s, filler);
         if (page > 0) inv.setItem(45, named(Material.ARROW, "Previous page", NamedTextColor.YELLOW));
         if (page < pages - 1) inv.setItem(53, named(Material.ARROW, "Next page", NamedTextColor.YELLOW));
-        inv.setItem(49, named(Material.GOLD_INGOT,
-                "Balance: " + EconomyPlugin.format(plugin.getBalance(p.getUniqueId())), NamedTextColor.GOLD));
 
         inv.setItem(47, named(mine ? Material.BARREL : Material.CHEST,
                 mine ? "Back to all listings" : "Your listings", NamedTextColor.AQUA));
-        inv.setItem(51, named(Material.EMERALD, "Sell item in hand", NamedTextColor.GREEN));
+
+        if (!cleanFilter.isEmpty()) {
+            inv.setItem(48, named(Material.BARRIER, "Clear Search (" + cleanFilter + ")", NamedTextColor.RED));
+        }
+
+        inv.setItem(49, named(Material.GOLD_INGOT,
+                "Balance: " + EconomyPlugin.format(plugin.getBalance(p.getUniqueId())), NamedTextColor.GOLD));
+
+        ItemStack sellBtn = named(Material.EMERALD, "Sell item in hand (GUI)", NamedTextColor.GREEN);
+        ItemMeta sm = sellBtn.getItemMeta();
+        sm.lore(List.of(Component.text("Click to open the price builder GUI", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false)));
+        sellBtn.setItemMeta(sm);
+        inv.setItem(51, sellBtn);
 
         p.openInventory(inv);
     }
 
+    // ---------- ZERO-CHAT-TYPING SELL GUI ----------
+
+    public void openSellBuilder(Player p, ItemStack itemToSell) {
+        if (itemToSell == null || itemToSell.getType() == Material.AIR) {
+            p.sendMessage(plugin.msg("Hold the item you want to sell in your main hand first!"));
+            return;
+        }
+        long suggested = Math.max(10L, Math.round(plugin.getPrices().buyUnit(itemToSell.getType()) * itemToSell.getAmount()));
+        SellBuilderHolder holder = new SellBuilderHolder(itemToSell.clone(), suggested);
+        Inventory inv = Bukkit.createInventory(holder, 36, Component.text("List Item on Auction House"));
+        holder.inv = inv;
+        renderSellBuilder(p, holder);
+        p.openInventory(inv);
+    }
+
+    private void renderSellBuilder(Player p, SellBuilderHolder h) {
+        ItemStack filler = named(Material.BLACK_STAINED_GLASS_PANE, " ", NamedTextColor.GRAY);
+        for (int i = 0; i < 36; i++) h.inv.setItem(i, filler);
+
+        // Center preview of item being sold
+        ItemStack preview = h.stagedItem.clone();
+        ItemMeta pm = preview.getItemMeta();
+        pm.lore(List.of(
+                line("Listing Price: ", EconomyPlugin.format(h.price), NamedTextColor.GREEN),
+                line("Shop Value: ", EconomyPlugin.format(plugin.getPrices().buyUnit(h.stagedItem.getType()) * h.stagedItem.getAmount()), NamedTextColor.GRAY)
+        ));
+        preview.setItemMeta(pm);
+        h.inv.setItem(13, preview);
+
+        // Subtract buttons (Left side)
+        h.inv.setItem(9, named(Material.RED_STAINED_GLASS_PANE, "-$10,000", NamedTextColor.RED));
+        h.inv.setItem(10, named(Material.RED_STAINED_GLASS_PANE, "-$1,000", NamedTextColor.RED));
+        h.inv.setItem(11, named(Material.RED_STAINED_GLASS_PANE, "-$100", NamedTextColor.RED));
+        h.inv.setItem(12, named(Material.ORANGE_STAINED_GLASS_PANE, "Half Price (/2)", NamedTextColor.GOLD));
+
+        // Add buttons (Right side)
+        h.inv.setItem(14, named(Material.LIME_STAINED_GLASS_PANE, "Double Price (x2)", NamedTextColor.GREEN));
+        h.inv.setItem(15, named(Material.LIME_STAINED_GLASS_PANE, "+$100", NamedTextColor.GREEN));
+        h.inv.setItem(16, named(Material.LIME_STAINED_GLASS_PANE, "+$1,000", NamedTextColor.GREEN));
+        h.inv.setItem(17, named(Material.LIME_STAINED_GLASS_PANE, "+$10,000", NamedTextColor.GREEN));
+
+        // Big jump buttons on bottom row
+        h.inv.setItem(28, named(Material.LIME_DYE, "+$100,000", NamedTextColor.GREEN));
+        h.inv.setItem(29, named(Material.EMERALD, "+$1,000,000", NamedTextColor.GREEN));
+
+        // Cancel & Confirm
+        h.inv.setItem(31, named(Material.BARRIER, "Cancel", NamedTextColor.RED));
+        ItemStack confirm = named(Material.EMERALD_BLOCK, "CONFIRM LISTING (" + EconomyPlugin.format(h.price) + ")", NamedTextColor.GREEN);
+        h.inv.setItem(33, confirm);
+    }
+
     @EventHandler
     public void onClick(InventoryClickEvent e) {
+        if (!(e.getWhoClicked() instanceof Player p)) return;
+
+        if (e.getInventory().getHolder() instanceof SellBuilderHolder sh) {
+            e.setCancelled(true);
+            if (e.getClickedInventory() != e.getInventory()) return;
+            p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+            switch (e.getRawSlot()) {
+                case 9 -> sh.price = Math.max(1, sh.price - 10_000);
+                case 10 -> sh.price = Math.max(1, sh.price - 1_000);
+                case 11 -> sh.price = Math.max(1, sh.price - 100);
+                case 12 -> sh.price = Math.max(1, sh.price / 2);
+                case 14 -> sh.price = Math.min(1_000_000_000_000L, sh.price * 2);
+                case 15 -> sh.price += 100;
+                case 16 -> sh.price += 1_000;
+                case 17 -> sh.price += 10_000;
+                case 28 -> sh.price += 100_000;
+                case 29 -> sh.price += 1_000_000;
+                case 31 -> {
+                    Bukkit.getScheduler().runTask(plugin, () -> open(p, 0, false, ""));
+                    return;
+                }
+                case 33 -> {
+                    Bukkit.getScheduler().runTask(plugin, () -> {
+                        p.closeInventory();
+                        if (createListingFromHand(p, sh.price)) {
+                            open(p, 0, false, "");
+                        }
+                    });
+                    return;
+                }
+            }
+            renderSellBuilder(p, sh);
+            return;
+        }
+
         if (!(e.getInventory().getHolder() instanceof AhHolder h)) return;
         e.setCancelled(true);
-        if (!(e.getWhoClicked() instanceof Player p)) return;
         if (e.getClickedInventory() == null || e.getClickedInventory() != e.getInventory()) return;
 
         int slot = e.getRawSlot();
         if (slot == 45 && h.page > 0) {
-            Bukkit.getScheduler().runTask(plugin, () -> open(p, h.page - 1, h.mine));
+            Bukkit.getScheduler().runTask(plugin, () -> open(p, h.page - 1, h.mine, h.filter));
             return;
         }
         if (slot == 53) {
-            Bukkit.getScheduler().runTask(plugin, () -> open(p, h.page + 1, h.mine));
+            Bukkit.getScheduler().runTask(plugin, () -> open(p, h.page + 1, h.mine, h.filter));
             return;
         }
         if (slot == 47) {
-            Bukkit.getScheduler().runTask(plugin, () -> open(p, 0, !h.mine));
+            Bukkit.getScheduler().runTask(plugin, () -> open(p, 0, !h.mine, ""));
+            return;
+        }
+        if (slot == 48 && !h.filter.isEmpty()) {
+            Bukkit.getScheduler().runTask(plugin, () -> open(p, 0, false, ""));
             return;
         }
         if (slot == 51) {
-            startSell(p);
+            Bukkit.getScheduler().runTask(plugin, () -> openSellBuilder(p, p.getInventory().getItemInMainHand()));
             return;
         }
         Integer id = h.slotToId.get(slot);
@@ -283,13 +456,15 @@ public class AuctionHouse implements Listener {
             Listing clicked = listings.get(id);
             if (clicked != null && clicked.seller.equals(p.getUniqueId())) removeOwn(p, id);
             else buy(p, id);
-            Bukkit.getScheduler().runTask(plugin, () -> open(p, h.page, h.mine));
+            Bukkit.getScheduler().runTask(plugin, () -> open(p, h.page, h.mine, h.filter));
         }
     }
 
     @EventHandler
     public void onDrag(InventoryDragEvent e) {
-        if (e.getInventory().getHolder() instanceof AhHolder) e.setCancelled(true);
+        if (e.getInventory().getHolder() instanceof AhHolder || e.getInventory().getHolder() instanceof SellBuilderHolder) {
+            e.setCancelled(true);
+        }
     }
 
     private void buy(Player p, int id) {
@@ -317,16 +492,14 @@ public class AuctionHouse implements Listener {
             plugin.getPrices().recordSale(l.item.getType(), l.price / (double) l.item.getAmount());
         }
 
-        p.sendMessage(plugin.msg("Bought " + l.item.getAmount() + "x " + l.item.getType().name()
+        p.sendMessage(plugin.msg("Bought " + l.item.getAmount() + "x " + pretty(l.item.getType().name())
                 + " for " + EconomyPlugin.format(l.price) + "."));
         Player seller = Bukkit.getPlayer(l.seller);
         if (seller != null) {
-            seller.sendMessage(plugin.msg(p.getName() + " bought your " + l.item.getType().name()
+            seller.sendMessage(plugin.msg(p.getName() + " bought your " + pretty(l.item.getType().name())
                     + ". You received " + EconomyPlugin.format(payout) + (tax > 0 ? " after " + tax + "% tax." : ".")));
         }
     }
-
-    // ---------- own listings / chat price input / market data ----------
 
     private void removeOwn(Player p, int id) {
         Listing l = listings.remove(id);
@@ -336,37 +509,6 @@ public class AuctionHouse implements Listener {
         p.sendMessage(plugin.msg("Listing " + id + " removed and the item returned to you."));
     }
 
-    private void startSell(Player p) {
-        ItemStack hand = p.getInventory().getItemInMainHand();
-        if (hand.getType().isAir()) {
-            p.sendMessage(plugin.msg("Hold the item you want to sell first, then click Sell item again."));
-            return;
-        }
-        double unit = plugin.getPrices().sellUnit(hand);
-        pendingSell.add(p.getUniqueId());
-        String hint = unit > 0 ? " Server value: " + EconomyPlugin.formatDecimal(unit * hand.getAmount()) + "." : "";
-        p.sendMessage(plugin.msg("Type your price for " + hand.getAmount() + "x " + hand.getType().name()
-                + " in chat (like 5k or 2.5m), or type cancel." + hint));
-        Bukkit.getScheduler().runTask(plugin, () -> p.closeInventory());
-    }
-
-    @EventHandler
-    public void onChat(AsyncChatEvent e) {
-        Player p = e.getPlayer();
-        if (!pendingSell.contains(p.getUniqueId())) return;
-        e.setCancelled(true);
-        pendingSell.remove(p.getUniqueId());
-        String text = PlainTextComponentSerializer.plainText().serialize(e.message()).trim();
-        Bukkit.getScheduler().runTask(plugin, () -> {
-            if (text.equalsIgnoreCase("cancel")) {
-                p.sendMessage(plugin.msg("Listing cancelled."));
-                return;
-            }
-            sell(p, new String[]{"sell", text});
-        });
-    }
-
-    /** Middle price per item of plain (unenchanted, unnamed) listings of this type, or null if none. */
     public Double medianUnitPrice(Material m) {
         List<Double> unitPrices = new ArrayList<>();
         for (Listing l : listings.values()) {
@@ -378,13 +520,21 @@ public class AuctionHouse implements Listener {
         return unitPrices.get(unitPrices.size() / 2);
     }
 
-    // ---------- helpers ----------
-
     private void giveItem(Player p, ItemStack item) {
         Map<Integer, ItemStack> leftover = p.getInventory().addItem(item.clone());
         for (ItemStack extra : leftover.values()) {
             p.getWorld().dropItemNaturally(p.getLocation(), extra);
         }
+    }
+
+    private String pretty(String raw) {
+        StringBuilder sb = new StringBuilder();
+        for (String part : raw.toLowerCase(Locale.ROOT).split("_")) {
+            if (part.isEmpty()) continue;
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(Character.toUpperCase(part.charAt(0))).append(part.substring(1));
+        }
+        return sb.toString();
     }
 
     private Component line(String label, String value, NamedTextColor valueColor) {
