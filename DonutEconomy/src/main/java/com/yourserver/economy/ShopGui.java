@@ -100,7 +100,6 @@ public class ShopGui implements Listener {
         final List<Enchantment> list;
         final Map<Enchantment, Integer> selected = new LinkedHashMap<>();
         long lastClickMs = 0L;
-        int lastSlot = -1;
         Inventory inv;
 
         EnchantHolder(Material material, List<Enchantment> list) {
@@ -176,7 +175,9 @@ public class ShopGui implements Listener {
     }
 
     private boolean isBedrock(Player p) {
-        return p.getUniqueId().getMostSignificantBits() == 0L;
+        return p.getUniqueId().getMostSignificantBits() == 0L
+                || p.getName().startsWith(".")
+                || p.getName().startsWith("*");
     }
 
     private void later(Runnable r) {
@@ -508,7 +509,7 @@ public class ShopGui implements Listener {
             if (bedrock) {
                 lore.add(line("Tap: cycle level (0 -> " + roman(en.getMaxLevel()) + ")", NamedTextColor.YELLOW));
             } else {
-                lore.add(line("Left-click: level up", NamedTextColor.YELLOW));
+                lore.add(line("Left-click: level up (wraps at max)", NamedTextColor.YELLOW));
                 lore.add(line("Right-click: level down", NamedTextColor.YELLOW));
             }
             meta.lore(lore);
@@ -549,7 +550,7 @@ public class ShopGui implements Listener {
         }
         if (raw == 53) {
             h.selected.clear();
-            fillEnchant(p, h);
+            later(() -> fillEnchant(p, h));
             return;
         }
         if (raw == 49) {
@@ -560,32 +561,25 @@ public class ShopGui implements Listener {
             }
             give(p, buildItem(h));
             p.sendMessage(plugin.msg("Bought " + pretty(h.material.name()) + " for " + EconomyPlugin.format(total) + "."));
-            fillEnchant(p, h);
+            later(() -> fillEnchant(p, h));
             return;
         }
         if (raw < 0 || raw >= h.list.size() || raw >= PAGE_SIZE) return;
 
+        ClickType click = e.getClick();
+        if (click == ClickType.DOUBLE_CLICK || click == ClickType.CREATIVE) return;
+
+        long now = System.currentTimeMillis();
+        if (now - h.lastClickMs < 150L) return;
+        h.lastClickMs = now;
+
         Enchantment en = h.list.get(raw);
         int level = h.selected.getOrDefault(en, 0);
 
-        if (isBedrock(p)) {
-            long now = System.currentTimeMillis();
-            if (raw == h.lastSlot && (now - h.lastClickMs) < 120L) {
-                return; // Ignore duplicate Geyser packet on the same tap
-            }
-            h.lastSlot = raw;
-            h.lastClickMs = now;
-            level = (level >= en.getMaxLevel()) ? 0 : level + 1;
+        if (!isBedrock(p) && (click == ClickType.RIGHT || click == ClickType.SHIFT_RIGHT)) {
+            level = (level <= 0) ? en.getMaxLevel() : level - 1;
         } else {
-            ClickType click = e.getClick();
-            if (click == ClickType.RIGHT || click == ClickType.SHIFT_RIGHT) {
-                level--;
-            } else if (click == ClickType.LEFT || click == ClickType.SHIFT_LEFT) {
-                level++;
-            } else {
-                return;
-            }
-            if (level > en.getMaxLevel()) level = en.getMaxLevel();
+            level = (level >= en.getMaxLevel()) ? 0 : level + 1;
         }
 
         if (level <= 0) {
@@ -596,7 +590,7 @@ public class ShopGui implements Listener {
             }
             h.selected.put(en, level);
         }
-        fillEnchant(p, h);
+        later(() -> fillEnchant(p, h));
     }
 
     // ---------- events ----------
