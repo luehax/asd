@@ -235,7 +235,7 @@ public class AuctionHouse implements Listener {
             p.sendMessage(plugin.msg("No listing with that ID."));
             return;
         }
-        if (!l.seller.equals(p.getUniqueId()) && !p.hasPermission("donuteconomy.admin")) {
+        if (!l.seller.equals(p.getUniqueId()) && !p.hasPermission("strudeconomy.admin") && !p.hasPermission("donuteconomy.admin")) {
             p.sendMessage(plugin.msg("That's not your listing."));
             return;
         }
