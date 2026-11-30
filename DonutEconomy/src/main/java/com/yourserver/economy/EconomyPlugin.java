@@ -130,6 +130,17 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
         balances.remove(id);
         save();
     }
+    public UUID getBaltopFirst() {
+        UUID richest = null;
+        long highest = 0L;
+        for (Map.Entry<UUID, Long> e : balances.entrySet()) {
+            if (e.getValue() > highest) {
+                highest = e.getValue();
+                richest = e.getKey();
+            }
+        }
+        return richest;
+    }
 
     // ---------- events ----------
 
