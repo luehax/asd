@@ -1,4 +1,4 @@
-name: Build DonutEconomy JAR
+name: Build StrudEconomy JAR
 on:
   push:
   workflow_dispatch:
@@ -14,6 +14,11 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
+      - name: Rebrand Configs & Sources to StrudEconomy
+        working-directory: DonutEconomy
+        run: |
+          find . -type f \( -name "*.yml" -o -name "*.gradle" -o -name "*.kts" -o -name "*.java" \) -exec sed -i 's/DonutEconomy/StrudEconomy/g; s/donuteconomy/strudeconomy/g' {} +
+
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Run gradle build
@@ -23,6 +28,6 @@ jobs:
       - name: Upload JAR
         uses: actions/upload-artifact@v4
         with:
-          name: DonutEconomy
+          name: StrudEconomy
           path: DonutEconomy/build/libs/*.jar
           if-no-files-found: error
