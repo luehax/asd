@@ -128,15 +128,16 @@ public class AuctionHouse implements Listener {
     }
 
     private int getMaxListingsFor(UUID uuid) {
+        int fallback = Math.max(20, plugin.getConfig().getInt("auction.max-listings", 20));
         Plugin ranks = Bukkit.getPluginManager().getPlugin("StrudsRanks");
         if (ranks != null && ranks.isEnabled()) {
             try {
                 Method m = ranks.getClass().getMethod("getMaxAuctions", UUID.class);
                 Object res = m.invoke(ranks, uuid);
-                if (res instanceof Integer max && max > 0) return max;
+                if (res instanceof Integer max && max > 0) return Math.max(20, max);
             } catch (Exception ignored) {}
         }
-        return plugin.getConfig().getInt("auction.max-listings", 10);
+        return fallback;
     }
 
     public void handleCommand(Player p, String[] args) {
@@ -210,8 +211,6 @@ public class AuctionHouse implements Listener {
         listings.put(l.id, l);
         p.getInventory().setItemInMainHand(null);
         save();
-
-    
 
         p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
         p.sendMessage(plugin.msg("Listed " + listedItem.getAmount() + "x " + pretty(listedItem.getType().name())
