@@ -13,10 +13,14 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -41,14 +45,17 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
 
     @Override
     public void onEnable() {
+        migrateLegacyDonutData();
         saveDefaultConfig();
         startingBalance = getConfig().getLong("starting-balance", 100);
         dataFile = new File(getDataFolder(), "balances.yml");
         load();
 
         for (String name : List.of("balance", "pay", "baltop", "sell", "worth", "eco", "ah", "shop", "sidebar", "orders")) {
-            getCommand(name).setExecutor(this);
-            getCommand(name).setTabCompleter(this);
+            if (getCommand(name) != null) {
+                getCommand(name).setExecutor(this);
+                getCommand(name).setTabCompleter(this);
+            }
         }
         getServer().getPluginManager().registerEvents(this, this);
         prices = new PriceManager(this);
@@ -69,6 +76,7 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
 
         // Autosave every 5 minutes
         getServer().getScheduler().runTaskTimerAsynchronously(this, this::save, 6000L, 6000L);
+        getLogger().info("StrudEconomy enabled!");
     }
 
     @Override
@@ -76,6 +84,31 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
         save();
         if (auctions != null) auctions.save();
         if (sidebar != null) sidebar.shutdown();
+    }
+
+    /**
+     * Automatically copies balances, auctions, playtime, and inflation data from
+     * plugins/DonutEconomy/ into plugins/StrudEconomy/ on first boot so nothing is lost.
+     */
+    private void migrateLegacyDonutData() {
+        File parent = getDataFolder().getParentFile();
+        if (parent == null) return;
+        File legacyFolder = new File(parent, "DonutEconomy");
+        if (!legacyFolder.exists() || !legacyFolder.isDirectory()) return;
+
+        getDataFolder().mkdirs();
+        for (String fileName : List.of("balances.yml", "auctions.yml", "playtime.yml", "inflation.yml", "orders.yml", "config.yml")) {
+            File src = new File(legacyFolder, fileName);
+            File dst = new File(getDataFolder(), fileName);
+            if (src.exists() && !dst.exists()) {
+                try {
+                    Files.copy(src.toPath(), dst.toPath(), StandardCopyOption.COPY_ATTRIBUTES);
+                    getLogger().info("Migrated " + fileName + " from DonutEconomy -> StrudEconomy.");
+                } catch (IOException e) {
+                    getLogger().warning("Failed migrating " + fileName + ": " + e.getMessage());
+                }
+            }
+        }
     }
 
     // ---------- storage ----------
@@ -130,6 +163,7 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
         balances.remove(id);
         save();
     }
+
     public UUID getBaltopFirst() {
         UUID richest = null;
         long highest = 0L;
@@ -163,7 +197,6 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
         return ChatColor.GOLD + getConfig().getString("chat-prefix", "[StrudSMP]") + " " + ChatColor.YELLOW + text;
     }
 
-    /** Formats 1500 -> $1.5K, 2000000 -> $2M, 1000000000 -> $1B */
     public static String format(long amount) {
         if (amount >= 1_000_000_000L) return "$" + trim(amount / 1_000_000_000.0) + "B";
         if (amount >= 1_000_000L) return "$" + trim(amount / 1_000_000.0) + "M";
@@ -171,7 +204,6 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
         return "$" + amount;
     }
 
-    /** Like format(), but keeps cents for small numbers (0.5 -> $0.5, 1500.7 -> $1.5K). */
     public static String formatDecimal(double d) {
         if (d >= 100) return format(Math.round(d));
         return "$" + trim(d);
@@ -183,7 +215,6 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
         return s;
     }
 
-    /** Parses 500, 1,500, 5k, 2.5m, 1b. Returns -1 if invalid. */
     public long parseAmount(String input) {
         try {
             String s = input.toLowerCase(Locale.ROOT).replace(",", "").trim();
@@ -197,6 +228,30 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
         } catch (NumberFormatException e) {
             return -1;
         }
+    }
+
+    private boolean canReceivePayment(UUID sender, UUID target) {
+        Plugin core = Bukkit.getPluginManager().getPlugin("StrudSMPCore");
+        if (core != null && core.isEnabled()) {
+            try {
+                Method m = core.getClass().getMethod("canReceivePayment", UUID.class, UUID.class);
+                Object res = m.invoke(core, sender, target);
+                if (res instanceof Boolean allowed) return allowed;
+            } catch (Exception ignored) {}
+        }
+        return true;
+    }
+
+    private boolean hasPayAlerts(UUID target) {
+        Plugin core = Bukkit.getPluginManager().getPlugin("StrudSMPCore");
+        if (core != null && core.isEnabled()) {
+            try {
+                Method m = core.getClass().getMethod("hasPayAlerts", UUID.class);
+                Object res = m.invoke(core, target);
+                if (res instanceof Boolean alerts) return alerts;
+            } catch (Exception ignored) {}
+        }
+        return true;
     }
 
     // ---------- commands ----------
@@ -276,6 +331,10 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
             p.sendMessage(msg("You can't pay yourself."));
             return;
         }
+        if (!p.isOp() && !canReceivePayment(p.getUniqueId(), target.getUniqueId())) {
+            p.sendMessage(msg(ChatColor.RED + target.getName() + " is not accepting payments right now."));
+            return;
+        }
         long amount = parseAmount(args[1]);
         if (amount < 1) {
             p.sendMessage(msg("Invalid amount. Examples: 500, 5k, 2.5m"));
@@ -287,7 +346,9 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
         }
         deposit(target.getUniqueId(), amount);
         p.sendMessage(msg("You paid " + target.getName() + " " + ChatColor.GREEN + format(amount)));
-        target.sendMessage(msg(p.getName() + " paid you " + ChatColor.GREEN + format(amount)));
+        if (hasPayAlerts(target.getUniqueId())) {
+            target.sendMessage(msg(p.getName() + " paid you " + ChatColor.GREEN + format(amount)));
+        }
         donations.onPay(p, target, amount);
     }
 
@@ -330,7 +391,7 @@ public class EconomyPlugin extends JavaPlugin implements CommandExecutor, TabCom
     }
 
     private void handleEco(CommandSender sender, String[] args) {
-        if (!sender.hasPermission("donuteconomy.admin")) {
+        if (!sender.hasPermission("strudeconomy.admin") && !sender.hasPermission("donuteconomy.admin")) {
             sender.sendMessage(msg("No permission."));
             return;
         }
