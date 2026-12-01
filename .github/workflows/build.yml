@@ -14,10 +14,68 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Rebrand Configs & Sources to StrudEconomy
+      - name: Rebrand Configs & Add Subtle Purchase Chime
         working-directory: DonutEconomy
         run: |
           find . -type f \( -name "*.yml" -o -name "*.gradle" -o -name "*.kts" -o -name "*.java" \) -exec sed -i 's/DonutEconomy/StrudEconomy/g; s/donuteconomy/strudeconomy/g' {} +
+
+          MAIN_FILE=$(find src/main/java -type f -name "*.java" -exec grep -l "extends JavaPlugin" {} + | head -n 1)
+          PKG_LINE=$(grep -m 1 "^package " "$MAIN_FILE")
+          PKG_DIR=$(dirname "$MAIN_FILE")
+
+          cat << EOF > "$PKG_DIR/StrudPurchaseSoundListener.java"
+          $PKG_LINE
+
+          import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
+          import org.bukkit.Bukkit;
+          import org.bukkit.Material;
+          import org.bukkit.Sound;
+          import org.bukkit.entity.Player;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.EventPriority;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.inventory.InventoryClickEvent;
+          import org.bukkit.inventory.ItemStack;
+          import org.bukkit.plugin.Plugin;
+
+          import java.util.Locale;
+
+          public class StrudPurchaseSoundListener implements Listener {
+              private final Plugin plugin;
+
+              public StrudPurchaseSoundListener(Plugin plugin) {
+                  this.plugin = plugin;
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = false)
+              public void onShopOrAhClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player player)) return;
+                  if (event.getClickedInventory() != event.getView().getTopInventory()) return;
+
+                  ItemStack clicked = event.getCurrentItem();
+                  if (clicked == null || clicked.getType() == Material.AIR) return;
+                  String matName = clicked.getType().name();
+                  if (matName.endsWith("_STAINED_GLASS_PANE")
+                          || clicked.getType() == Material.ARROW
+                          || clicked.getType() == Material.BARRIER
+                          || clicked.getType() == Material.BOOK) {
+                      return;
+                  }
+
+                  String title = PlainTextComponentSerializer.plainText().serialize(event.getView().title()).toUpperCase(Locale.ROOT);
+                  if (title.contains("SHOP") || title.contains("AUCTION") || title.contains("BUY") || title.startsWith("AH")) {
+                      player.playSound(player.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.5f, 1.45f);
+                      Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                          if (player.isOnline()) {
+                              player.playSound(player.getLocation(), Sound.BLOCK_NOTE_BLOCK_CHIME, 0.45f, 1.75f);
+                          }
+                      }, 2L);
+                  }
+              }
+          }
+          EOF
+
+          sed -i 's/public void onEnable() {/public void onEnable() { getServer().getPluginManager().registerEvents(new StrudPurchaseSoundListener(this), this);/' "$MAIN_FILE"
 
       - uses: gradle/actions/setup-gradle@v4
 
