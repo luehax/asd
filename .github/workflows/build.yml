@@ -26,8 +26,8 @@ jobs:
           PKG_LINE=$(grep -m 1 "^package " "$MAIN_FILE")
           PKG_DIR=$(dirname "$MAIN_FILE")
 
-          cat << EOF > "$PKG_DIR/StrudOrdersAndAhRevamp.java"
-          $PKG_LINE
+          echo "$PKG_LINE" > "$PKG_DIR/StrudOrdersAndAhRevamp.java"
+          cat << 'EOF' >> "$PKG_DIR/StrudOrdersAndAhRevamp.java"
 
           import io.papermc.paper.dialog.Dialog;
           import io.papermc.paper.registry.data.dialog.ActionButton;
@@ -123,7 +123,7 @@ jobs:
               }
 
               private static class OrdersHolder implements InventoryHolder {
-                  final String screen; // MAIN, YOUR_ORDERS, EDIT_ORDER
+                  final String screen;
                   final String editOrderId;
                   Inventory inv;
 
@@ -144,7 +144,6 @@ jobs:
                   this.sinExpiresKey = new NamespacedKey("strudssinshop", "sin_expires_at");
                   loadOrders();
 
-                  // Live 1-second tick: updates open /ah inventories & purges expired AH listings
                   Bukkit.getScheduler().runTaskTimer(plugin, this::tickAuctionHouseTimers, 20L, 20L);
               }
 
@@ -152,11 +151,8 @@ jobs:
 
               private void tickAuctionHouseTimers() {
                   long now = System.currentTimeMillis();
-
-                  // 1. Purge expired items from StrudEconomy's internal auction list/map via reflection
                   purgeExpiredFromEconomyStore(now);
 
-                  // 2. Refresh live countdowns & remove expired items in any open Auction House GUI
                   for (Player p : Bukkit.getOnlinePlayers()) {
                       String title = PlainTextComponentSerializer.plainText().serialize(p.getOpenInventory().title());
                       if (!title.toLowerCase(Locale.ROOT).contains("auction")) continue;
@@ -293,7 +289,6 @@ jobs:
                   }
               }
 
-              // Fulfill matching active buy orders whenever a player closes /sell
               @EventHandler(priority = EventPriority.LOWEST)
               public void onSellInventoryClose(InventoryCloseEvent event) {
                   if (!(event.getPlayer() instanceof Player seller)) return;
@@ -364,7 +359,7 @@ jobs:
                   return list;
               }
 
-              // ==================== ORDERS GUIs (MATCHING SCREENSHOTS + JAVA/BEDROCK DIALOGS) ====================
+              // ==================== ORDERS GUIs ====================
 
               public void openOrdersMain(Player player) {
                   ViewState state = viewStates.computeIfAbsent(player.getUniqueId(), k -> new ViewState());
@@ -414,32 +409,23 @@ jobs:
                       inv.setItem(i - start, icon);
                   }
 
-                  // Bottom Navigation Row (slots 45..53) matching your screenshots
                   if (state.page > 0) {
                       inv.setItem(45, menuBtn(Material.ARROW, "Previous Page", List.of("Go to Page " + state.page), "PREV_PAGE"));
                   }
 
-                  // Slot 47: Filter Hopper
                   List<String> filterLore = new ArrayList<>();
                   filterLore.add("Click to change");
                   for (FilterMode fm : FilterMode.values()) {
                       filterLore.add((fm == state.filter ? "• " : "  ") + fm.label);
                   }
                   inv.setItem(47, menuBtn(Material.HOPPER, "Filter", filterLore, "FILTER"));
-
-                  // Slot 48: Refresh Book (replacing old "Request and deliver items")
                   inv.setItem(48, menuBtn(Material.BOOK, "Refresh", List.of("Click to refresh active orders"), "REFRESH"));
 
-                  // Slot 49: Search Oak Sign (opens native Dialog input)
                   List<String> searchLore = state.search.isEmpty()
                           ? List.of("Click to search")
                           : List.of("Current: " + state.search, "Click to search or clear");
                   inv.setItem(49, menuBtn(Material.OAK_SIGN, "Search", searchLore, "SEARCH"));
-
-                  // Slot 50: Your Orders Chest
                   inv.setItem(50, menuBtn(Material.CHEST, "Your Orders", List.of("Click to view"), "YOUR_ORDERS"));
-
-                  // Slot 51: Create Order Emerald (opens native Dialog input)
                   inv.setItem(51, menuBtn(Material.EMERALD, "Create Order", List.of("Click to place a new buy order"), "CREATE_ORDER"));
 
                   if (state.page < maxPages - 1) {
@@ -499,12 +485,10 @@ jobs:
                   display.setItemMeta(meta);
                   inv.setItem(10, display);
 
-                  // Slot 13: Red Terracotta Cancel
                   long refund = (long) o.remaining() * o.pricePerItem;
                   inv.setItem(13, menuBtn(Material.RED_TERRACOTTA, "Cancel",
                           List.of("Click to cancel this order", "Refunds " + formatMoney(refund) + " for undelivered items"), "CANCEL_ORDER"));
 
-                  // Slot 15: Chest Collect
                   inv.setItem(15, menuBtn(Material.CHEST, "Collect",
                           List.of("Click to collect items", "Available: " + countCollected(o) + " items"), "COLLECT_ORDER"));
 
@@ -512,7 +496,7 @@ jobs:
                   player.openInventory(inv);
               }
 
-              // ==================== JAVA + BEDROCK DIALOGS FOR SEARCH & CREATE ORDER ====================
+              // ==================== JAVA + BEDROCK DIALOGS ====================
 
               public void openSearchDialog(Player player) {
                   ActionButton searchBtn = ActionButton.create(
@@ -730,7 +714,6 @@ jobs:
                   }
               }
 
-              // Matches ANY item of the requested Material regardless of durability/damage/enchants
               private void deliverMatchingItemsAnyDurability(Player deliverer, BuyOrder order) {
                   if (order.remaining() <= 0) {
                       deliverer.sendMessage(Component.text("[Orders] That order is already filled!", NamedTextColor.RED));
@@ -829,7 +812,10 @@ jobs:
 
               private String trim(double d) {
                   String s = String.format(Locale.US, "%.2f", d);
-                  return s.replaceAll("0+$", "").replaceAll("\\.$", "");
+                  while (s.contains(".") && (s.endsWith("0") || s.endsWith("."))) {
+                      s = s.substring(0, s.length() - 1);
+                  }
+                  return s;
               }
 
               private String formatMat(Material mat) {
@@ -911,8 +897,8 @@ jobs:
           }
           EOF
 
-          cat << EOF > "$PKG_DIR/StrudPurchaseSoundListener.java"
-          $PKG_LINE
+          echo "$PKG_LINE" > "$PKG_DIR/StrudPurchaseSoundListener.java"
+          cat << 'EOF' >> "$PKG_DIR/StrudPurchaseSoundListener.java"
 
           import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
           import org.bukkit.Bukkit;
