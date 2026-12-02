@@ -57,6 +57,8 @@ jobs:
           import org.bukkit.event.inventory.InventoryDragEvent;
           import org.bukkit.event.inventory.InventoryOpenEvent;
           import org.bukkit.event.player.PlayerCommandPreprocessEvent;
+          import org.bukkit.event.player.PlayerItemHeldEvent;
+          import org.bukkit.event.player.PlayerSwapHandItemsEvent;
           import org.bukkit.inventory.Inventory;
           import org.bukkit.inventory.InventoryHolder;
           import org.bukkit.inventory.ItemFlag;
@@ -168,6 +170,37 @@ jobs:
                   Bukkit.getScheduler().runTaskTimer(plugin, this::tickAuctionHouseTimers, 20L, 20L);
               }
 
+              // ==================== IN-HAND WORTH ACTION BAR SYNC ====================
+
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onHeldSlotWorthSync(PlayerItemHeldEvent event) {
+                  Player player = event.getPlayer();
+                  int newSlot = event.getNewSlot();
+                  Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                      if (!player.isOnline()) return;
+                      sendLiveHandWorth(player, player.getInventory().getItem(newSlot));
+                  }, 1L);
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onSwapHandWorthSync(PlayerSwapHandItemsEvent event) {
+                  Player player = event.getPlayer();
+                  Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                      if (!player.isOnline()) return;
+                      sendLiveHandWorth(player, player.getInventory().getItemInMainHand());
+                  }, 1L);
+              }
+
+              private void sendLiveHandWorth(Player player, ItemStack item) {
+                  if (item == null || item.getType().isAir()) return;
+                  Material mat = item.getType();
+                  long unitPrice = (long) Math.floor(getEffectiveSellPrice(mat));
+                  if (unitPrice <= 0L) return;
+
+                  player.sendActionBar(Component.text(formatMat(mat) + " - ", NamedTextColor.YELLOW)
+                          .append(Component.text(formatMoney(unitPrice) + " each", NamedTextColor.GREEN)));
+              }
+
               // ==================== DYNAMIC AH-DRIVEN MARKET INFLATION / DEFLATION ====================
 
               private void recordAhSale(Material mat, int actualQty, long verifiedTotalPaid) {
@@ -275,7 +308,6 @@ jobs:
                               if (!(sample.getKey() instanceof Material)) continue;
                               String fname = f.getName().toLowerCase(Locale.ROOT);
 
-                              // NEVER write a dollar price into a multiplier/inflation map — reset it to 1.0 instead
                               if (fname.contains("mult") || fname.contains("inflat") || fname.contains("factor") || fname.contains("scale") || fname.contains("rate")) {
                                   if (sample.getValue() instanceof Double) {
                                       ((Map<Material, Double>) rawMap).put(mat, 1.0);
@@ -860,7 +892,6 @@ jobs:
                   Material mat = stack.getType();
                   ItemStack working = stack.clone();
 
-                  // 1. Fulfill matching active /orders FIRST
                   List<BuyOrder> matching = getMatchingOrdersForMaterial(mat, seller.getUniqueId());
                   for (BuyOrder order : matching) {
                       if (working.getAmount() <= 0) break;
@@ -877,7 +908,6 @@ jobs:
                       totals.orderItems += take;
                       totals.ordersModified = true;
 
-                      // Update market price toward the fulfilled order's per-item price
                       recordAhSale(mat, take, orderPay);
 
                       working.setAmount(working.getAmount() - take);
@@ -891,7 +921,6 @@ jobs:
 
                   if (working.getAmount() <= 0) return null;
 
-                  // 2. If item has a live AH market price, sell remaining at live AH market price
                   if (marketSellPrices.containsKey(mat)) {
                       long unitMarket = (long) Math.floor(marketSellPrices.get(mat));
                       if (unitMarket > 0L) {
@@ -902,7 +931,6 @@ jobs:
                       }
                   }
 
-                  // 3. Otherwise fall back to static /sell price floor
                   double floorUnit = getStaticFloorPrice(mat);
                   if (floorUnit > 0.0) {
                       long pay = (long) Math.floor(floorUnit * working.getAmount());
