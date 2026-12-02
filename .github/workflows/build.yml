@@ -151,6 +151,7 @@ jobs:
 
               private static class SellHolder implements InventoryHolder {
                   Inventory inv;
+                  boolean sold = false;
 
                   @Override
                   public Inventory getInventory() { return inv; }
@@ -197,8 +198,14 @@ jobs:
                   long unitPrice = (long) Math.floor(getEffectiveSellPrice(mat));
                   if (unitPrice <= 0L) return;
 
-                  player.sendActionBar(Component.text(formatMat(mat) + " - ", NamedTextColor.YELLOW)
-                          .append(Component.text(formatMoney(unitPrice) + " each", NamedTextColor.GREEN)));
+                  Component msg = Component.text(formatMat(mat) + " - ", NamedTextColor.YELLOW)
+                          .append(Component.text(formatMoney(unitPrice) + " each", NamedTextColor.GREEN));
+                  if (item.getAmount() > 1) {
+                      long stackPrice = unitPrice * item.getAmount();
+                      msg = msg.append(Component.text(" | stack ", NamedTextColor.GRAY))
+                              .append(Component.text(formatMoney(stackPrice), NamedTextColor.GREEN));
+                  }
+                  player.sendActionBar(msg);
               }
 
               // ==================== DYNAMIC AH-DRIVEN MARKET INFLATION / DEFLATION ====================
@@ -818,13 +825,144 @@ jobs:
                   p.sendMessage(Component.text("  • Next /orders Price: ", NamedTextColor.GRAY).append(Component.text(topOrder > 0 ? formatMoney(topOrder) : "No active orders", NamedTextColor.YELLOW)));
               }
 
-              // ==================== UNIFIED /SELL GUI + /SELL HAND + /SELL ALL ====================
+              // ==================== UNIFIED /SELL GUI (WITH GREEN CONFIRM PANEL) + /SELL HAND + /SELL ALL ====================
 
               public void openSellGui(Player player) {
                   SellHolder holder = new SellHolder();
-                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Sell Items (Close to Sell)", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
+                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Sell Items", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
                   holder.inv = inv;
+
+                  ItemStack barFiller = menuBtn(Material.GRAY_STAINED_GLASS_PANE, " ", List.of(), null);
+                  for (int i = 45; i < 54; i++) {
+                      inv.setItem(i, barFiller);
+                  }
+                  updateSellConfirmButton(player, holder);
                   player.openInventory(inv);
+              }
+
+              private void updateSellConfirmButton(Player seller, SellHolder holder) {
+                  if (holder.sold || holder.inv == null) return;
+                  long previewTotal = estimateSellGuiTotal(seller, holder.inv);
+
+                  ItemStack btn = new ItemStack(Material.LIME_STAINED_GLASS_PANE);
+                  ItemMeta meta = btn.getItemMeta();
+                  meta.displayName(Component.text("Confirm Sell", NamedTextColor.GREEN, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                  meta.lore(List.of(
+                          Component.text("Total Value: ", NamedTextColor.GRAY)
+                                  .append(Component.text(formatMoney(previewTotal), NamedTextColor.GREEN, TextDecoration.BOLD))
+                                  .decoration(TextDecoration.ITALIC, false),
+                          Component.empty(),
+                          Component.text("Click to sell all items", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false),
+                          Component.text("(Closing this menu also sells)", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false)
+                  ));
+                  meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
+                  btn.setItemMeta(meta);
+                  holder.inv.setItem(49, btn);
+              }
+
+              private long estimateSellGuiTotal(Player seller, Inventory inv) {
+                  long total = 0L;
+                  long now = System.currentTimeMillis();
+                  Map<String, Integer> simRemaining = new HashMap<>();
+
+                  for (int i = 0; i < 45; i++) {
+                      ItemStack stack = inv.getItem(i);
+                      if (stack == null || stack.getType().isAir()) continue;
+                      if (isItemExpired(stack, now)) continue;
+
+                      Material mat = stack.getType();
+                      int qtyLeft = stack.getAmount();
+
+                      List<BuyOrder> matching = getMatchingOrdersForMaterial(mat, seller.getUniqueId());
+                      for (BuyOrder order : matching) {
+                          if (qtyLeft <= 0) break;
+                          int avail = simRemaining.computeIfAbsent(order.id, k -> order.remaining());
+                          if (avail <= 0) continue;
+                          int take = Math.min(qtyLeft, avail);
+                          total += (long) take * order.pricePerItem;
+                          simRemaining.put(order.id, avail - take);
+                          qtyLeft -= take;
+                      }
+
+                      if (qtyLeft > 0) {
+                          if (marketSellPrices.containsKey(mat)) {
+                              long unitMarket = (long) Math.floor(marketSellPrices.get(mat));
+                              if (unitMarket > 0L) {
+                                  total += unitMarket * qtyLeft;
+                                  continue;
+                              }
+                          }
+                          double floorUnit = getStaticFloorPrice(mat);
+                          if (floorUnit > 0.0) {
+                              total += (long) Math.floor(floorUnit * qtyLeft);
+                          }
+                      }
+                  }
+                  return total;
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onSellGuiClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player player)) return;
+                  if (!(event.getInventory().getHolder() instanceof SellHolder holder)) return;
+
+                  if (event.getClickedInventory() == event.getInventory() && event.getRawSlot() >= 45) {
+                      event.setCancelled(true);
+                      if (event.getRawSlot() == 49) {
+                          player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                          executeSellGui(player, holder);
+                          player.closeInventory();
+                      }
+                      return;
+                  }
+
+                  Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                      if (player.isOnline() && player.getOpenInventory().getTopInventory().getHolder() == holder) {
+                          updateSellConfirmButton(player, holder);
+                      }
+                  }, 1L);
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onSellGuiDrag(InventoryDragEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player player)) return;
+                  if (!(event.getInventory().getHolder() instanceof SellHolder holder)) return;
+
+                  for (int rawSlot : event.getRawSlots()) {
+                      if (rawSlot >= 45 && rawSlot < 54) {
+                          event.setCancelled(true);
+                          return;
+                      }
+                  }
+
+                  Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                      if (player.isOnline() && player.getOpenInventory().getTopInventory().getHolder() == holder) {
+                          updateSellConfirmButton(player, holder);
+                      }
+                  }, 1L);
+              }
+
+              private void executeSellGui(Player seller, SellHolder holder) {
+                  if (holder.sold) return;
+                  holder.sold = true;
+
+                  Inventory inv = holder.inv;
+                  SellTotals totals = new SellTotals();
+
+                  for (int i = 0; i < 45; i++) {
+                      ItemStack stack = inv.getItem(i);
+                      if (stack == null || stack.getType().isAir()) continue;
+                      ItemStack leftover = processSingleStackForSell(seller, stack, totals);
+                      inv.setItem(i, null);
+                      if (leftover != null && !leftover.getType().isAir() && leftover.getAmount() > 0) {
+                          Map<Integer, ItemStack> drop = seller.getInventory().addItem(leftover);
+                          for (ItemStack extra : drop.values()) {
+                              seller.getWorld().dropItemNaturally(seller.getLocation(), extra);
+                          }
+                      }
+                  }
+
+                  finishSellSummary(seller, totals);
               }
 
               private void sellHand(Player player) {
@@ -854,25 +992,8 @@ jobs:
               @EventHandler(priority = EventPriority.HIGHEST)
               public void onUnifiedSellGuiClose(InventoryCloseEvent event) {
                   if (!(event.getPlayer() instanceof Player seller)) return;
-                  if (!(event.getInventory().getHolder() instanceof SellHolder)) return;
-
-                  Inventory inv = event.getInventory();
-                  SellTotals totals = new SellTotals();
-
-                  for (int i = 0; i < inv.getSize(); i++) {
-                      ItemStack stack = inv.getItem(i);
-                      if (stack == null || stack.getType().isAir()) continue;
-                      ItemStack leftover = processSingleStackForSell(seller, stack, totals);
-                      inv.setItem(i, null);
-                      if (leftover != null && !leftover.getType().isAir() && leftover.getAmount() > 0) {
-                          Map<Integer, ItemStack> drop = seller.getInventory().addItem(leftover);
-                          for (ItemStack extra : drop.values()) {
-                              seller.getWorld().dropItemNaturally(seller.getLocation(), extra);
-                          }
-                      }
-                  }
-
-                  finishSellSummary(seller, totals);
+                  if (!(event.getInventory().getHolder() instanceof SellHolder holder)) return;
+                  executeSellGui(seller, holder);
               }
 
               private static class SellTotals {
