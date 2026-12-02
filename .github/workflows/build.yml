@@ -181,6 +181,8 @@ jobs:
                   public Inventory getInventory() { return inv; }
               }
 
+              private record WorthEntry(Material material, long price) {}
+
               private record AhListingRef(Object entryObj, Collection<?> backingCollection, Map<?, ?> backingMap, Object mapKey,
                                           ItemStack item, long totalPrice, double unitPrice, UUID sellerUuid) {}
 
@@ -930,17 +932,17 @@ jobs:
               }
 
               private void openWorthListGui(Player player, int page) {
-                  List> items = new ArrayList<>();
+                  List<WorthEntry> items = new ArrayList<>();
                   for (Material m : Material.values()) {
                       if (!m.isItem() || m.isAir()) continue;
                       long price = (long) Math.floor(getBaseMaterialPrice(m));
                       if (price > 0L) {
-                          items.add(Map.entry(m, price));
+                          items.add(new WorthEntry(m, price));
                       }
                   }
                   items.sort((a, b) -> {
-                      int c = Long.compare(b.getValue(), a.getValue());
-                      return c != 0 ? c : a.getKey().name().compareTo(b.getKey().name());
+                      int c = Long.compare(b.price(), a.price());
+                      return c != 0 ? c : a.material().name().compareTo(b.material().name());
                   });
 
                   int perPage = 45;
@@ -955,16 +957,16 @@ jobs:
                   int start = safePage * perPage;
                   int end = Math.min(start + perPage, items.size());
                   for (int i = start; i < end; i++) {
-                      Map.Entry<Material, Long> entry = items.get(i);
-                      ItemStack icon = new ItemStack(entry.getKey());
+                      WorthEntry entry = items.get(i);
+                      ItemStack icon = new ItemStack(entry.material());
                       ItemMeta meta = icon.getItemMeta();
-                      meta.displayName(Component.text(formatMat(entry.getKey()), NamedTextColor.YELLOW, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                      meta.displayName(Component.text(formatMat(entry.material()), NamedTextColor.YELLOW, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
                       meta.lore(List.of(
                               Component.text("Base /sell Price: ", NamedTextColor.GRAY)
-                                      .append(Component.text(formatMoney(entry.getValue()), NamedTextColor.GREEN, TextDecoration.BOLD))
+                                      .append(Component.text(formatMoney(entry.price()), NamedTextColor.GREEN, TextDecoration.BOLD))
                                       .decoration(TextDecoration.ITALIC, false),
                               Component.text("Stack (64): ", NamedTextColor.GRAY)
-                                      .append(Component.text(formatMoney(entry.getValue() * 64L), NamedTextColor.GREEN))
+                                      .append(Component.text(formatMoney(entry.price() * 64L), NamedTextColor.GREEN))
                                       .decoration(TextDecoration.ITALIC, false)
                       ));
                       meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
