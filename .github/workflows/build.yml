@@ -14,7 +14,7 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Rebrand Configs & Inject Enchantment Quick-Shop, Anti-Abuse Market & Sorted AH
+      - name: Rebrand Configs & Inject Enchantment Quick-Shop, Shulker Sell & Anti-Abuse Market
         working-directory: DonutEconomy
         run: |
           find . -type f \( -name "*.yml" -o -name "*.gradle" -o -name "*.kts" -o -name "*.java" \) -exec sed -i 's/DonutEconomy/StrudEconomy/g; s/donuteconomy/strudeconomy/g' {} +
@@ -49,6 +49,7 @@ jobs:
           import org.bukkit.OfflinePlayer;
           import org.bukkit.Registry;
           import org.bukkit.Sound;
+          import org.bukkit.block.ShulkerBox;
           import org.bukkit.configuration.ConfigurationSection;
           import org.bukkit.configuration.file.YamlConfiguration;
           import org.bukkit.enchantments.Enchantment;
@@ -69,6 +70,7 @@ jobs:
           import org.bukkit.inventory.ItemFlag;
           import org.bukkit.inventory.ItemStack;
           import org.bukkit.inventory.meta.ArmorMeta;
+          import org.bukkit.inventory.meta.BlockStateMeta;
           import org.bukkit.inventory.meta.EnchantmentStorageMeta;
           import org.bukkit.inventory.meta.ItemMeta;
           import org.bukkit.persistence.PersistentDataContainer;
@@ -123,6 +125,7 @@ jobs:
               private final NamespacedKey actionKey;
               private final NamespacedKey sinExpiresKey;
               private final NamespacedKey pickerMatKey;
+              private final NamespacedKey enchKey;
 
               private final Map<String, BuyOrder> orders = new LinkedHashMap<>();
               private final Map<UUID, ViewState> viewStates = new HashMap<>();
@@ -234,6 +237,22 @@ jobs:
                   @Override public Inventory getInventory() { return inv; }
               }
 
+              private static class EnchantPickerHolder implements InventoryHolder {
+                  final int targetShopSlot;
+                  final QuickShopEntry draft;
+                  final List<Enchantment> applicable;
+                  int page = 0;
+                  Inventory inv;
+
+                  EnchantPickerHolder(int targetShopSlot, QuickShopEntry draft, List<Enchantment> applicable) {
+                      this.targetShopSlot = targetShopSlot;
+                      this.draft = draft;
+                      this.applicable = applicable;
+                  }
+
+                  @Override public Inventory getInventory() { return inv; }
+              }
+
               private static class SortedAhHolder implements InventoryHolder {
                   final int page;
                   final AhSortMode mode;
@@ -253,6 +272,7 @@ jobs:
                   this.actionKey = new NamespacedKey(plugin, "revamped_order_action");
                   this.sinExpiresKey = new NamespacedKey("strudssinshop", "sin_expires_at");
                   this.pickerMatKey = new NamespacedKey(plugin, "qshop_picker_mat");
+                  this.enchKey = new NamespacedKey(plugin, "qshop_ench_key");
 
                   initAlphabeticalItems();
                   initDefaultRareItems();
@@ -598,7 +618,7 @@ jobs:
                   return Math.max(0L, grossAmount - tax);
               }
 
-              // ==================== PERSONAL /SHOP + CHOOSE ENCHANTMENTS DIALOG (JAVA & BEDROCK) ====================
+              // ==================== PERSONAL /SHOP + IN-PLACE ENCHANTMENT PICKER (ZERO REFRESH FLICKER) ====================
 
               public void openQuickShop(Player player) {
                   QuickShopHolder holder = new QuickShopHolder();
@@ -680,7 +700,8 @@ jobs:
                   player.openInventory(inv);
               }
 
-              public void openChooseEnchantmentsDialog(Player player, int targetShopSlot, QuickShopEntry draft) {
+              // Opens ONCE and updates slots IN-PLACE on click (no close/reopen flicker on Java or Bedrock!)
+              public void openEnchantPickerGui(Player player, int targetShopSlot, QuickShopEntry draft) {
                   List<Enchantment> applicable = getApplicableEnchantments(draft.material);
                   if (applicable.isEmpty()) {
                       if (draft.material.getMaxStackSize() > 1) openQuickShopAmountDialog(player, targetShopSlot, draft);
@@ -688,12 +709,54 @@ jobs:
                       return;
                   }
 
-                  List<ActionButton> buttons = new ArrayList<>();
+                  EnchantPickerHolder holder = new EnchantPickerHolder(targetShopSlot, draft, applicable);
+                  Inventory inv = Bukkit.createInventory(holder, 54,
+                          Component.text("Choose Enchantments", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
+                  holder.inv = inv;
+                  renderEnchantPickerInPlace(holder);
+                  player.openInventory(inv);
+              }
 
-                  for (Enchantment ench : applicable) {
+              private void renderEnchantPickerInPlace(EnchantPickerHolder holder) {
+                  Inventory inv = holder.inv;
+                  QuickShopEntry draft = holder.draft;
+                  List<Enchantment> applicable = holder.applicable;
+
+                  ItemStack border = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
+                  for (int i = 0; i < 9; i++) inv.setItem(i, border);
+                  for (int i = 45; i < 54; i++) inv.setItem(i, border);
+
+                  // Live item preview in slot 4
+                  ItemStack preview = buildConfiguredPreviewStack(draft);
+                  ItemMeta pMeta = preview.getItemMeta();
+                  List<Component> pLore = new ArrayList<>();
+                  long worth = getUnitItemWorth(preview);
+                  if (worth > 0L) {
+                      pLore.add(Component.text("Worth: ~", NamedTextColor.GRAY)
+                              .append(Component.text("$ ", NamedTextColor.GREEN))
+                              .append(Component.text(formatMoney(worth).substring(1), NamedTextColor.WHITE))
+                              .decoration(TextDecoration.ITALIC, false));
+                  }
+                  pLore.add(Component.text("Selected Enchants: " + draft.enchants.size(), NamedTextColor.AQUA).decoration(TextDecoration.ITALIC, false));
+                  pLore.add(Component.text("Click books below to set levels", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false));
+                  pMeta.lore(pLore);
+                  preview.setItemMeta(pMeta);
+                  inv.setItem(4, preview);
+
+                  int perPage = 36;
+                  int maxPages = Math.max(1, (int) Math.ceil((double) applicable.size() / perPage));
+                  holder.page = Math.max(0, Math.min(holder.page, maxPages - 1));
+
+                  int start = holder.page * perPage;
+                  int end = Math.min(start + perPage, applicable.size());
+                  for (int slot = 9; slot < 45; slot++) inv.setItem(slot, null);
+
+                  for (int i = start; i < end; i++) {
+                      Enchantment ench = applicable.get(i);
                       String key = ench.getKey().getKey();
                       int currentLvl = draft.enchants.getOrDefault(key, 0);
                       int maxLvl = Math.max(1, ench.getMaxLevel());
+                      boolean isCurse = key.contains("curse");
 
                       boolean conflicts = false;
                       for (String selKey : draft.enchants.keySet()) {
@@ -702,109 +765,126 @@ jobs:
                           if (selEnch != null && selEnch.conflictsWith(ench)) { conflicts = true; break; }
                       }
 
-                      boolean isCurse = key.contains("curse");
-                      NamedTextColor nameColor = isCurse ? NamedTextColor.RED : (currentLvl > 0 ? NamedTextColor.GREEN : NamedTextColor.WHITE);
-                      String displayLabel = formatEnchantName(ench) + (maxLvl > 1 ? (" " + toRoman(Math.max(1, currentLvl))) : "");
+                      ItemStack book = new ItemStack(currentLvl > 0 ? Material.ENCHANTED_BOOK : Material.BOOK, Math.max(1, currentLvl));
+                      ItemMeta bMeta = book.getItemMeta();
+                      NamedTextColor titleColor;
+                      if (currentLvl > 0) titleColor = NamedTextColor.GREEN;
+                      else if (isCurse || conflicts) titleColor = NamedTextColor.RED;
+                      else titleColor = NamedTextColor.WHITE;
 
-                      buttons.add(ActionButton.create(
-                              Component.text(displayLabel, nameColor),
-                              Component.text(currentLvl > 0 ? "Click to remove " + formatEnchantName(ench) : "Click to set max level"),
-                              130,
-                              DialogAction.customClick((r, a) -> {
-                                  if (a instanceof Player p) {
-                                      if (draft.enchants.containsKey(key)) draft.enchants.remove(key);
-                                      else { removeConflictingEnchants(draft, ench); draft.enchants.put(key, maxLvl); }
-                                      Bukkit.getScheduler().runTask(plugin, () -> openChooseEnchantmentsDialog(p, targetShopSlot, draft));
-                                  }
-                              }, ClickCallback.Options.builder().uses(1).build())
-                      ));
+                      String lvlTag = currentLvl > 0 ? (" " + toRoman(currentLvl)) : " (Off)";
+                      bMeta.displayName(Component.text(formatEnchantName(ench) + lvlTag, titleColor, currentLvl > 0 ? TextDecoration.BOLD : null)
+                              .decoration(TextDecoration.ITALIC, false));
 
-                      for (int lvl = 1; lvl <= 5; lvl++) {
-                          if (lvl <= maxLvl) {
-                              final int pickLvl = lvl;
-                              Component lvlText = (currentLvl == pickLvl)
-                                      ? Component.text(toRoman(pickLvl), NamedTextColor.GREEN, TextDecoration.BOLD)
-                                      : Component.text(toRoman(pickLvl), conflicts ? NamedTextColor.RED : NamedTextColor.WHITE);
-                              buttons.add(ActionButton.create(
-                                      lvlText,
-                                      Component.text("Set " + formatEnchantName(ench) + " " + toRoman(pickLvl)),
-                                      34,
-                                      DialogAction.customClick((r, a) -> {
-                                          if (a instanceof Player p) {
-                                              if (draft.enchants.getOrDefault(key, 0) == pickLvl) draft.enchants.remove(key);
-                                              else { removeConflictingEnchants(draft, ench); draft.enchants.put(key, pickLvl); }
-                                              Bukkit.getScheduler().runTask(plugin, () -> openChooseEnchantmentsDialog(p, targetShopSlot, draft));
-                                          }
-                                      }, ClickCallback.Options.builder().uses(1).build())
-                              ));
-                          } else {
-                              buttons.add(ActionButton.create(
-                                      Component.text(" "),
-                                      null,
-                                      34,
-                                      DialogAction.customClick((r, a) -> {
-                                          if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openChooseEnchantmentsDialog(p, targetShopSlot, draft));
-                                      }, ClickCallback.Options.builder().uses(1).build())
-                              ));
+                      List<Component> bLore = new ArrayList<>();
+                      StringBuilder levelsBar = new StringBuilder();
+                      for (int l = 1; l <= maxLvl; l++) {
+                          if (l > 1) levelsBar.append("  ");
+                          levelsBar.append(l == currentLvl ? "[" + toRoman(l) + "]" : toRoman(l));
+                      }
+                      bLore.add(Component.text("Levels: ", NamedTextColor.GRAY)
+                              .append(Component.text(levelsBar.toString(), currentLvl > 0 ? NamedTextColor.GREEN : NamedTextColor.WHITE))
+                              .decoration(TextDecoration.ITALIC, false));
+                      if (conflicts) {
+                          bLore.add(Component.text("Conflicts with a selected enchant (click to swap)", NamedTextColor.RED).decoration(TextDecoration.ITALIC, false));
+                      }
+                      bLore.add(Component.empty());
+                      bLore.add(Component.text("Click: Cycle level (Off -> I.." + toRoman(maxLvl) + ")", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false));
+                      bLore.add(Component.text("Right-Click: Instant Max (" + toRoman(maxLvl) + ")", NamedTextColor.AQUA).decoration(TextDecoration.ITALIC, false));
+
+                      bMeta.lore(bLore);
+                      bMeta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
+                      bMeta.getPersistentDataContainer().set(enchKey, PersistentDataType.STRING, key);
+                      book.setItemMeta(bMeta);
+                      inv.setItem(9 + (i - start), book);
+                  }
+
+                  inv.setItem(45, menuBtn(Material.ARROW, "Back to Items", List.of("Choose a different item"), "EPICK_BACK"));
+                  if (holder.page > 0) {
+                      inv.setItem(46, menuBtn(Material.SPECTRAL_ARROW, "Previous Page", List.of("Page " + holder.page), "EPICK_PREV"));
+                  }
+                  inv.setItem(47, menuBtn(Material.YELLOW_TERRACOTTA, "Skip Enchantments", List.of("Add item with no enchantment filter"), "EPICK_SKIP"));
+                  inv.setItem(49, menuBtn(Material.LIME_STAINED_GLASS_PANE, "Continue", List.of("Save selected enchantments and continue"), "EPICK_CONTINUE"));
+                  inv.setItem(51, menuBtn(Material.RED_TERRACOTTA, "Clear Enchants", List.of("Reset all selected enchantments"), "EPICK_CLEAR"));
+                  if (holder.page < maxPages - 1) {
+                      inv.setItem(53, menuBtn(Material.SPECTRAL_ARROW, "Next Page", List.of("Page " + (holder.page + 2)), "EPICK_NEXT"));
+                  }
+              }
+
+              @EventHandler
+              public void onEnchantPickerDrag(InventoryDragEvent event) {
+                  if (event.getInventory().getHolder() instanceof EnchantPickerHolder) event.setCancelled(true);
+              }
+
+              @EventHandler
+              public void onEnchantPickerClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player player)) return;
+                  if (!(event.getInventory().getHolder() instanceof EnchantPickerHolder holder)) return;
+
+                  event.setCancelled(true);
+                  if (event.getClickedInventory() != event.getInventory()) return;
+
+                  ItemStack clicked = event.getCurrentItem();
+                  if (clicked == null || clicked.getType().isAir() || !clicked.hasItemMeta()) return;
+
+                  PersistentDataContainer pdc = clicked.getItemMeta().getPersistentDataContainer();
+                  String act = pdc.get(actionKey, PersistentDataType.STRING);
+                  if (act != null) {
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      switch (act) {
+                          case "EPICK_BACK" -> openQuickShopItemPicker(player, holder.targetShopSlot, 0, "");
+                          case "EPICK_PREV" -> { holder.page = Math.max(0, holder.page - 1); renderEnchantPickerInPlace(holder); }
+                          case "EPICK_NEXT" -> { holder.page++; renderEnchantPickerInPlace(holder); }
+                          case "EPICK_CLEAR" -> { holder.draft.enchants.clear(); renderEnchantPickerInPlace(holder); }
+                          case "EPICK_SKIP" -> {
+                              holder.draft.enchants.clear();
+                              if (holder.draft.material.getMaxStackSize() > 1) {
+                                  player.closeInventory();
+                                  openQuickShopAmountDialog(player, holder.targetShopSlot, holder.draft);
+                              } else {
+                                  finalizeQuickShopEntry(player, holder.targetShopSlot, holder.draft);
+                              }
+                          }
+                          case "EPICK_CONTINUE" -> {
+                              if (holder.draft.material.getMaxStackSize() > 1) {
+                                  player.closeInventory();
+                                  openQuickShopAmountDialog(player, holder.targetShopSlot, holder.draft);
+                              } else {
+                                  finalizeQuickShopEntry(player, holder.targetShopSlot, holder.draft);
+                              }
                           }
                       }
+                      return;
                   }
 
-                  buttons.add(ActionButton.create(
-                          Component.text("Back to Items", NamedTextColor.WHITE),
-                          Component.text("Choose a different item"),
-                          150,
-                          DialogAction.customClick((r, a) -> {
-                              if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openQuickShopItemPicker(p, targetShopSlot, 0, ""));
-                          }, ClickCallback.Options.builder().uses(1).build())
-                  ));
-                  buttons.add(ActionButton.create(
-                          Component.text("Skip Enchantments", NamedTextColor.YELLOW),
-                          Component.text("Add item with no enchantment filter"),
-                          150,
-                          DialogAction.customClick((r, a) -> {
-                              if (a instanceof Player p) {
-                                  draft.enchants.clear();
-                                  Bukkit.getScheduler().runTask(plugin, () -> {
-                                      if (draft.material.getMaxStackSize() > 1) openQuickShopAmountDialog(p, targetShopSlot, draft);
-                                      else finalizeQuickShopEntry(p, targetShopSlot, draft);
-                                  });
-                              }
-                          }, ClickCallback.Options.builder().uses(1).build())
-                  ));
+                  String clickedEnchKey = pdc.get(enchKey, PersistentDataType.STRING);
+                  if (clickedEnchKey == null) return;
+                  Enchantment ench = resolveEnchant(clickedEnchKey);
+                  if (ench == null) return;
 
-                  ActionButton continueBtn = ActionButton.create(
-                          Component.text("Continue", NamedTextColor.GREEN, TextDecoration.BOLD),
-                          Component.text("Save selected enchantments"),
-                          150,
-                          DialogAction.customClick((r, a) -> {
-                              if (a instanceof Player p) {
-                                  Bukkit.getScheduler().runTask(plugin, () -> {
-                                      if (draft.material.getMaxStackSize() > 1) openQuickShopAmountDialog(p, targetShopSlot, draft);
-                                      else finalizeQuickShopEntry(p, targetShopSlot, draft);
-                                  });
-                              }
-                          }, ClickCallback.Options.builder().uses(1).build())
-                  );
+                  int maxLvl = Math.max(1, ench.getMaxLevel());
+                  int curLvl = holder.draft.enchants.getOrDefault(clickedEnchKey, 0);
 
-                  StringBuilder selectedSummary = new StringBuilder(formatMat(draft.material));
-                  if (!draft.enchants.isEmpty()) {
-                      selectedSummary.append(" • ");
-                      List<String> parts = new ArrayList<>();
-                      for (Map.Entry<String, Integer> e : draft.enchants.entrySet()) {
-                          Enchantment ench = resolveEnchant(e.getKey());
-                          if (ench != null) parts.add(formatEnchantName(ench) + (ench.getMaxLevel() > 1 ? " " + toRoman(e.getValue()) : ""));
+                  if (event.getClick() == ClickType.RIGHT || event.getClick() == ClickType.SHIFT_RIGHT) {
+                      if (curLvl == maxLvl) {
+                          holder.draft.enchants.remove(clickedEnchKey);
+                      } else {
+                          removeConflictingEnchants(holder.draft, ench);
+                          holder.draft.enchants.put(clickedEnchKey, maxLvl);
                       }
-                      selectedSummary.append(String.join(", ", parts));
+                  } else {
+                      int nextLvl = (curLvl >= maxLvl) ? 0 : (curLvl + 1);
+                      if (nextLvl == 0) {
+                          holder.draft.enchants.remove(clickedEnchKey);
+                      } else {
+                          removeConflictingEnchants(holder.draft, ench);
+                          holder.draft.enchants.put(clickedEnchKey, nextLvl);
+                      }
                   }
 
-                  Dialog dialog = Dialog.create(b -> b.empty()
-                          .base(DialogBase.builder(Component.text("Choose Enchantments", NamedTextColor.WHITE))
-                                  .body(List.of(DialogBody.plainMessage(Component.text(selectedSummary.toString(), NamedTextColor.AQUA))))
-                                  .build())
-                          .type(DialogType.multiAction(buttons).exitAction(continueBtn).columns(6).build())
-                  );
-                  player.showDialog(dialog);
+                  player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.35f);
+                  // Updates slots IN-PLACE — NEVER closes or reopens the GUI!
+                  renderEnchantPickerInPlace(holder);
               }
 
               private void removeConflictingEnchants(QuickShopEntry draft, Enchantment incoming) {
@@ -975,8 +1055,7 @@ jobs:
                       if (chosen != null && chosen.isItem() && !chosen.isAir()) {
                           player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.3f);
                           QuickShopEntry draft = new QuickShopEntry(chosen);
-                          player.closeInventory();
-                          Bukkit.getScheduler().runTask(plugin, () -> openChooseEnchantmentsDialog(player, holder.targetShopSlot, draft));
+                          openEnchantPickerGui(player, holder.targetShopSlot, draft);
                       }
                   }
               }
@@ -1060,8 +1139,7 @@ jobs:
                       QuickShopEntry draft = new QuickShopEntry(entry.material);
                       draft.amount = entry.amount;
                       draft.enchants.putAll(entry.enchants);
-                      player.closeInventory();
-                      Bukkit.getScheduler().runTask(plugin, () -> openChooseEnchantmentsDialog(player, slot, draft));
+                      openEnchantPickerGui(player, slot, draft);
                       return;
                   }
 
@@ -1503,6 +1581,7 @@ jobs:
                   if (event.getInventory().getHolder() instanceof WorthListHolder) return;
                   if (event.getInventory().getHolder() instanceof QuickShopHolder) return;
                   if (event.getInventory().getHolder() instanceof QuickShopPickerHolder) return;
+                  if (event.getInventory().getHolder() instanceof EnchantPickerHolder) return;
                   if (event.getInventory().getHolder() instanceof SortedAhHolder) return;
                   if (event.getClickedInventory() != event.getView().getTopInventory()) return;
 
@@ -2040,7 +2119,17 @@ jobs:
                   p.sendMessage(Component.text("  • Highest /orders Bid: ", NamedTextColor.GRAY).append(Component.text(topOrder > 0 ? formatMoney(topOrder) : "No active orders", NamedTextColor.YELLOW)));
               }
 
-              // ==================== UNIFIED /SELL GUI ====================
+              // ==================== UNIFIED /SELL GUI (WITH FULL SHULKER UNPACKING) ====================
+
+              private boolean isNonEmptyShulker(ItemStack stack) {
+                  if (stack == null || !stack.getType().name().endsWith("SHULKER_BOX")) return false;
+                  if (!stack.hasItemMeta() || !(stack.getItemMeta() instanceof BlockStateMeta bsm)) return false;
+                  if (!(bsm.getBlockState() instanceof ShulkerBox shulker)) return false;
+                  for (ItemStack inner : shulker.getInventory().getContents()) {
+                      if (inner != null && !inner.getType().isAir()) return true;
+                  }
+                  return false;
+              }
 
               public void openSellGui(Player player) {
                   SellHolder holder = new SellHolder();
@@ -2064,7 +2153,7 @@ jobs:
                                   .decoration(TextDecoration.ITALIC, false),
                           Component.empty(),
                           Component.text("Click to sell all items", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false),
-                          Component.text("(Closing this menu also sells)", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false)
+                          Component.text("(Full shulkers sell contents & return empty)", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false)
                   ));
                   meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
                   btn.setItemMeta(meta);
@@ -2079,27 +2168,47 @@ jobs:
                   for (int i = 0; i < 45; i++) {
                       ItemStack stack = inv.getItem(i);
                       if (stack == null || stack.getType().isAir()) continue;
-                      if (isItemExpired(stack, now)) continue;
-
-                      Material mat = stack.getType();
-                      int qtyLeft = stack.getAmount();
-                      long unitWorth = getUnitItemWorth(stack);
-
-                      List<BuyOrder> matching = getHighestOrdersForMaterial(mat, seller.getUniqueId());
-                      for (BuyOrder order : matching) {
-                          if (qtyLeft <= 0) break;
-                          if (order.pricePerItem < unitWorth) break;
-                          int avail = simRemaining.computeIfAbsent(order.id, k -> order.remaining());
-                          if (avail <= 0) continue;
-                          int take = Math.min(qtyLeft, avail);
-                          long gross = (long) take * order.pricePerItem;
-                          long net = taxPercent > 0.0 ? Math.max(0L, gross - (long) Math.floor(gross * (taxPercent / 100.0))) : gross;
-                          total += net;
-                          simRemaining.put(order.id, avail - take);
-                          qtyLeft -= take;
-                      }
-                      if (qtyLeft > 0 && unitWorth > 0L) total += unitWorth * qtyLeft;
+                      total += estimateSingleStackTotal(seller, stack, simRemaining, now);
                   }
+                  return total;
+              }
+
+              private long estimateSingleStackTotal(Player seller, ItemStack stack, Map<String, Integer> simRemaining, long now) {
+                  if (stack == null || stack.getType().isAir()) return 0L;
+                  if (isItemExpired(stack, now)) return 0L;
+
+                  // Non-empty shulker box: estimate the value of its contents (shulker itself is returned)
+                  if (isNonEmptyShulker(stack)) {
+                      BlockStateMeta bsm = (BlockStateMeta) stack.getItemMeta();
+                      ShulkerBox shulker = (ShulkerBox) bsm.getBlockState();
+                      long innerTotal = 0L;
+                      for (ItemStack inner : shulker.getInventory().getContents()) {
+                          if (inner != null && !inner.getType().isAir()) {
+                              innerTotal += estimateSingleStackTotal(seller, inner, simRemaining, now);
+                          }
+                      }
+                      return innerTotal;
+                  }
+
+                  Material mat = stack.getType();
+                  int qtyLeft = stack.getAmount();
+                  long unitWorth = getUnitItemWorth(stack);
+                  long total = 0L;
+
+                  List<BuyOrder> matching = getHighestOrdersForMaterial(mat, seller.getUniqueId());
+                  for (BuyOrder order : matching) {
+                      if (qtyLeft <= 0) break;
+                      if (order.pricePerItem < unitWorth) break;
+                      int avail = simRemaining.computeIfAbsent(order.id, k -> order.remaining());
+                      if (avail <= 0) continue;
+                      int take = Math.min(qtyLeft, avail);
+                      long gross = (long) take * order.pricePerItem;
+                      long net = taxPercent > 0.0 ? Math.max(0L, gross - (long) Math.floor(gross * (taxPercent / 100.0))) : gross;
+                      total += net;
+                      simRemaining.put(order.id, avail - take);
+                      qtyLeft -= take;
+                  }
+                  if (qtyLeft > 0 && unitWorth > 0L) total += unitWorth * qtyLeft;
                   return total;
               }
 
@@ -2194,6 +2303,24 @@ jobs:
               private ItemStack processSingleStackForSell(Player seller, ItemStack stack, SellTotals totals) {
                   if (stack == null || stack.getType().isAir()) return null;
                   if (isItemExpired(stack, System.currentTimeMillis())) return null;
+
+                  // Non-empty Shulker Box: sell every sellable item inside and return the shulker box!
+                  // If the shulker box is already empty, fall through and sell the shulker box itself.
+                  if (isNonEmptyShulker(stack)) {
+                      ItemStack returnedShulker = stack.clone();
+                      BlockStateMeta bsm = (BlockStateMeta) returnedShulker.getItemMeta();
+                      ShulkerBox shulker = (ShulkerBox) bsm.getBlockState();
+                      Inventory sInv = shulker.getInventory();
+                      for (int i = 0; i < sInv.getSize(); i++) {
+                          ItemStack inner = sInv.getItem(i);
+                          if (inner == null || inner.getType().isAir()) continue;
+                          ItemStack leftover = processSingleStackForSell(seller, inner, totals);
+                          sInv.setItem(i, leftover);
+                      }
+                      bsm.setBlockState(shulker);
+                      returnedShulker.setItemMeta(bsm);
+                      return returnedShulker;
+                  }
 
                   Material mat = stack.getType();
                   ItemStack working = stack.clone();
