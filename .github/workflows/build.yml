@@ -14,7 +14,7 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Rebrand Configs & Inject Unified Quick-Shop, AH, Orders & Market Engine
+      - name: Rebrand Configs & Inject Annual Sales Log Market Engine
         working-directory: DonutEconomy
         run: |
           find . -type f \( -name "*.yml" -o -name "*.gradle" -o -name "*.kts" -o -name "*.java" \) -exec sed -i 's/DonutEconomy/StrudEconomy/g; s/donuteconomy/strudeconomy/g' {} +
@@ -74,6 +74,7 @@ jobs:
           import java.io.IOException;
           import java.lang.reflect.Field;
           import java.lang.reflect.Method;
+          import java.text.SimpleDateFormat;
           import java.util.*;
 
           public class StrudOrdersAndAhRevamp implements Listener {
@@ -85,20 +86,21 @@ jobs:
               private final File settingsFile;
               private YamlConfiguration settingsConfig;
 
-              private final File marketDataFile;
-              private YamlConfiguration marketDataConfig;
+              private final File salesLogFile;
+              private YamlConfiguration salesLogConfig;
 
               private final File quickShopFile;
               private YamlConfiguration quickShopConfig;
 
-              // Static floor overrides, rolling completed sales history, and personal /shop quick-buy slots
+              // Static floor overrides, live 365-day completed sales log, and personal /shop quick-buy slots
               private final Map<Material, Double> manualBaseOverrides = new EnumMap<>(Material.class);
               private final Map<Material, Double> staticFloorCache = new EnumMap<>(Material.class);
-              private final Map<Material, List<Double>> recentSales = new EnumMap<>(Material.class);
+              private final Map<Material, List<SaleRecord>> annualSalesLog = new EnumMap<>(Material.class);
               private final Map<UUID, Map<Integer, Material>> playerQuickShops = new HashMap<>();
 
-              private static final int MAX_SALES_HISTORY = 20;
-              private static final int MIN_BULK_AH_LISTINGS = 3;
+              private static final long ANNUAL_WINDOW_MS = 365L * 24L * 60L * 60L * 1000L;
+              private static final int FULL_CONFIDENCE_SALES = 100;
+              private static final int MAX_LOGGED_SALES_PER_ITEM = 1000;
               private static final double WORTH_MARKET_RATIO = 0.93;
 
               private double taxPercent = 0.0;
@@ -113,6 +115,7 @@ jobs:
               private final Map<UUID, AhSortMode> ahSortModes = new HashMap<>();
               private final Map<UUID, PendingAhBuy> pendingAhBuys = new HashMap<>();
 
+              private record SaleRecord(long timestampMs, double unitPrice, int quantity) {}
               private record PendingAhBuy(Material material, int clickedAmount, long loreTotalPrice, int invCountBefore, long timestampMs) {}
               private record WorthEntry(Material material, long price) {}
               private record AhListingRef(Object entryObj, Collection<?> backingCollection, Map<?, ?> backingMap, Object mapKey,
@@ -212,7 +215,7 @@ jobs:
                   this.plugin = plugin;
                   this.ordersFile = new File(plugin.getDataFolder(), "revamped_orders.yml");
                   this.settingsFile = new File(plugin.getDataFolder(), "market_settings.yml");
-                  this.marketDataFile = new File(plugin.getDataFolder(), "market_data.yml");
+                  this.salesLogFile = new File(plugin.getDataFolder(), "sales_log.yml");
                   this.quickShopFile = new File(plugin.getDataFolder(), "quick_shop.yml");
                   this.orderIdKey = new NamespacedKey(plugin, "revamped_order_id");
                   this.actionKey = new NamespacedKey(plugin, "revamped_order_action");
@@ -221,46 +224,56 @@ jobs:
                   loadOrders();
                   sanitizeEconomyMultipliers();
                   loadAdminSettings();
-                  loadMarketData();
+                  loadSalesLog();
                   loadQuickShops();
 
                   Bukkit.getScheduler().runTaskTimer(plugin, this::tickAuctionHouseTimers, 20L, 20L);
               }
 
-              // ==================== MARKET VALUATION ENGINE (ANTI-MANIPULATION) ====================
+              // ==================== LIVE ANNUAL SALES LOG & 100-SALE WEIGHTED WORTH ====================
 
               private void recordCompletedSale(Material mat, int qty, long totalPaid) {
                   if (mat == null || mat.isAir() || totalPaid <= 0L) return;
-                  double unitPrice = (double) totalPaid / Math.max(1, qty);
+                  int safeQty = Math.max(1, qty);
+                  double unitPrice = (double) totalPaid / safeQty;
                   if (unitPrice <= 0.0) return;
 
-                  List<Double> history = recentSales.computeIfAbsent(mat, k -> new ArrayList<>());
-                  history.add(unitPrice);
-                  while (history.size() > MAX_SALES_HISTORY) {
-                      history.remove(0);
+                  long now = System.currentTimeMillis();
+                  List<SaleRecord> log = annualSalesLog.computeIfAbsent(mat, k -> new ArrayList<>());
+                  pruneExpiredSales(log, now);
+                  log.add(new SaleRecord(now, unitPrice, safeQty));
+                  while (log.size() > MAX_LOGGED_SALES_PER_ITEM) {
+                      log.remove(0);
                   }
-                  saveMarketData();
+                  saveSalesLog();
               }
 
-              private double getSalesMedian(Material mat) {
-                  List<Double> history = recentSales.get(mat);
-                  if (history == null || history.isEmpty()) return 0.0;
-                  List<Double> sorted = new ArrayList<>(history);
-                  Collections.sort(sorted);
-                  int n = sorted.size();
+              private void pruneExpiredSales(List<SaleRecord> log, long now) {
+                  if (log == null || log.isEmpty()) return;
+                  long cutoff = now - ANNUAL_WINDOW_MS;
+                  log.removeIf(rec -> rec.timestampMs() < cutoff);
+              }
+
+              private List<SaleRecord> getActiveAnnualSales(Material mat) {
+                  List<SaleRecord> log = annualSalesLog.get(mat);
+                  if (log == null || log.isEmpty()) return Collections.emptyList();
+                  pruneExpiredSales(log, System.currentTimeMillis());
+                  return log;
+              }
+
+              private double getAnnualSalesMedian(Material mat) {
+                  List<SaleRecord> active = getActiveAnnualSales(mat);
+                  if (active.isEmpty()) return 0.0;
+                  List<Double> prices = new ArrayList<>(active.size());
+                  for (SaleRecord rec : active) {
+                      prices.add(rec.unitPrice());
+                  }
+                  Collections.sort(prices);
+                  int n = prices.size();
                   if (n % 2 == 1) {
-                      return sorted.get(n / 2);
+                      return prices.get(n / 2);
                   }
-                  return (sorted.get(n / 2 - 1) + sorted.get(n / 2)) / 2.0;
-              }
-
-              // Returns 25th percentile (cheapest cluster) when 3+ active AH listings exist, ignoring overpriced troll listings
-              private double getActiveAhClusterPrice(Material mat) {
-                  List<AhListingRef> listings = collectAhListingsForMaterial(mat, System.currentTimeMillis());
-                  if (listings.size() < MIN_BULK_AH_LISTINGS) return 0.0;
-                  listings.sort(Comparator.comparingDouble(AhListingRef::unitPrice));
-                  int idx = Math.max(0, (int) Math.floor((listings.size() - 1) * 0.25));
-                  return listings.get(idx).unitPrice();
+                  return (prices.get(n / 2 - 1) + prices.get(n / 2)) / 2.0;
               }
 
               private double getBaseMaterialPrice(Material mat) {
@@ -270,28 +283,29 @@ jobs:
                   return staticFloorCache.computeIfAbsent(mat, this::readBaseEconomySellPrice);
               }
 
-              // Live market /worth for a material: ~93% of verified market price (sales median & bulk AH cheapest cluster), never below static floor
+              // Driven strictly by COMPLETED sales logged over the rolling 365-day window (0% weight from unbought AH listings).
+              // Scales smoothly up to 100 completed sales before reaching full median weight.
               private long getLiveMarketUnitWorth(Material mat) {
                   if (mat == null || mat.isAir()) return 0L;
                   double floor = getBaseMaterialPrice(mat);
-                  double salesMed = getSalesMedian(mat);
-                  double ahCluster = getActiveAhClusterPrice(mat);
-
-                  double marketRef = 0.0;
-                  if (salesMed > 0.0 && ahCluster > 0.0) {
-                      // Cap at AH cheapest cluster so /worth never exceeds what players can buy on /ah
-                      marketRef = Math.min(ahCluster, (salesMed * 0.5) + (ahCluster * 0.5));
-                  } else if (ahCluster > 0.0) {
-                      marketRef = ahCluster;
-                  } else if (salesMed > 0.0) {
-                      marketRef = salesMed;
+                  List<SaleRecord> active = getActiveAnnualSales(mat);
+                  if (active.isEmpty()) {
+                      return (long) Math.floor(Math.max(0.0, floor));
                   }
 
-                  double worth = marketRef > 0.0 ? Math.max(floor, marketRef * WORTH_MARKET_RATIO) : floor;
-                  return (long) Math.floor(Math.max(0.0, worth));
+                  double salesMedian = getAnnualSalesMedian(mat);
+                  if (salesMedian <= 0.0) {
+                      return (long) Math.floor(Math.max(0.0, floor));
+                  }
+
+                  double targetWorth = Math.max(floor, salesMedian * WORTH_MARKET_RATIO);
+                  double confidence = Math.min(1.0, (double) active.size() / (double) FULL_CONFIDENCE_SALES);
+                  double blendedWorth = floor + ((targetWorth - floor) * confidence);
+
+                  return (long) Math.floor(Math.max(floor, blendedWorth));
               }
 
-              // Live /worth for a specific ItemStack (live market worth + enchant/trim bonuses)
+              // Live /worth for a specific ItemStack (live sales-backed worth + enchant/trim bonuses)
               private long getUnitItemWorth(ItemStack stack) {
                   if (stack == null || stack.getType().isAir()) return 0L;
                   Material mat = stack.getType();
@@ -439,6 +453,7 @@ jobs:
 
                       List<AhListingRef> available = byMat.getOrDefault(mat, Collections.emptyList());
                       long liveWorth = getLiveMarketUnitWorth(mat);
+                      int loggedSales = getActiveAnnualSales(mat).size();
                       ItemStack icon = new ItemStack(mat);
                       ItemMeta meta = icon.getItemMeta();
                       meta.displayName(Component.text(formatMat(mat), NamedTextColor.YELLOW, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
@@ -463,6 +478,9 @@ jobs:
                       }
                       lore.add(Component.text("Live /worth: ", NamedTextColor.GRAY)
                               .append(Component.text(liveWorth > 0 ? formatMoney(liveWorth) + " each" : "No sales yet", NamedTextColor.GOLD))
+                              .decoration(TextDecoration.ITALIC, false));
+                      lore.add(Component.text("Annual Sales Logged: ", NamedTextColor.GRAY)
+                              .append(Component.text(loggedSales + " (" + Math.min(100, loggedSales) + "% weight)", NamedTextColor.LIGHT_PURPLE))
                               .decoration(TextDecoration.ITALIC, false));
                       lore.add(Component.empty());
                       lore.add(Component.text("Left-Click: Quick-Buy cheapest from /ah", NamedTextColor.GREEN).decoration(TextDecoration.ITALIC, false));
@@ -704,7 +722,7 @@ jobs:
                   player.sendActionBar(msg);
               }
 
-              // ==================== AUCTION HOUSE: AUTO-MATCH /ORDERS, CHEAPEST BUY, SALE TRACKING, FILTER ====================
+              // ==================== AUCTION HOUSE: AUTO-MATCH /ORDERS, CHEAPEST BUY, SALE LOGGING, FILTER ====================
 
               private boolean handleAhListAutoMatchOrders(Player seller, String[] parts) {
                   if (parts.length < 3) return false;
@@ -980,7 +998,6 @@ jobs:
                   String title = PlainTextComponentSerializer.plainText().serialize(event.getView().title()).toLowerCase(Locale.ROOT);
                   UUID uuid = player.getUniqueId();
 
-                  // Track confirm-screen normal AH buys for market /worth
                   if (title.contains("confirm")) {
                       PendingAhBuy existing = pendingAhBuys.get(uuid);
                       if (existing != null && (System.currentTimeMillis() - existing.timestampMs()) <= 15_000L) {
@@ -1038,7 +1055,7 @@ jobs:
                       return;
                   }
 
-                  // 3. Otherwise track normal AH purchase so it updates market /worth on completion
+                  // 3. Track normal AH purchase so ONLY completed sales log to the annual sales history
                   int countBefore = countMaterial(player, mat);
                   pendingAhBuys.put(uuid, new PendingAhBuy(mat, clicked.getAmount(), clickedTotalPrice, countBefore, now));
                   long balBefore = getBalance(uuid);
@@ -1334,6 +1351,7 @@ jobs:
                   int end = Math.min(start + perPage, items.size());
                   for (int i = start; i < end; i++) {
                       WorthEntry entry = items.get(i);
+                      int salesCount = getActiveAnnualSales(entry.material()).size();
                       ItemStack icon = new ItemStack(entry.material());
                       ItemMeta meta = icon.getItemMeta();
                       meta.displayName(Component.text(formatMat(entry.material()), NamedTextColor.YELLOW, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
@@ -1343,6 +1361,9 @@ jobs:
                                       .decoration(TextDecoration.ITALIC, false),
                               Component.text("Stack (64): ", NamedTextColor.GRAY)
                                       .append(Component.text(formatMoney(entry.price() * 64L), NamedTextColor.GREEN))
+                                      .decoration(TextDecoration.ITALIC, false),
+                              Component.text("Annual Sales Logged: ", NamedTextColor.GRAY)
+                                      .append(Component.text(String.valueOf(salesCount), NamedTextColor.AQUA))
                                       .decoration(TextDecoration.ITALIC, false)
                       ));
                       meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
@@ -1389,10 +1410,33 @@ jobs:
 
               private void handleMarketCommand(Player p, String[] parts) {
                   if (parts.length < 2) {
-                      p.sendMessage(Component.text("[Market] Usage: /market <item> | /market tax [0-50] | /market setprice <item> <price> | /market resetprice <item> | /market resetall", NamedTextColor.YELLOW));
+                      p.sendMessage(Component.text("[Market] Usage: /market <item> | /market log <item> | /market tax [0-50] | /market setprice <item> <price> | /market resetprice <item> | /market resetall", NamedTextColor.YELLOW));
                       return;
                   }
                   String sub = parts[1].toLowerCase(Locale.ROOT);
+
+                  if (sub.equals("log") && parts.length >= 3) {
+                      Material mat = matchMaterialSmart(parts[2]);
+                      if (mat == null) {
+                          p.sendMessage(Component.text("[Market] Unknown item: " + parts[2], NamedTextColor.RED));
+                          return;
+                      }
+                      List<SaleRecord> active = getActiveAnnualSales(mat);
+                      p.sendMessage(Component.text("✦ Annual Sales Log: " + formatMat(mat) + " (" + active.size() + " sales in past 365d)", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD));
+                      if (active.isEmpty()) {
+                          p.sendMessage(Component.text("  No completed sales logged yet.", NamedTextColor.GRAY));
+                          return;
+                      }
+                      SimpleDateFormat fmt = new SimpleDateFormat("MMM dd HH:mm");
+                      int start = Math.max(0, active.size() - 10);
+                      for (int i = active.size() - 1; i >= start; i--) {
+                          SaleRecord rec = active.get(i);
+                          p.sendMessage(Component.text("  • [" + fmt.format(new Date(rec.timestampMs())) + "] ", NamedTextColor.GRAY)
+                                  .append(Component.text(rec.quantity() + "x @ ", NamedTextColor.WHITE))
+                                  .append(Component.text(formatMoney((long) Math.floor(rec.unitPrice())) + " each", NamedTextColor.GREEN)));
+                      }
+                      return;
+                  }
 
                   if (sub.equals("tax")) {
                       if (parts.length < 3) {
@@ -1422,11 +1466,11 @@ jobs:
                       }
                       manualBaseOverrides.clear();
                       staticFloorCache.clear();
-                      recentSales.clear();
+                      annualSalesLog.clear();
                       sanitizeEconomyMultipliers();
                       saveAdminSettings();
-                      saveMarketData();
-                      p.sendMessage(Component.text("[Market] Reset all market sales history and overrides back to base prices.", NamedTextColor.GREEN));
+                      saveSalesLog();
+                      p.sendMessage(Component.text("[Market] Reset all annual sales logs and overrides back to base prices.", NamedTextColor.GREEN));
                       return;
                   }
 
@@ -1442,10 +1486,10 @@ jobs:
                       }
                       manualBaseOverrides.remove(mat);
                       staticFloorCache.remove(mat);
-                      recentSales.remove(mat);
+                      annualSalesLog.remove(mat);
                       saveAdminSettings();
-                      saveMarketData();
-                      p.sendMessage(Component.text("[Market] Reset " + formatMat(mat) + " to base floor (" + formatMoney((long) getBaseMaterialPrice(mat)) + ").", NamedTextColor.GREEN));
+                      saveSalesLog();
+                      p.sendMessage(Component.text("[Market] Reset " + formatMat(mat) + " sales log & price to base floor (" + formatMoney((long) getBaseMaterialPrice(mat)) + ").", NamedTextColor.GREEN));
                       return;
                   }
 
@@ -1478,17 +1522,18 @@ jobs:
                       return;
                   }
                   long floor = (long) Math.floor(getBaseMaterialPrice(mat));
-                  long salesMed = (long) Math.floor(getSalesMedian(mat));
-                  long ahCluster = (long) Math.floor(getActiveAhClusterPrice(mat));
+                  int salesCount = getActiveAnnualSales(mat).size();
+                  double weightPct = Math.min(100.0, (salesCount * 100.0) / FULL_CONFIDENCE_SALES);
+                  long salesMed = (long) Math.floor(getAnnualSalesMedian(mat));
                   long liveWorth = getLiveMarketUnitWorth(mat);
                   List<BuyOrder> active = getHighestOrdersForMaterial(mat, null);
                   long topOrder = active.isEmpty() ? 0L : active.get(0).pricePerItem;
 
                   p.sendMessage(Component.text("✦ Market Info: " + formatMat(mat), NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD));
                   p.sendMessage(Component.text("  • Static Base Floor: ", NamedTextColor.GRAY).append(Component.text(formatMoney(floor), NamedTextColor.WHITE)));
-                  p.sendMessage(Component.text("  • Recent Sales Median: ", NamedTextColor.GRAY).append(Component.text(salesMed > 0 ? formatMoney(salesMed) : "No sales yet", NamedTextColor.AQUA)));
-                  p.sendMessage(Component.text("  • Bulk AH Cluster (3+): ", NamedTextColor.GRAY).append(Component.text(ahCluster > 0 ? formatMoney(ahCluster) : "Under 3 listings", NamedTextColor.AQUA)));
-                  p.sendMessage(Component.text("  • Live /worth (93%): ", NamedTextColor.GRAY).append(Component.text(formatMoney(liveWorth), NamedTextColor.GREEN, TextDecoration.BOLD)));
+                  p.sendMessage(Component.text("  • Annual Logged Sales: ", NamedTextColor.GRAY).append(Component.text(salesCount + " / " + FULL_CONFIDENCE_SALES + " (" + trim(weightPct) + "% weight)", NamedTextColor.AQUA)));
+                  p.sendMessage(Component.text("  • Annual Sold Median: ", NamedTextColor.GRAY).append(Component.text(salesMed > 0 ? formatMoney(salesMed) : "No sales yet", NamedTextColor.AQUA)));
+                  p.sendMessage(Component.text("  • Live /worth: ", NamedTextColor.GRAY).append(Component.text(formatMoney(liveWorth), NamedTextColor.GREEN, TextDecoration.BOLD)));
                   p.sendMessage(Component.text("  • Highest /orders Bid: ", NamedTextColor.GRAY).append(Component.text(topOrder > 0 ? formatMoney(topOrder) : "No active orders", NamedTextColor.YELLOW)));
               }
 
@@ -2262,33 +2307,55 @@ jobs:
                   return item;
               }
 
-              private void loadMarketData() {
-                  recentSales.clear();
-                  if (!marketDataFile.exists()) {
+              private void loadSalesLog() {
+                  annualSalesLog.clear();
+                  if (!salesLogFile.exists()) {
                       plugin.getDataFolder().mkdirs();
-                      try { marketDataFile.createNewFile(); } catch (IOException ignored) {}
+                      try { salesLogFile.createNewFile(); } catch (IOException ignored) {}
                   }
-                  marketDataConfig = YamlConfiguration.loadConfiguration(marketDataFile);
-                  ConfigurationSection sec = marketDataConfig.getConfigurationSection("sales");
+                  salesLogConfig = YamlConfiguration.loadConfiguration(salesLogFile);
+                  long now = System.currentTimeMillis();
+                  long cutoff = now - ANNUAL_WINDOW_MS;
+
+                  ConfigurationSection sec = salesLogConfig.getConfigurationSection("sales");
                   if (sec != null) {
                       for (String key : sec.getKeys(false)) {
                           try {
                               Material mat = Material.valueOf(key);
-                              List<Double> list = sec.getDoubleList(key);
-                              if (!list.isEmpty()) {
-                                  recentSales.put(mat, new ArrayList<>(list));
+                              List<String> rawEntries = sec.getStringList(key);
+                              List<SaleRecord> parsed = new ArrayList<>();
+                              for (String entry : rawEntries) {
+                                  String[] parts = entry.split(":");
+                                  if (parts.length < 3) continue;
+                                  long ts = Long.parseLong(parts[0]);
+                                  double unitP = Double.parseDouble(parts[1]);
+                                  int qty = Integer.parseInt(parts[2]);
+                                  if (ts >= cutoff && unitP > 0.0 && qty > 0) {
+                                      parsed.add(new SaleRecord(ts, unitP, qty));
+                                  }
+                              }
+                              if (!parsed.isEmpty()) {
+                                  annualSalesLog.put(mat, parsed);
                               }
                           } catch (Exception ignored) {}
                       }
                   }
               }
 
-              private void saveMarketData() {
-                  marketDataConfig = new YamlConfiguration();
-                  for (Map.Entry<Material, List<Double>> e : recentSales.entrySet()) {
-                      marketDataConfig.set("sales." + e.getKey().name(), e.getValue());
+              private void saveSalesLog() {
+                  salesLogConfig = new YamlConfiguration();
+                  long now = System.currentTimeMillis();
+                  for (Map.Entry<Material, List<SaleRecord>> e : annualSalesLog.entrySet()) {
+                      List<SaleRecord> list = e.getValue();
+                      pruneExpiredSales(list, now);
+                      if (list.isEmpty()) continue;
+                      List<String> encoded = new ArrayList<>(list.size());
+                      for (SaleRecord rec : list) {
+                          encoded.add(rec.timestampMs() + ":" + rec.unitPrice() + ":" + rec.quantity());
+                      }
+                      salesLogConfig.set("sales." + e.getKey().name(), encoded);
                   }
-                  try { marketDataConfig.save(marketDataFile); } catch (IOException ignored) {}
+                  try { salesLogConfig.save(salesLogFile); } catch (IOException ignored) {}
               }
 
               private void loadQuickShops() {
