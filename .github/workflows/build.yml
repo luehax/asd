@@ -14,7 +14,7 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Rebrand Configs & Inject Anti-Abuse Market, Sorted AH & Quick-Shop Browser
+      - name: Rebrand Configs & Inject Two-Tier Anti-Abuse Market, Sorted AH & Quick-Shop
         working-directory: DonutEconomy
         run: |
           find . -type f \( -name "*.yml" -o -name "*.gradle" -o -name "*.kts" -o -name "*.java" \) -exec sed -i 's/DonutEconomy/StrudEconomy/g; s/donuteconomy/strudeconomy/g' {} +
@@ -95,17 +95,21 @@ jobs:
               private final Map<Material, Double> manualBaseOverrides = new EnumMap<>(Material.class);
               private final Map<Material, Double> staticFloorCache = new EnumMap<>(Material.class);
               private final Map<Material, List<SaleRecord>> annualSalesLog = new EnumMap<>(Material.class);
+              private final Map<Material, Long> lockedUntilMs = new EnumMap<>(Material.class);
               private final Set<Material> rareMarketItems = EnumSet.noneOf(Material.class);
               private final Map<UUID, Map<Integer, Material>> playerQuickShops = new HashMap<>();
               private final List<Material> alphabeticalItems = new ArrayList<>();
 
               private static final long ANNUAL_WINDOW_MS = 365L * 24L * 60L * 60L * 1000L;
               private static final long PAIR_COOLDOWN_MS = 24L * 60L * 60L * 1000L;
+              private static final long AUTO_LOCK_DURATION_MS = 30L * 60L * 1000L;
               private static final int MIN_UNIQUE_BUYERS = 5;
               private static final int FULL_CONFIDENCE_SALES = 100;
               private static final int MAX_LOGGED_SALES_PER_ITEM = 1000;
               private static final double WORTH_MARKET_RATIO = 0.93;
+              private static final double SPIKE_LOCK_TRIGGER_MULTIPLIER = 5.0;
 
+              private double commonMaxMultiplier = 3.0;
               private double taxPercent = 0.0;
               private long totalTaxSunk = 0L;
 
@@ -310,12 +314,20 @@ jobs:
                   return mat != null && rareMarketItems.contains(mat);
               }
 
-              // ==================== ANTI-ABUSE RARE-ONLY MARKET VALUATION ENGINE ====================
+              private boolean isMarketLocked(Material mat, long now) {
+                  Long until = lockedUntilMs.get(mat);
+                  if (until == null) return false;
+                  if (now >= until) {
+                      lockedUntilMs.remove(mat);
+                      return false;
+                  }
+                  return true;
+              }
+
+              // ==================== TWO-TIER ANTI-ABUSE MARKET VALUATION ENGINE ====================
 
               private void recordCompletedSale(Material mat, int qty, long totalPaid, UUID buyerUuid, UUID sellerUuid) {
                   if (mat == null || mat.isAir() || totalPaid <= 0L) return;
-                  // Common / farmable items NEVER inflate from player trades
-                  if (!isRareDynamicItem(mat)) return;
 
                   // Block self-trades
                   if (buyerUuid != null && sellerUuid != null && buyerUuid.equals(sellerUuid)) return;
@@ -325,6 +337,24 @@ jobs:
                   if (unitPrice <= 0.0) return;
 
                   long now = System.currentTimeMillis();
+                  boolean rare = isRareDynamicItem(mat);
+
+                  // Tier 2 (Common / Farmable items): anti-spike circuit breaker + hard ceiling cap
+                  if (!rare) {
+                      double floor = getBaseMaterialPrice(mat);
+                      if (floor <= 0.0) return;
+                      if (isMarketLocked(mat, now)) return;
+
+                      // If someone tries to sell a farmable item for >5x its base floor, reject & auto-lock to floor for 30m
+                      if (unitPrice > floor * SPIKE_LOCK_TRIGGER_MULTIPLIER) {
+                          lockedUntilMs.put(mat, now + AUTO_LOCK_DURATION_MS);
+                          return;
+                      }
+
+                      // Cap recorded sale price at the safe farmable ceiling (default 3x floor)
+                      unitPrice = Math.min(unitPrice, floor * commonMaxMultiplier);
+                  }
+
                   String bId = buyerUuid != null ? buyerUuid.toString() : ("anon_b_" + now);
                   String sId = sellerUuid != null ? sellerUuid.toString() : "unknown";
 
@@ -344,10 +374,12 @@ jobs:
                       }
                   }
 
-                  // Outlier spike guard: if we already have history, clamp extreme >3x spikes down to 2x median
-                  double existingMed = getTrimmedSalesMedian(log);
-                  if (existingMed > 0.0 && unitPrice > existingMed * 3.0) {
-                      unitPrice = existingMed * 2.0;
+                  // Outlier spike guard for rare items: clamp extreme >3x spikes down to 2x median
+                  if (rare) {
+                      double existingMed = getTrimmedSalesMedian(log);
+                      if (existingMed > 0.0 && unitPrice > existingMed * 3.0) {
+                          unitPrice = existingMed * 2.0;
+                      }
                   }
 
                   log.add(new SaleRecord(now, unitPrice, safeQty, bId, sId));
@@ -406,12 +438,15 @@ jobs:
                   return staticFloorCache.computeIfAbsent(mat, this::readBaseEconomySellPrice);
               }
 
-              // Common/farmable items ALWAYS stay at static floor.
-              // Rare items scale smoothly only after 5+ unique buyers & up to 100 legitimate sales.
+              // Rare items scale freely with verified sales (5+ unique buyers, 100-sale ramp-up).
+              // Common/farmable items also scale with real demand, capped at commonMaxMultiplier (default 3x floor)
+              // and temporarily locked to floor if an anti-abuse spike lock is active.
               private long getLiveMarketUnitWorth(Material mat) {
                   if (mat == null || mat.isAir()) return 0L;
                   double floor = getBaseMaterialPrice(mat);
-                  if (!isRareDynamicItem(mat)) {
+                  boolean rare = isRareDynamicItem(mat);
+
+                  if (!rare && isMarketLocked(mat, System.currentTimeMillis())) {
                       return (long) Math.floor(Math.max(0.0, floor));
                   }
 
@@ -426,6 +461,10 @@ jobs:
                   }
 
                   double targetWorth = Math.max(floor, salesMedian * WORTH_MARKET_RATIO);
+                  if (!rare) {
+                      targetWorth = Math.min(targetWorth, floor * commonMaxMultiplier);
+                  }
+
                   double confidence = Math.min(1.0, (double) active.size() / (double) FULL_CONFIDENCE_SALES);
                   double blendedWorth = floor + ((targetWorth - floor) * confidence);
 
@@ -1048,7 +1087,6 @@ jobs:
                   AhListingRef chosen = holder.slotListings.get(slot);
                   if (chosen == null) return;
 
-                  // Cheapest-listing protection: if a strictly cheaper listing exists for the same material, buy that instead
                   Material mat = chosen.item().getType();
                   List<AhListingRef> sameMat = collectAhListingsForMaterial(mat, System.currentTimeMillis());
                   AhListingRef best = chosen;
@@ -1354,7 +1392,6 @@ jobs:
 
                   if (!title.contains("auction")) return;
 
-                  // 1. AH Price Filter Hopper -> switch cleanly into SortedAhHolder without flicker!
                   if (clicked.hasItemMeta()) {
                       String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
                       if ("AH_FILTER_TOGGLE".equals(act)) {
@@ -1377,7 +1414,6 @@ jobs:
                   Material mat = clicked.getType();
                   long now = System.currentTimeMillis();
 
-                  // 2. Cheapest-Listing Protection
                   List<AhListingRef> sameMat = collectAhListingsForMaterial(mat, now);
                   AhListingRef cheapest = null;
                   String matchedSellerId = null;
@@ -1402,7 +1438,6 @@ jobs:
                       return;
                   }
 
-                  // 3. Track normal AH purchase
                   int countBefore = countMaterial(player, mat);
                   pendingAhBuys.put(uuid, new PendingAhBuy(mat, clicked.getAmount(), clickedTotalPrice, countBefore, matchedSellerId, now));
                   long balBefore = getBalance(uuid);
@@ -1619,7 +1654,6 @@ jobs:
                           event.setCancelled(true);
                           return;
                       }
-                      // If user just typed "/ah" and has a non-default sort mode active, open the clean sorted AH view directly!
                       if (parts.length == 1) {
                           AhSortMode mode = ahSortModes.getOrDefault(p.getUniqueId(), AhSortMode.DEFAULT);
                           if (mode != AhSortMode.DEFAULT) {
@@ -1700,6 +1734,7 @@ jobs:
                           Component.text("Worth Prices (Page " + (safePage + 1) + "/" + maxPages + ")", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
                   holder.inv = inv;
 
+                  long now = System.currentTimeMillis();
                   int start = safePage * perPage;
                   int end = Math.min(start + perPage, items.size());
                   for (int i = start; i < end; i++) {
@@ -1715,11 +1750,13 @@ jobs:
                       lore.add(Component.text("Stack (64): ", NamedTextColor.GRAY)
                               .append(Component.text(formatMoney(entry.price() * 64L), NamedTextColor.GREEN))
                               .decoration(TextDecoration.ITALIC, false));
+                      int salesCount = getActiveAnnualSales(entry.material()).size();
                       if (isRareDynamicItem(entry.material())) {
-                          int salesCount = getActiveAnnualSales(entry.material()).size();
-                          lore.add(Component.text("Rare Market Item (" + salesCount + " sales)", NamedTextColor.LIGHT_PURPLE).decoration(TextDecoration.ITALIC, false));
+                          lore.add(Component.text("Rare Dynamic Item (" + salesCount + " sales)", NamedTextColor.LIGHT_PURPLE).decoration(TextDecoration.ITALIC, false));
+                      } else if (isMarketLocked(entry.material(), now)) {
+                          lore.add(Component.text("Locked to Floor (Anti-Abuse)", NamedTextColor.RED).decoration(TextDecoration.ITALIC, false));
                       } else {
-                          lore.add(Component.text("Static Base Price (Protected)", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false));
+                          lore.add(Component.text("Farmable Market (Max " + trim(commonMaxMultiplier) + "x Floor)", NamedTextColor.AQUA).decoration(TextDecoration.ITALIC, false));
                       }
                       meta.lore(lore);
                       meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
@@ -1766,10 +1803,65 @@ jobs:
 
               private void handleMarketCommand(Player p, String[] parts) {
                   if (parts.length < 2) {
-                      p.sendMessage(Component.text("[Market] Usage: /market <item> | /market log <item> | /market rare <add|remove|list> [item] | /market tax [0-50] | /market setprice <item> <price> | /market resetall", NamedTextColor.YELLOW));
+                      p.sendMessage(Component.text("[Market] Usage: /market <item> | /market log <item> | /market cap <1-10> | /market lock <item> [mins] | /market unlock <item> | /market rare <add|remove|list> | /market tax [0-50] | /market setprice <item> <price> | /market resetall", NamedTextColor.YELLOW));
                       return;
                   }
                   String sub = parts[1].toLowerCase(Locale.ROOT);
+
+                  if (sub.equals("cap")) {
+                      if (parts.length < 3) {
+                          p.sendMessage(Component.text("[Market] Current Farmable Max Cap: " + trim(commonMaxMultiplier) + "x static base floor.", NamedTextColor.GOLD));
+                          return;
+                      }
+                      if (!p.isOp() && !p.hasPermission("strudsmp.admin")) {
+                          p.sendMessage(Component.text("No permission.", NamedTextColor.RED));
+                          return;
+                      }
+                      try {
+                          double mult = Double.parseDouble(parts[2].replace("x", "").replace("X", ""));
+                          if (mult < 1.0 || mult > 10.0) throw new NumberFormatException();
+                          commonMaxMultiplier = mult;
+                          saveAdminSettings();
+                          p.sendMessage(Component.text("[Market] Set farmable/common max market cap to " + trim(commonMaxMultiplier) + "x base floor.", NamedTextColor.GREEN));
+                      } catch (Exception ex) {
+                          p.sendMessage(Component.text("[Market] Usage: /market cap <1.0-10.0> (e.g. /market cap 3)", NamedTextColor.RED));
+                      }
+                      return;
+                  }
+
+                  if (sub.equals("lock") && parts.length >= 3) {
+                      if (!p.isOp() && !p.hasPermission("strudsmp.admin")) {
+                          p.sendMessage(Component.text("No permission.", NamedTextColor.RED));
+                          return;
+                      }
+                      Material mat = matchMaterialSmart(parts[2]);
+                      if (mat == null) {
+                          p.sendMessage(Component.text("[Market] Unknown item: " + parts[2], NamedTextColor.RED));
+                          return;
+                      }
+                      int mins = 60;
+                      if (parts.length >= 4) {
+                          try { mins = Math.max(1, Integer.parseInt(parts[3])); } catch (Exception ignored) {}
+                      }
+                      lockedUntilMs.put(mat, System.currentTimeMillis() + (mins * 60_000L));
+                      p.sendMessage(Component.text("[Market] Locked " + formatMat(mat) + " to its static base floor for " + mins + " minutes.", NamedTextColor.YELLOW));
+                      return;
+                  }
+
+                  if (sub.equals("unlock") && parts.length >= 3) {
+                      if (!p.isOp() && !p.hasPermission("strudsmp.admin")) {
+                          p.sendMessage(Component.text("No permission.", NamedTextColor.RED));
+                          return;
+                      }
+                      Material mat = matchMaterialSmart(parts[2]);
+                      if (mat == null) {
+                          p.sendMessage(Component.text("[Market] Unknown item: " + parts[2], NamedTextColor.RED));
+                          return;
+                      }
+                      lockedUntilMs.remove(mat);
+                      p.sendMessage(Component.text("[Market] Unlocked " + formatMat(mat) + ".", NamedTextColor.GREEN));
+                      return;
+                  }
 
                   if (sub.equals("rare")) {
                       if (parts.length < 3 || parts[2].equalsIgnoreCase("list")) {
@@ -1795,14 +1887,13 @@ jobs:
                       }
                       if (parts[2].equalsIgnoreCase("add")) {
                           rareMarketItems.add(mat);
+                          lockedUntilMs.remove(mat);
                           saveAdminSettings();
-                          p.sendMessage(Component.text("[Market] Added " + formatMat(mat) + " to the Rare Dynamic Market whitelist.", NamedTextColor.GREEN));
+                          p.sendMessage(Component.text("[Market] Added " + formatMat(mat) + " to the Rare Dynamic Market whitelist (uncapped).", NamedTextColor.GREEN));
                       } else if (parts[2].equalsIgnoreCase("remove")) {
                           rareMarketItems.remove(mat);
-                          annualSalesLog.remove(mat);
                           saveAdminSettings();
-                          saveSalesLog();
-                          p.sendMessage(Component.text("[Market] Removed " + formatMat(mat) + " from Rare whitelist — now locked at static base floor.", NamedTextColor.YELLOW));
+                          p.sendMessage(Component.text("[Market] Removed " + formatMat(mat) + " from Rare whitelist — now capped at " + trim(commonMaxMultiplier) + "x floor.", NamedTextColor.YELLOW));
                       }
                       return;
                   }
@@ -1859,10 +1950,11 @@ jobs:
                       manualBaseOverrides.clear();
                       staticFloorCache.clear();
                       annualSalesLog.clear();
+                      lockedUntilMs.clear();
                       sanitizeEconomyMultipliers();
                       saveAdminSettings();
                       saveSalesLog();
-                      p.sendMessage(Component.text("[Market] Reset all annual sales logs and overrides back to static base prices.", NamedTextColor.GREEN));
+                      p.sendMessage(Component.text("[Market] Reset all annual sales logs, locks, and overrides back to static base prices.", NamedTextColor.GREEN));
                       return;
                   }
 
@@ -1879,6 +1971,7 @@ jobs:
                       manualBaseOverrides.remove(mat);
                       staticFloorCache.remove(mat);
                       annualSalesLog.remove(mat);
+                      lockedUntilMs.remove(mat);
                       saveAdminSettings();
                       saveSalesLog();
                       p.sendMessage(Component.text("[Market] Reset " + formatMat(mat) + " sales log & price to base floor (" + formatMoney((long) getBaseMaterialPrice(mat)) + ").", NamedTextColor.GREEN));
@@ -1913,24 +2006,30 @@ jobs:
                       p.sendMessage(Component.text("[Market] Unknown item: " + parts[1], NamedTextColor.RED));
                       return;
                   }
+                  long now = System.currentTimeMillis();
                   long floor = (long) Math.floor(getBaseMaterialPrice(mat));
                   boolean rare = isRareDynamicItem(mat);
+                  boolean locked = !rare && isMarketLocked(mat, now);
                   List<SaleRecord> active = getActiveAnnualSales(mat);
                   int salesCount = active.size();
                   int uniqueBuyers = countUniqueBuyers(active);
-                  double weightPct = (rare && uniqueBuyers >= MIN_UNIQUE_BUYERS) ? Math.min(100.0, (salesCount * 100.0) / FULL_CONFIDENCE_SALES) : 0.0;
+                  double weightPct = (!locked && uniqueBuyers >= MIN_UNIQUE_BUYERS) ? Math.min(100.0, (salesCount * 100.0) / FULL_CONFIDENCE_SALES) : 0.0;
                   long salesMed = (long) Math.floor(getTrimmedSalesMedian(active));
                   long liveWorth = getLiveMarketUnitWorth(mat);
                   List<BuyOrder> activeOrders = getHighestOrdersForMaterial(mat, null);
                   long topOrder = activeOrders.isEmpty() ? 0L : activeOrders.get(0).pricePerItem;
 
                   p.sendMessage(Component.text("✦ Market Info: " + formatMat(mat), NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD));
-                  p.sendMessage(Component.text("  • Type: ", NamedTextColor.GRAY).append(Component.text(rare ? "Rare Dynamic Item" : "Common/Farmable (Locked to Floor)", rare ? NamedTextColor.LIGHT_PURPLE : NamedTextColor.WHITE)));
-                  p.sendMessage(Component.text("  • Static Base Floor: ", NamedTextColor.GRAY).append(Component.text(formatMoney(floor), NamedTextColor.WHITE)));
-                  if (rare) {
-                      p.sendMessage(Component.text("  • Verified Sales: ", NamedTextColor.GRAY).append(Component.text(salesCount + " / " + FULL_CONFIDENCE_SALES + " (" + uniqueBuyers + "/" + MIN_UNIQUE_BUYERS + " unique buyers • " + trim(weightPct) + "% weight)", NamedTextColor.AQUA)));
-                      p.sendMessage(Component.text("  • Trimmed Sold Median: ", NamedTextColor.GRAY).append(Component.text(salesMed > 0 ? formatMoney(salesMed) : "No sales yet", NamedTextColor.AQUA)));
+                  p.sendMessage(Component.text("  • Type: ", NamedTextColor.GRAY).append(Component.text(
+                          rare ? "Rare Dynamic Item (Uncapped)" : ("Farmable/Common (Max " + trim(commonMaxMultiplier) + "x Floor)"),
+                          rare ? NamedTextColor.LIGHT_PURPLE : NamedTextColor.AQUA)));
+                  if (locked) {
+                      long minsLeft = Math.max(1L, (lockedUntilMs.get(mat) - now) / 60_000L);
+                      p.sendMessage(Component.text("  • Status: ", NamedTextColor.GRAY).append(Component.text("LOCKED TO FLOOR (" + minsLeft + "m left — anti-abuse guard)", NamedTextColor.RED)));
                   }
+                  p.sendMessage(Component.text("  • Static Base Floor: ", NamedTextColor.GRAY).append(Component.text(formatMoney(floor), NamedTextColor.WHITE)));
+                  p.sendMessage(Component.text("  • Verified Sales: ", NamedTextColor.GRAY).append(Component.text(salesCount + " / " + FULL_CONFIDENCE_SALES + " (" + uniqueBuyers + "/" + MIN_UNIQUE_BUYERS + " unique buyers • " + trim(weightPct) + "% weight)", NamedTextColor.AQUA)));
+                  p.sendMessage(Component.text("  • Trimmed Sold Median: ", NamedTextColor.GRAY).append(Component.text(salesMed > 0 ? formatMoney(salesMed) : "No sales yet", NamedTextColor.AQUA)));
                   p.sendMessage(Component.text("  • Live /worth: ", NamedTextColor.GRAY).append(Component.text(formatMoney(liveWorth), NamedTextColor.GREEN, TextDecoration.BOLD)));
                   p.sendMessage(Component.text("  • Highest /orders Bid: ", NamedTextColor.GRAY).append(Component.text(topOrder > 0 ? formatMoney(topOrder) : "No active orders", NamedTextColor.YELLOW)));
               }
@@ -2718,7 +2817,6 @@ jobs:
                       for (String key : sec.getKeys(false)) {
                           try {
                               Material mat = Material.valueOf(key);
-                              if (!isRareDynamicItem(mat)) continue;
                               List<String> rawEntries = sec.getStringList(key);
                               List<SaleRecord> parsed = new ArrayList<>();
                               for (String entry : rawEntries) {
@@ -2745,7 +2843,6 @@ jobs:
                   salesLogConfig = new YamlConfiguration();
                   long now = System.currentTimeMillis();
                   for (Map.Entry<Material, List<SaleRecord>> e : annualSalesLog.entrySet()) {
-                      if (!isRareDynamicItem(e.getKey())) continue;
                       List<SaleRecord> list = e.getValue();
                       pruneExpiredSales(list, now);
                       if (list.isEmpty()) continue;
@@ -2802,6 +2899,7 @@ jobs:
                   settingsConfig = YamlConfiguration.loadConfiguration(settingsFile);
                   taxPercent = settingsConfig.getDouble("taxPercent", 0.0);
                   totalTaxSunk = settingsConfig.getLong("totalTaxSunk", 0L);
+                  commonMaxMultiplier = settingsConfig.getDouble("commonMaxMultiplier", 3.0);
 
                   List<String> savedRare = settingsConfig.getStringList("rareItems");
                   if (!savedRare.isEmpty()) {
@@ -2831,6 +2929,7 @@ jobs:
                   settingsConfig = new YamlConfiguration();
                   settingsConfig.set("taxPercent", taxPercent);
                   settingsConfig.set("totalTaxSunk", totalTaxSunk);
+                  settingsConfig.set("commonMaxMultiplier", commonMaxMultiplier);
                   List<String> rareNames = new ArrayList<>();
                   for (Material m : rareMarketItems) rareNames.add(m.name());
                   Collections.sort(rareNames);
