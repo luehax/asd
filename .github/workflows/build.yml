@@ -89,6 +89,8 @@ jobs:
           import org.bukkit.inventory.meta.BlockStateMeta;
           import org.bukkit.inventory.meta.EnchantmentStorageMeta;
           import org.bukkit.inventory.meta.ItemMeta;
+          import org.bukkit.inventory.meta.MapMeta;
+          import org.bukkit.map.MapView;
           import org.bukkit.persistence.PersistentDataContainer;
           import org.bukkit.persistence.PersistentDataType;
           import org.bukkit.plugin.Plugin;
@@ -387,7 +389,7 @@ jobs:
                   return true;
               }
 
-              // ==================== CLEANUP FOR PREVIOUSLY STAMPED WORTH LORE ====================
+              // ==================== CLEANUP FOR PREVIOUSLY STAMPED WORTH LORE & CONTAINER MAP SYNC ====================
 
               private boolean isGuiButtonItem(ItemStack stack) {
                   if (stack == null || !stack.hasItemMeta()) return false;
@@ -436,15 +438,50 @@ jobs:
                   }
               }
 
+              private void pushContainerMaps(Player player, Inventory inv) {
+                  if (player == null || !player.isOnline() || inv == null) return;
+                  Set<Integer> sentIds = new HashSet<>();
+                  for (ItemStack item : inv.getContents()) {
+                      pushMapItemIfPresent(player, item, sentIds);
+                  }
+              }
+
+              private void pushMapItemIfPresent(Player player, ItemStack item, Set<Integer> sentIds) {
+                  if (item == null || item.getType().isAir() || !item.hasItemMeta()) return;
+                  if (item.getType() == Material.FILLED_MAP && item.getItemMeta() instanceof MapMeta mm) {
+                      if (mm.hasMapView()) {
+                          MapView view = mm.getMapView();
+                          if (view != null && sentIds.add(view.getId())) {
+                              player.sendMap(view);
+                          }
+                      }
+                  } else if (item.getType().name().endsWith("SHULKER_BOX")
+                          && item.getItemMeta() instanceof BlockStateMeta bsm
+                          && bsm.getBlockState() instanceof ShulkerBox shulker) {
+                      for (ItemStack inner : shulker.getInventory().getContents()) {
+                          if (inner != null && inner.getType() == Material.FILLED_MAP && inner.hasItemMeta()
+                                  && inner.getItemMeta() instanceof MapMeta mm && mm.hasMapView()) {
+                              MapView view = mm.getMapView();
+                              if (view != null && sentIds.add(view.getId())) {
+                                  player.sendMap(view);
+                              }
+                          }
+                      }
+                  }
+              }
+
               @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
               public void onJoinWorthCleanup(PlayerJoinEvent event) {
-                  cleanPlayerInventoryWorthLore(event.getPlayer());
+                  Player player = event.getPlayer();
+                  cleanPlayerInventoryWorthLore(player);
+                  Bukkit.getScheduler().runTaskLater(plugin, () -> pushContainerMaps(player, player.getInventory()), 10L);
               }
 
               @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
               public void onInventoryOpenWorthCleanup(InventoryOpenEvent event) {
                   if (event.getPlayer() instanceof Player player) {
                       cleanPlayerInventoryWorthLore(player);
+                      pushContainerMaps(player, event.getInventory());
                   }
               }
 
