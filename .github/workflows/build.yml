@@ -22,6 +22,17 @@ jobs:
           # Strip Seller: and ID: lines from existing AH listing lore
           find src/main/java -type f -name "*.java" -exec sed -i '/"Seller:/d; /"ID:/d' {} +
 
+          # Ensure /market and /shop are declared in plugin.yml so chat autocomplete & commands work
+          PLUGIN_YML=$(find src/main/resources -type f -name "plugin.yml" | head -n 1)
+          if [ -n "$PLUGIN_YML" ]; then
+            if ! grep -q "^  market:" "$PLUGIN_YML"; then
+              printf "\n  market:\n    description: View and manage dynamic market prices\n    usage: /market <item>\n" >> "$PLUGIN_YML"
+            fi
+            if ! grep -q "^  shop:" "$PLUGIN_YML"; then
+              printf "\n  shop:\n    description: Open Personal Quick Shop\n    usage: /shop\n" >> "$PLUGIN_YML"
+            fi
+          fi
+
           MAIN_FILE=$(find src/main/java -type f -name "*.java" -exec grep -l "extends JavaPlugin" {} + | head -n 1)
           PKG_LINE=$(grep -m 1 "^package " "$MAIN_FILE")
           PKG_DIR=$(dirname "$MAIN_FILE")
@@ -50,6 +61,10 @@ jobs:
           import org.bukkit.Registry;
           import org.bukkit.Sound;
           import org.bukkit.block.ShulkerBox;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.command.PluginCommand;
+          import org.bukkit.command.TabCompleter;
           import org.bukkit.configuration.ConfigurationSection;
           import org.bukkit.configuration.file.YamlConfiguration;
           import org.bukkit.enchantments.Enchantment;
@@ -78,15 +93,17 @@ jobs:
           import org.bukkit.persistence.PersistentDataContainer;
           import org.bukkit.persistence.PersistentDataType;
           import org.bukkit.plugin.Plugin;
+          import org.bukkit.plugin.java.JavaPlugin;
 
           import java.io.File;
           import java.io.IOException;
           import java.lang.reflect.Constructor;
           import java.lang.reflect.Field;
+          import java.lang.reflect.Method;
           import java.text.SimpleDateFormat;
           import java.util.*;
 
-          public class StrudOrdersAndAhRevamp implements Listener {
+          public class StrudOrdersAndAhRevamp implements Listener, TabCompleter {
 
               private final Plugin plugin;
               private final File ordersFile;
@@ -127,7 +144,6 @@ jobs:
               private final NamespacedKey actionKey;
               private final NamespacedKey sinExpiresKey;
               private final NamespacedKey pickerMatKey;
-              private final NamespacedKey enchKey;
 
               private final Map<String, BuyOrder> orders = new LinkedHashMap<>();
               private final Map<UUID, ViewState> viewStates = new HashMap<>();
@@ -239,22 +255,6 @@ jobs:
                   @Override public Inventory getInventory() { return inv; }
               }
 
-              private static class EnchantPickerHolder implements InventoryHolder {
-                  final int targetShopSlot;
-                  final QuickShopEntry draft;
-                  final List<Enchantment> applicable;
-                  int page = 0;
-                  Inventory inv;
-
-                  EnchantPickerHolder(int targetShopSlot, QuickShopEntry draft, List<Enchantment> applicable) {
-                      this.targetShopSlot = targetShopSlot;
-                      this.draft = draft;
-                      this.applicable = applicable;
-                  }
-
-                  @Override public Inventory getInventory() { return inv; }
-              }
-
               private static class SortedAhHolder implements InventoryHolder {
                   final int page;
                   final AhSortMode mode;
@@ -274,7 +274,6 @@ jobs:
                   this.actionKey = new NamespacedKey(plugin, "revamped_order_action");
                   this.sinExpiresKey = new NamespacedKey("strudssinshop", "sin_expires_at");
                   this.pickerMatKey = new NamespacedKey(plugin, "qshop_picker_mat");
-                  this.enchKey = new NamespacedKey(plugin, "qshop_ench_key");
 
                   initAlphabeticalItems();
                   initDefaultRareItems();
@@ -283,8 +282,71 @@ jobs:
                   loadAdminSettings();
                   loadSalesLog();
                   loadQuickShops();
+                  registerCommandHooks();
 
                   Bukkit.getScheduler().runTaskTimer(plugin, this::tickAuctionHouseTimers, 20L, 20L);
+              }
+
+              private void registerCommandHooks() {
+                  if (plugin instanceof JavaPlugin jp) {
+                      PluginCommand ahCmd = jp.getCommand("ah");
+                      if (ahCmd != null) ahCmd.setTabCompleter(this);
+                      PluginCommand marketCmd = jp.getCommand("market");
+                      if (marketCmd != null) {
+                          marketCmd.setExecutor((sender, cmd, label, args) -> {
+                              if (sender instanceof Player p) {
+                                  String[] parts = new String[args.length + 1];
+                                  parts[0] = "/market";
+                                  System.arraycopy(args, 0, parts, 1, args.length);
+                                  handleMarketCommand(p, parts);
+                              }
+                              return true;
+                          });
+                          marketCmd.setTabCompleter(this);
+                      }
+                  }
+              }
+
+              @Override
+              public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
+                  String cmdName = command.getName().toLowerCase(Locale.ROOT);
+                  List<String> out = new ArrayList<>();
+                  if (cmdName.equals("ah") || cmdName.equals("auctionhouse")) {
+                      if (args.length == 1) {
+                          for (String s : List.of("sell", "add")) {
+                              if (s.startsWith(args[0].toLowerCase(Locale.ROOT))) out.add(s);
+                          }
+                      } else if (args.length == 2 && args[0].equalsIgnoreCase("add")) {
+                          String prefix = args[1];
+                          int comma = prefix.lastIndexOf(',');
+                          String head = comma >= 0 ? prefix.substring(0, comma + 1) : "";
+                          String tail = (comma >= 0 ? prefix.substring(comma + 1) : prefix).toUpperCase(Locale.ROOT);
+                          for (Material m : alphabeticalItems) {
+                              if (m.name().startsWith(tail)) {
+                                  out.add(head + m.name().toLowerCase(Locale.ROOT));
+                                  if (out.size() >= 25) break;
+                              }
+                          }
+                      } else if (args.length == 3 && args[0].equalsIgnoreCase("add")) {
+                          out.addAll(List.of("1", "100", "1000", "10K", "100K", "1M"));
+                      } else if (args.length == 4 && args[0].equalsIgnoreCase("add")) {
+                          out.addAll(List.of("1", "16", "32", "64"));
+                      }
+                  } else if (cmdName.equals("market")) {
+                      if (args.length == 1) {
+                          String p = args[0].toLowerCase(Locale.ROOT);
+                          for (String sub : List.of("log", "cap", "lock", "unlock", "rare", "tax", "setprice", "resetprice", "resetall")) {
+                              if (sub.startsWith(p)) out.add(sub);
+                          }
+                          for (Material m : alphabeticalItems) {
+                              if (m.name().toLowerCase(Locale.ROOT).startsWith(p)) {
+                                  out.add(m.name().toLowerCase(Locale.ROOT));
+                                  if (out.size() >= 30) break;
+                              }
+                          }
+                      }
+                  }
+                  return out;
               }
 
               private void initAlphabeticalItems() {
@@ -333,8 +395,7 @@ jobs:
                   PersistentDataContainer pdc = stack.getItemMeta().getPersistentDataContainer();
                   return pdc.has(actionKey, PersistentDataType.STRING)
                           || pdc.has(orderIdKey, PersistentDataType.STRING)
-                          || pdc.has(pickerMatKey, PersistentDataType.STRING)
-                          || pdc.has(enchKey, PersistentDataType.STRING);
+                          || pdc.has(pickerMatKey, PersistentDataType.STRING);
               }
 
               private void applyHoverWorthLore(ItemStack stack) {
@@ -783,7 +844,7 @@ jobs:
                   return Math.max(0L, grossAmount - tax);
               }
 
-              // ==================== PERSONAL /SHOP + IN-PLACE ENCHANTMENT PICKER ====================
+              // ==================== PERSONAL /SHOP + PAPER DIALOG ENCHANTMENT PICKER ====================
 
               public void openQuickShop(Player player) {
                   QuickShopHolder holder = new QuickShopHolder();
@@ -824,20 +885,22 @@ jobs:
 
                       List<Component> lore = new ArrayList<>();
                       if (matchingAh.isEmpty()) {
-                          lore.add(Component.text("Price: ", NamedTextColor.GRAY)
-                                  .append(Component.text("Out of Stock", NamedTextColor.RED, TextDecoration.BOLD))
+                          lore.add(Component.text("~", NamedTextColor.GRAY)
+                                  .append(Component.text("$ ", NamedTextColor.RED, TextDecoration.BOLD))
+                                  .append(Component.text("Out of Stock", NamedTextColor.RED))
                                   .decoration(TextDecoration.ITALIC, false));
                           lore.add(Component.text("Buying Stack: ", NamedTextColor.GRAY)
                                   .append(Component.text(entry.amount + "x", NamedTextColor.AQUA))
                                   .decoration(TextDecoration.ITALIC, false));
                       } else {
                           AhListingRef cheapest = matchingAh.get(0);
-                          int listingQty = cheapest.item().getAmount();
-                          lore.add(Component.text("Price: ", NamedTextColor.GRAY)
-                                  .append(Component.text(formatMoney(cheapest.totalPrice()), NamedTextColor.GREEN, TextDecoration.BOLD))
+                          String amtStr = formatMoney(cheapest.totalPrice()).substring(1);
+                          lore.add(Component.text("~", NamedTextColor.GRAY)
+                                  .append(Component.text("$ ", NamedTextColor.GREEN, TextDecoration.BOLD))
+                                  .append(Component.text(amtStr, NamedTextColor.WHITE))
                                   .decoration(TextDecoration.ITALIC, false));
                           lore.add(Component.text("Buying Stack: ", NamedTextColor.GRAY)
-                                  .append(Component.text(listingQty + "x", NamedTextColor.AQUA))
+                                  .append(Component.text(cheapest.item().getAmount() + "x", NamedTextColor.AQUA))
                                   .append(Component.text(" (target " + entry.amount + "x)", NamedTextColor.DARK_GRAY))
                                   .decoration(TextDecoration.ITALIC, false));
                       }
@@ -868,7 +931,8 @@ jobs:
                   player.openInventory(inv);
               }
 
-              public void openEnchantPickerGui(Player player, int targetShopSlot, QuickShopEntry draft) {
+              // Exact Paper Dialog Enchantment Selector matching user screenshots (rows of Name + I II III IV buttons + Back / Skip / Continue)
+              public void openEnchantPickerDialog(Player player, int targetShopSlot, QuickShopEntry draft) {
                   List<Enchantment> applicable = getApplicableEnchantments(draft.material);
                   if (applicable.isEmpty()) {
                       if (draft.material.getMaxStackSize() > 1) openQuickShopAmountDialog(player, targetShopSlot, draft);
@@ -876,179 +940,145 @@ jobs:
                       return;
                   }
 
-                  EnchantPickerHolder holder = new EnchantPickerHolder(targetShopSlot, draft, applicable);
-                  Inventory inv = Bukkit.createInventory(holder, 54,
-                          Component.text("Choose Enchantments", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
-                  holder.inv = inv;
-                  renderEnchantPickerInPlace(holder);
-                  player.openInventory(inv);
-              }
+                  // Close any open chest inventory first so Paper Dialog never gets dropped by the client
+                  player.closeInventory();
+                  Bukkit.getScheduler().runTask(plugin, () -> {
+                      if (!player.isOnline()) return;
 
-              private void renderEnchantPickerInPlace(EnchantPickerHolder holder) {
-                  Inventory inv = holder.inv;
-                  QuickShopEntry draft = holder.draft;
-                  List<Enchantment> applicable = holder.applicable;
+                      List<ActionButton> gridButtons = new ArrayList<>();
+                      int maxButtons = 95; // Leave room for Back, Skip, and Continue buttons (Paper Dialog limit ~100)
 
-                  ItemStack border = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
-                  for (int i = 0; i < 9; i++) inv.setItem(i, border);
-                  for (int i = 45; i < 54; i++) inv.setItem(i, border);
+                      for (Enchantment ench : applicable) {
+                          if (gridButtons.size() >= maxButtons) break;
+                          String key = ench.getKey().getKey();
+                          int currentLvl = draft.enchants.getOrDefault(key, 0);
+                          int maxLvl = Math.max(1, Math.min(5, ench.getMaxLevel()));
+                          boolean isCurse = key.contains("curse");
 
-                  ItemStack preview = buildConfiguredPreviewStack(draft);
-                  ItemMeta pMeta = preview.getItemMeta();
-                  List<Component> pLore = new ArrayList<>();
-                  long worth = getUnitItemWorth(preview);
-                  if (worth > 0L) {
-                      pLore.add(Component.text("Worth (1x): ", NamedTextColor.GRAY)
-                              .append(Component.text(formatMoney(worth), NamedTextColor.GREEN))
-                              .decoration(TextDecoration.ITALIC, false));
-                  }
-                  pLore.add(Component.text("Selected Enchants: " + draft.enchants.size(), NamedTextColor.AQUA).decoration(TextDecoration.ITALIC, false));
-                  pLore.add(Component.text("Click books below to set levels", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false));
-                  pMeta.lore(pLore);
-                  preview.setItemMeta(pMeta);
-                  inv.setItem(4, preview);
-
-                  int perPage = 36;
-                  int maxPages = Math.max(1, (int) Math.ceil((double) applicable.size() / perPage));
-                  holder.page = Math.max(0, Math.min(holder.page, maxPages - 1));
-
-                  int start = holder.page * perPage;
-                  int end = Math.min(start + perPage, applicable.size());
-                  for (int slot = 9; slot < 45; slot++) inv.setItem(slot, null);
-
-                  for (int i = start; i < end; i++) {
-                      Enchantment ench = applicable.get(i);
-                      String key = ench.getKey().getKey();
-                      int currentLvl = draft.enchants.getOrDefault(key, 0);
-                      int maxLvl = Math.max(1, ench.getMaxLevel());
-                      boolean isCurse = key.contains("curse");
-
-                      boolean conflicts = false;
-                      for (String selKey : draft.enchants.keySet()) {
-                          if (selKey.equals(key)) continue;
-                          Enchantment selEnch = resolveEnchant(selKey);
-                          if (selEnch != null && selEnch.conflictsWith(ench)) { conflicts = true; break; }
-                      }
-
-                      ItemStack book = new ItemStack(currentLvl > 0 ? Material.ENCHANTED_BOOK : Material.BOOK, Math.max(1, currentLvl));
-                      ItemMeta bMeta = book.getItemMeta();
-                      NamedTextColor titleColor;
-                      if (currentLvl > 0) titleColor = NamedTextColor.GREEN;
-                      else if (isCurse || conflicts) titleColor = NamedTextColor.RED;
-                      else titleColor = NamedTextColor.WHITE;
-
-                      String lvlTag = currentLvl > 0 ? (" " + toRoman(currentLvl)) : " (Off)";
-                      bMeta.displayName(Component.text(formatEnchantName(ench) + lvlTag, titleColor, currentLvl > 0 ? TextDecoration.BOLD : null)
-                              .decoration(TextDecoration.ITALIC, false));
-
-                      List<Component> bLore = new ArrayList<>();
-                      StringBuilder levelsBar = new StringBuilder();
-                      for (int l = 1; l <= maxLvl; l++) {
-                          if (l > 1) levelsBar.append("  ");
-                          levelsBar.append(l == currentLvl ? "[" + toRoman(l) + "]" : toRoman(l));
-                      }
-                      bLore.add(Component.text("Levels: ", NamedTextColor.GRAY)
-                              .append(Component.text(levelsBar.toString(), currentLvl > 0 ? NamedTextColor.GREEN : NamedTextColor.WHITE))
-                              .decoration(TextDecoration.ITALIC, false));
-                      if (conflicts) {
-                          bLore.add(Component.text("Conflicts with a selected enchant (click to swap)", NamedTextColor.RED).decoration(TextDecoration.ITALIC, false));
-                      }
-                      bLore.add(Component.empty());
-                      bLore.add(Component.text("Click: Cycle level (Off -> I.." + toRoman(maxLvl) + ")", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false));
-                      bLore.add(Component.text("Right-Click: Instant Max (" + toRoman(maxLvl) + ")", NamedTextColor.AQUA).decoration(TextDecoration.ITALIC, false));
-
-                      bMeta.lore(bLore);
-                      bMeta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
-                      bMeta.getPersistentDataContainer().set(enchKey, PersistentDataType.STRING, key);
-                      book.setItemMeta(bMeta);
-                      inv.setItem(9 + (i - start), book);
-                  }
-
-                  inv.setItem(45, menuBtn(Material.ARROW, "Back to Items", List.of("Choose a different item"), "EPICK_BACK"));
-                  if (holder.page > 0) {
-                      inv.setItem(46, menuBtn(Material.SPECTRAL_ARROW, "Previous Page", List.of("Page " + holder.page), "EPICK_PREV"));
-                  }
-                  inv.setItem(47, menuBtn(Material.YELLOW_TERRACOTTA, "Skip Enchantments", List.of("Add item with no enchantment filter"), "EPICK_SKIP"));
-                  inv.setItem(49, menuBtn(Material.LIME_STAINED_GLASS_PANE, "Continue", List.of("Save selected enchantments and continue"), "EPICK_CONTINUE"));
-                  inv.setItem(51, menuBtn(Material.RED_TERRACOTTA, "Clear Enchants", List.of("Reset all selected enchantments"), "EPICK_CLEAR"));
-                  if (holder.page < maxPages - 1) {
-                      inv.setItem(53, menuBtn(Material.SPECTRAL_ARROW, "Next Page", List.of("Page " + (holder.page + 2)), "EPICK_NEXT"));
-                  }
-              }
-
-              @EventHandler
-              public void onEnchantPickerDrag(InventoryDragEvent event) {
-                  if (event.getInventory().getHolder() instanceof EnchantPickerHolder) event.setCancelled(true);
-              }
-
-              @EventHandler(priority = EventPriority.HIGHEST)
-              public void onEnchantPickerClick(InventoryClickEvent event) {
-                  if (!(event.getWhoClicked() instanceof Player player)) return;
-                  if (!(event.getView().getTopInventory().getHolder() instanceof EnchantPickerHolder holder)) return;
-
-                  event.setCancelled(true);
-                  if (event.getClickedInventory() == null || event.getClickedInventory() != event.getView().getTopInventory()) return;
-
-                  ItemStack clicked = event.getCurrentItem();
-                  if (clicked == null || clicked.getType().isAir() || !clicked.hasItemMeta()) return;
-
-                  PersistentDataContainer pdc = clicked.getItemMeta().getPersistentDataContainer();
-                  String act = pdc.get(actionKey, PersistentDataType.STRING);
-                  if (act != null) {
-                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
-                      switch (act) {
-                          case "EPICK_BACK" -> openQuickShopItemPicker(player, holder.targetShopSlot, 0, "");
-                          case "EPICK_PREV" -> { holder.page = Math.max(0, holder.page - 1); renderEnchantPickerInPlace(holder); }
-                          case "EPICK_NEXT" -> { holder.page++; renderEnchantPickerInPlace(holder); }
-                          case "EPICK_CLEAR" -> { holder.draft.enchants.clear(); renderEnchantPickerInPlace(holder); }
-                          case "EPICK_SKIP" -> {
-                              holder.draft.enchants.clear();
-                              if (holder.draft.material.getMaxStackSize() > 1) {
-                                  player.closeInventory();
-                                  openQuickShopAmountDialog(player, holder.targetShopSlot, holder.draft);
-                              } else {
-                                  finalizeQuickShopEntry(player, holder.targetShopSlot, holder.draft);
-                              }
+                          boolean conflicts = false;
+                          for (String selKey : draft.enchants.keySet()) {
+                              if (selKey.equals(key)) continue;
+                              Enchantment selEnch = resolveEnchant(selKey);
+                              if (selEnch != null && selEnch.conflictsWith(ench)) { conflicts = true; break; }
                           }
-                          case "EPICK_CONTINUE" -> {
-                              if (holder.draft.material.getMaxStackSize() > 1) {
-                                  player.closeInventory();
-                                  openQuickShopAmountDialog(player, holder.targetShopSlot, holder.draft);
+
+                          NamedTextColor labelColor;
+                          if (currentLvl > 0) labelColor = NamedTextColor.GREEN;
+                          else if (isCurse) labelColor = NamedTextColor.RED;
+                          else labelColor = NamedTextColor.WHITE;
+
+                          String baseName = formatEnchantName(ench);
+                          String displayName = (maxLvl > 1 && currentLvl > 0) ? (baseName + " " + toRoman(currentLvl))
+                                  : (maxLvl > 1 ? (baseName + " I") : baseName);
+
+                          // Left column label button (toggles level 1 / off)
+                          gridButtons.add(ActionButton.create(
+                                  Component.text(displayName, labelColor),
+                                  null,
+                                  150,
+                                  DialogAction.customClick((r, a) -> {
+                                      if (a instanceof Player p) {
+                                          if (draft.enchants.containsKey(key)) draft.enchants.remove(key);
+                                          else {
+                                              removeConflictingEnchants(draft, ench);
+                                              draft.enchants.put(key, 1);
+                                          }
+                                          Bukkit.getScheduler().runTask(plugin, () -> openEnchantPickerDialog(p, targetShopSlot, draft));
+                                      }
+                                  }, ClickCallback.Options.builder().uses(1).build())
+                          ));
+
+                          // Roman numeral level buttons (I, II, III, IV, V) right next to the enchantment name
+                          for (int lvl = 1; lvl <= 5; lvl++) {
+                              if (lvl <= maxLvl) {
+                                  final int targetLvl = lvl;
+                                  NamedTextColor numColor;
+                                  if (currentLvl == targetLvl) numColor = NamedTextColor.GREEN;
+                                  else if (conflicts) numColor = NamedTextColor.RED;
+                                  else numColor = NamedTextColor.WHITE;
+
+                                  gridButtons.add(ActionButton.create(
+                                          Component.text(toRoman(targetLvl), numColor),
+                                          null,
+                                          34,
+                                          DialogAction.customClick((r, a) -> {
+                                              if (a instanceof Player p) {
+                                                  if (draft.enchants.getOrDefault(key, 0) == targetLvl) {
+                                                      draft.enchants.remove(key);
+                                                  } else {
+                                                      removeConflictingEnchants(draft, ench);
+                                                      draft.enchants.put(key, targetLvl);
+                                                  }
+                                                  Bukkit.getScheduler().runTask(plugin, () -> openEnchantPickerDialog(p, targetShopSlot, draft));
+                                              }
+                                          }, ClickCallback.Options.builder().uses(1).build())
+                                  ));
                               } else {
-                                  finalizeQuickShopEntry(player, holder.targetShopSlot, holder.draft);
+                                  // Invisible spacer button to keep 6-column alignment across rows
+                                  gridButtons.add(ActionButton.create(
+                                          Component.text(" ", NamedTextColor.DARK_GRAY),
+                                          null,
+                                          34,
+                                          DialogAction.customClick((r, a) -> {
+                                              if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openEnchantPickerDialog(p, targetShopSlot, draft));
+                                          }, ClickCallback.Options.builder().uses(1).build())
+                                  ));
                               }
                           }
                       }
-                      return;
-                  }
 
-                  String clickedEnchKey = pdc.get(enchKey, PersistentDataType.STRING);
-                  if (clickedEnchKey == null) return;
-                  Enchantment ench = resolveEnchant(clickedEnchKey);
-                  if (ench == null) return;
+                      ActionButton backBtn = ActionButton.create(
+                              Component.text("Back to Items", NamedTextColor.WHITE),
+                              null,
+                              155,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openQuickShopItemPicker(p, targetShopSlot, 0, ""));
+                              }, ClickCallback.Options.builder().uses(1).build())
+                      );
 
-                  int maxLvl = Math.max(1, ench.getMaxLevel());
-                  int curLvl = holder.draft.enchants.getOrDefault(clickedEnchKey, 0);
+                      ActionButton skipBtn = ActionButton.create(
+                              Component.text("Skip Enchantments", NamedTextColor.YELLOW),
+                              null,
+                              155,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p) {
+                                      draft.enchants.clear();
+                                      if (draft.material.getMaxStackSize() > 1) {
+                                          Bukkit.getScheduler().runTask(plugin, () -> openQuickShopAmountDialog(p, targetShopSlot, draft));
+                                      } else {
+                                          Bukkit.getScheduler().runTask(plugin, () -> finalizeQuickShopEntry(p, targetShopSlot, draft));
+                                      }
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build())
+                      );
 
-                  if (event.getClick() == ClickType.RIGHT || event.getClick() == ClickType.SHIFT_RIGHT) {
-                      if (curLvl == maxLvl) {
-                          holder.draft.enchants.remove(clickedEnchKey);
-                      } else {
-                          removeConflictingEnchants(holder.draft, ench);
-                          holder.draft.enchants.put(clickedEnchKey, maxLvl);
-                      }
-                  } else {
-                      int nextLvl = (curLvl >= maxLvl) ? 0 : (curLvl + 1);
-                      if (nextLvl == 0) {
-                          holder.draft.enchants.remove(clickedEnchKey);
-                      } else {
-                          removeConflictingEnchants(holder.draft, ench);
-                          holder.draft.enchants.put(clickedEnchKey, nextLvl);
-                      }
-                  }
+                      ActionButton continueBtn = ActionButton.create(
+                              Component.text("Continue", NamedTextColor.GREEN),
+                              null,
+                              160,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p) {
+                                      if (draft.material.getMaxStackSize() > 1) {
+                                          Bukkit.getScheduler().runTask(plugin, () -> openQuickShopAmountDialog(p, targetShopSlot, draft));
+                                      } else {
+                                          Bukkit.getScheduler().runTask(plugin, () -> finalizeQuickShopEntry(p, targetShopSlot, draft));
+                                      }
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build())
+                      );
 
-                  player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.35f);
-                  renderEnchantPickerInPlace(holder);
+                      gridButtons.add(backBtn);
+                      gridButtons.add(skipBtn);
+
+                      ItemStack preview = buildConfiguredPreviewStack(draft);
+                      Dialog dialog = Dialog.create(b -> b.empty()
+                              .base(DialogBase.builder(Component.text("Choose Enchantments", NamedTextColor.WHITE))
+                                      .body(List.of(DialogBody.item(preview).build()))
+                                      .build())
+                              .type(DialogType.multiAction(gridButtons).exitAction(continueBtn).columns(6).build())
+                      );
+                      player.showDialog(dialog);
+                  });
               }
 
               private void removeConflictingEnchants(QuickShopEntry draft, Enchantment incoming) {
@@ -1060,38 +1090,42 @@ jobs:
               }
 
               public void openQuickShopAmountDialog(Player player, int targetShopSlot, QuickShopEntry draft) {
-                  ActionButton confirmBtn = ActionButton.create(
-                          Component.text("Add to Shop", NamedTextColor.GREEN),
-                          null,
-                          150,
-                          DialogAction.customClick((response, audience) -> {
-                              if (audience instanceof Player p) {
-                                  String raw = response.getText("qshop_amount");
-                                  int amt = 1;
-                                  try { amt = Math.max(1, Math.min(draft.material.getMaxStackSize(), Integer.parseInt(raw.trim()))); } catch (Exception ignored) {}
-                                  draft.amount = amt;
-                                  Bukkit.getScheduler().runTask(plugin, () -> finalizeQuickShopEntry(p, targetShopSlot, draft));
-                              }
-                          }, ClickCallback.Options.builder().uses(1).build())
-                  );
+                  player.closeInventory();
+                  Bukkit.getScheduler().runTask(plugin, () -> {
+                      if (!player.isOnline()) return;
+                      ActionButton confirmBtn = ActionButton.create(
+                              Component.text("Add to Shop", NamedTextColor.GREEN),
+                              null,
+                              150,
+                              DialogAction.customClick((response, audience) -> {
+                                  if (audience instanceof Player p) {
+                                      String raw = response.getText("qshop_amount");
+                                      int amt = 1;
+                                      try { amt = Math.max(1, Math.min(draft.material.getMaxStackSize(), Integer.parseInt(raw.trim()))); } catch (Exception ignored) {}
+                                      draft.amount = amt;
+                                      Bukkit.getScheduler().runTask(plugin, () -> finalizeQuickShopEntry(p, targetShopSlot, draft));
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build())
+                      );
 
-                  ActionButton cancelBtn = ActionButton.create(
-                          Component.text("Cancel", NamedTextColor.RED),
-                          null,
-                          130,
-                          DialogAction.customClick((r, a) -> {
-                              if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openQuickShop(p));
-                          }, ClickCallback.Options.builder().uses(1).build())
-                  );
+                      ActionButton cancelBtn = ActionButton.create(
+                              Component.text("Cancel", NamedTextColor.RED),
+                              null,
+                              130,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openQuickShop(p));
+                              }, ClickCallback.Options.builder().uses(1).build())
+                      );
 
-                  Dialog dialog = Dialog.create(b -> b.empty()
-                          .base(DialogBase.builder(Component.text("Set Amount — " + formatMat(draft.material), NamedTextColor.WHITE))
-                                  .body(List.of(DialogBody.plainMessage(Component.text("Enter desired stack size (1–" + draft.material.getMaxStackSize() + "):", NamedTextColor.GRAY))))
-                                  .inputs(List.of(DialogInput.text("qshop_amount", Component.text("Amount")).initial(String.valueOf(draft.amount)).build()))
-                                  .build())
-                          .type(DialogType.confirmation(confirmBtn, cancelBtn))
-                  );
-                  player.showDialog(dialog);
+                      Dialog dialog = Dialog.create(b -> b.empty()
+                              .base(DialogBase.builder(Component.text("Set Amount — " + formatMat(draft.material), NamedTextColor.WHITE))
+                                      .body(List.of(DialogBody.plainMessage(Component.text("Enter desired stack size (1–" + draft.material.getMaxStackSize() + "):", NamedTextColor.GRAY))))
+                                      .inputs(List.of(DialogInput.text("qshop_amount", Component.text("Amount")).initial(String.valueOf(draft.amount)).build()))
+                                      .build())
+                              .type(DialogType.confirmation(confirmBtn, cancelBtn))
+                      );
+                      player.showDialog(dialog);
+                  });
               }
 
               private void finalizeQuickShopEntry(Player player, int targetShopSlot, QuickShopEntry draft) {
@@ -1158,29 +1192,33 @@ jobs:
               }
 
               public void openQuickShopPickerSearchDialog(Player player, int targetShopSlot) {
-                  ActionButton searchBtn = ActionButton.create(
-                          Component.text("Search", NamedTextColor.GREEN), null, 150,
-                          DialogAction.customClick((response, audience) -> {
-                              if (audience instanceof Player p) {
-                                  String q = response.getText("qpick_query");
-                                  Bukkit.getScheduler().runTask(plugin, () -> openQuickShopItemPicker(p, targetShopSlot, 0, q == null ? "" : q.trim()));
-                              }
-                          }, ClickCallback.Options.builder().uses(1).build())
-                  );
-                  ActionButton cancelBtn = ActionButton.create(
-                          Component.text("Cancel", NamedTextColor.RED), null, 130,
-                          DialogAction.customClick((r, a) -> {
-                              if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openQuickShopItemPicker(p, targetShopSlot, 0, ""));
-                          }, ClickCallback.Options.builder().uses(1).build())
-                  );
-                  Dialog dialog = Dialog.create(b -> b.empty()
-                          .base(DialogBase.builder(Component.text("Search Quick Shop Items", NamedTextColor.WHITE))
-                                  .body(List.of(DialogBody.plainMessage(Component.text("Type part of any item name to filter A-Z (e.g. elytra, chestplate, netherite):", NamedTextColor.GRAY))))
-                                  .inputs(List.of(DialogInput.text("qpick_query", Component.text("Item Name")).build()))
-                                  .build())
-                          .type(DialogType.confirmation(searchBtn, cancelBtn))
-                  );
-                  player.showDialog(dialog);
+                  player.closeInventory();
+                  Bukkit.getScheduler().runTask(plugin, () -> {
+                      if (!player.isOnline()) return;
+                      ActionButton searchBtn = ActionButton.create(
+                              Component.text("Search", NamedTextColor.GREEN), null, 150,
+                              DialogAction.customClick((response, audience) -> {
+                                  if (audience instanceof Player p) {
+                                      String q = response.getText("qpick_query");
+                                      Bukkit.getScheduler().runTask(plugin, () -> openQuickShopItemPicker(p, targetShopSlot, 0, q == null ? "" : q.trim()));
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build())
+                      );
+                      ActionButton cancelBtn = ActionButton.create(
+                              Component.text("Cancel", NamedTextColor.RED), null, 130,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openQuickShopItemPicker(p, targetShopSlot, 0, ""));
+                              }, ClickCallback.Options.builder().uses(1).build())
+                      );
+                      Dialog dialog = Dialog.create(b -> b.empty()
+                              .base(DialogBase.builder(Component.text("Search Quick Shop Items", NamedTextColor.WHITE))
+                                      .body(List.of(DialogBody.plainMessage(Component.text("Type part of any item name to filter A-Z (e.g. elytra, chestplate, netherite):", NamedTextColor.GRAY))))
+                                      .inputs(List.of(DialogInput.text("qpick_query", Component.text("Item Name")).build()))
+                                      .build())
+                              .type(DialogType.confirmation(searchBtn, cancelBtn))
+                      );
+                      player.showDialog(dialog);
+                  });
               }
 
               @EventHandler
@@ -1197,28 +1235,38 @@ jobs:
                   if (event.getClickedInventory() == null || event.getClickedInventory() != event.getView().getTopInventory()) return;
 
                   ItemStack clicked = event.getCurrentItem();
-                  if (clicked == null || clicked.getType().isAir() || !clicked.hasItemMeta()) return;
+                  if (clicked == null || clicked.getType().isAir()) return;
 
-                  PersistentDataContainer pdc = clicked.getItemMeta().getPersistentDataContainer();
-                  String act = pdc.get(actionKey, PersistentDataType.STRING);
-                  if (act != null) {
-                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
-                      switch (act) {
-                          case "QPICK_PREV" -> openQuickShopItemPicker(player, holder.targetShopSlot, holder.page - 1, holder.searchQuery);
-                          case "QPICK_NEXT" -> openQuickShopItemPicker(player, holder.targetShopSlot, holder.page + 1, holder.searchQuery);
-                          case "QPICK_BACK" -> openQuickShop(player);
-                          case "QPICK_CLEAR" -> openQuickShopItemPicker(player, holder.targetShopSlot, 0, "");
-                          case "QPICK_SEARCH" -> { player.closeInventory(); openQuickShopPickerSearchDialog(player, holder.targetShopSlot); }
+                  if (clicked.hasItemMeta()) {
+                      PersistentDataContainer pdc = clicked.getItemMeta().getPersistentDataContainer();
+                      String act = pdc.get(actionKey, PersistentDataType.STRING);
+                      if (act != null) {
+                          player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                          switch (act) {
+                              case "QPICK_PREV" -> openQuickShopItemPicker(player, holder.targetShopSlot, holder.page - 1, holder.searchQuery);
+                              case "QPICK_NEXT" -> openQuickShopItemPicker(player, holder.targetShopSlot, holder.page + 1, holder.searchQuery);
+                              case "QPICK_BACK" -> openQuickShop(player);
+                              case "QPICK_CLEAR" -> openQuickShopItemPicker(player, holder.targetShopSlot, 0, "");
+                              case "QPICK_SEARCH" -> openQuickShopPickerSearchDialog(player, holder.targetShopSlot);
+                          }
+                          return;
                       }
-                      return;
+
+                      String matName = pdc.get(pickerMatKey, PersistentDataType.STRING);
+                      if (matName != null) {
+                          Material chosen = Material.matchMaterial(matName);
+                          if (chosen != null && chosen.isItem() && !chosen.isAir()) {
+                              player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.3f);
+                              openEnchantPickerDialog(player, holder.targetShopSlot, new QuickShopEntry(chosen));
+                          }
+                          return;
+                      }
                   }
 
-                  String matName = pdc.get(pickerMatKey, PersistentDataType.STRING);
-                  Material chosen = (matName != null) ? Material.matchMaterial(matName) : clicked.getType();
-                  if (chosen != null && chosen.isItem() && !chosen.isAir()) {
+                  Material fallback = clicked.getType();
+                  if (fallback.isItem() && !fallback.isAir() && !fallback.name().endsWith("_STAINED_GLASS_PANE")) {
                       player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.3f);
-                      QuickShopEntry draft = new QuickShopEntry(chosen);
-                      openEnchantPickerGui(player, holder.targetShopSlot, draft);
+                      openEnchantPickerDialog(player, holder.targetShopSlot, new QuickShopEntry(fallback));
                   }
               }
 
@@ -1302,7 +1350,7 @@ jobs:
                       QuickShopEntry draft = new QuickShopEntry(entry.material);
                       draft.amount = entry.amount;
                       draft.enchants.putAll(entry.enchants);
-                      openEnchantPickerGui(player, slot, draft);
+                      openEnchantPickerDialog(player, slot, draft);
                       return;
                   }
 
@@ -1371,16 +1419,17 @@ jobs:
                   return true;
               }
 
-              // ==================== ADMIN BULK /AH ADD COMMAND ====================
+              // ==================== ADMIN BULK /AH ADD COMMAND (SEPARATE LISTINGS, SAME PRICE ALLOWED) ====================
 
               private void handleAdminBulkAhAdd(Player admin, String[] parts) {
                   if (!admin.isOp() && !admin.hasPermission("strudsmp.admin")) {
-                      admin.sendMessage(Component.text("[AH] Only admins/OP can use /ah add <items> <price> [stack].", NamedTextColor.RED));
+                      admin.sendMessage(Component.text("[AH] Only admins/OP can use /ah add <items> <price> [count].", NamedTextColor.RED));
                       return;
                   }
                   if (parts.length < 4) {
-                      admin.sendMessage(Component.text("[AH] Usage: /ah add <item1,item2,...> <price> [stack]", NamedTextColor.YELLOW));
-                      admin.sendMessage(Component.text("  Example: /ah add cobble,dirt,stone 1 1", NamedTextColor.GRAY));
+                      admin.sendMessage(Component.text("[AH] Usage: /ah add <item1,item2,...> <price> [count]", NamedTextColor.YELLOW));
+                      admin.sendMessage(Component.text("  Example: /ah add elytra 1 64  (lists 64 separate 1x Elytras at $1 each)", NamedTextColor.GRAY));
+                      admin.sendMessage(Component.text("  Example: /ah add cobble,dirt,stone 1 1  (lists 1x of each at $1)", NamedTextColor.GRAY));
                       return;
                   }
 
@@ -1394,17 +1443,17 @@ jobs:
                       return;
                   }
 
-                  int stackAmount = 1;
+                  int count = 1;
                   if (parts.length >= 5) {
                       try {
-                          stackAmount = Math.max(1, Integer.parseInt(parts[4].trim()));
+                          count = Math.max(1, Math.min(2304, Integer.parseInt(parts[4].trim())));
                       } catch (Exception ex) {
-                          admin.sendMessage(Component.text("[AH] Invalid stack size: " + parts[4], NamedTextColor.RED));
+                          admin.sendMessage(Component.text("[AH] Invalid count: " + parts[4], NamedTextColor.RED));
                           return;
                       }
                   }
 
-                  List<String> addedNames = new ArrayList<>();
+                  List<String> summaryList = new ArrayList<>();
                   List<String> failedNames = new ArrayList<>();
 
                   for (String rawName : rawItems) {
@@ -1414,25 +1463,55 @@ jobs:
                           failedNames.add(rawName.trim());
                           continue;
                       }
-                      int qty = Math.min(stackAmount, mat.getMaxStackSize());
-                      ItemStack stack = new ItemStack(mat, qty);
-                      if (injectListingIntoAhStore(admin.getUniqueId(), stack, price)) {
-                          addedNames.add(qty + "x " + formatMat(mat));
+
+                      int listedForMat = 0;
+                      for (int n = 0; n < count; n++) {
+                          ItemStack single = new ItemStack(mat, 1);
+                          if (injectListingIntoAhStore(admin.getUniqueId(), single, price)) {
+                              listedForMat++;
+                          } else {
+                              break;
+                          }
+                      }
+
+                      if (listedForMat > 0) {
+                          summaryList.add(listedForMat + "x " + formatMat(mat));
                       } else {
                           failedNames.add(rawName.trim() + " (AH store error)");
                       }
                   }
 
-                  if (!addedNames.isEmpty()) {
+                  saveAhStoreIfPossible();
+
+                  if (!summaryList.isEmpty()) {
                       admin.playSound(admin.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.9f, 1.4f);
                       admin.sendMessage(Component.text("[AH] ", NamedTextColor.AQUA)
-                              .append(Component.text("Listed " + String.join(", ", addedNames) + " for ", NamedTextColor.GREEN))
+                              .append(Component.text("Created separate listings: " + String.join(", ", summaryList) + " at ", NamedTextColor.GREEN))
                               .append(Component.text(formatMoney(price), NamedTextColor.GOLD, TextDecoration.BOLD))
                               .append(Component.text(" each!", NamedTextColor.GREEN)));
                   }
                   if (!failedNames.isEmpty()) {
                       admin.sendMessage(Component.text("[AH] Could not add: " + String.join(", ", failedNames), NamedTextColor.RED));
                   }
+              }
+
+              private void saveAhStoreIfPossible() {
+                  try {
+                      for (Field f : plugin.getClass().getDeclaredFields()) {
+                          f.setAccessible(true);
+                          Object target = f.get(plugin);
+                          if (target == null) continue;
+                          String cn = target.getClass().getName().toLowerCase(Locale.ROOT);
+                          if (cn.contains("auction") || cn.contains("ah")) {
+                              for (Method m : target.getClass().getDeclaredMethods()) {
+                                  if (m.getParameterCount() == 0 && (m.getName().equalsIgnoreCase("save") || m.getName().toLowerCase(Locale.ROOT).contains("save"))) {
+                                      m.setAccessible(true);
+                                      m.invoke(target);
+                                  }
+                              }
+                          }
+                      }
+                  } catch (Exception ignored) {}
               }
 
               @SuppressWarnings({"unchecked", "rawtypes"})
@@ -1463,8 +1542,9 @@ jobs:
                       if (entryClass != null) {
                           Object listing = instantiateAhEntry(entryClass, sellerUuid, item, price);
                           if (listing != null) {
-                              Object key = extractListingKey(listing);
-                              map.put(key != null ? key : UUID.randomUUID(), listing);
+                              // Always use a fresh unique key so duplicate prices/items NEVER overwrite each other
+                              Object uniqueKey = generateUniqueMapKey(map);
+                              map.put(uniqueKey, listing);
                               return true;
                           }
                       }
@@ -1482,6 +1562,23 @@ jobs:
                   return false;
               }
 
+              private Object generateUniqueMapKey(Map<?, ?> map) {
+                  if (!map.isEmpty()) {
+                      Object sampleKey = map.keySet().iterator().next();
+                      if (sampleKey instanceof String) {
+                          String id;
+                          do { id = UUID.randomUUID().toString().substring(0, 8); } while (map.containsKey(id));
+                          return id;
+                      }
+                      if (sampleKey instanceof Integer) {
+                          int id;
+                          do { id = new Random().nextInt(1_000_000_000); } while (map.containsKey(id));
+                          return id;
+                      }
+                  }
+                  return UUID.randomUUID();
+              }
+
               private Class<?> detectAhEntryClass(Collection<?> col) {
                   for (Object o : col) {
                       if (o != null) {
@@ -1493,20 +1590,6 @@ jobs:
                       String cn = inner.getSimpleName().toLowerCase(Locale.ROOT);
                       if (cn.contains("auction") || cn.contains("listing")) return inner;
                   }
-                  return null;
-              }
-
-              private Object extractListingKey(Object listing) {
-                  try {
-                      for (Field f : listing.getClass().getDeclaredFields()) {
-                          f.setAccessible(true);
-                          String fn = f.getName().toLowerCase(Locale.ROOT);
-                          if (fn.equals("id") || fn.contains("uuid") || fn.contains("key")) {
-                              Object val = f.get(listing);
-                              if (val != null) return val;
-                          }
-                      }
-                  } catch (Exception ignored) {}
                   return null;
               }
 
@@ -1949,7 +2032,6 @@ jobs:
                   if (event.getInventory().getHolder() instanceof WorthListHolder) return;
                   if (event.getInventory().getHolder() instanceof QuickShopHolder) return;
                   if (event.getInventory().getHolder() instanceof QuickShopPickerHolder) return;
-                  if (event.getInventory().getHolder() instanceof EnchantPickerHolder) return;
                   if (event.getInventory().getHolder() instanceof SortedAhHolder) return;
                   if (event.getClickedInventory() != event.getView().getTopInventory()) return;
 
@@ -2163,7 +2245,7 @@ jobs:
 
               // ==================== COMMANDS: /SHOP, /ORDERS, /SELL, /WORTH, /AH, /MARKET ====================
 
-              @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+              @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = false)
               public void onEconomyCommands(PlayerCommandPreprocessEvent event) {
                   String msg = event.getMessage().trim();
                   String[] parts = msg.split("\\s+");
@@ -2198,7 +2280,8 @@ jobs:
                       return;
                   }
 
-                  if (base.equals("/ah") || base.equals("/auctionhouse") || base.equals("/strudeconomy:ah")) {
+                  if (base.equals("/ah") || base.equals("/auctionhouse")
+                          || base.equals("/strudeconomy:ah") || base.equals("/strudeconomy:auctionhouse")) {
                       if (parts.length >= 2 && parts[1].equalsIgnoreCase("add")) {
                           event.setCancelled(true);
                           handleAdminBulkAhAdd(p, parts);
@@ -2218,7 +2301,7 @@ jobs:
                       return;
                   }
 
-                  if (base.equals("/market")) {
+                  if (base.equals("/market") || base.equals("/strudeconomy:market")) {
                       event.setCancelled(true);
                       handleMarketCommand(p, parts);
                   }
@@ -2898,102 +2981,110 @@ jobs:
               }
 
               public void openSearchDialog(Player player) {
-                  ActionButton searchBtn = ActionButton.create(
-                          Component.text("Search", NamedTextColor.GREEN), null, 140,
-                          DialogAction.customClick((response, audience) -> {
-                              if (audience instanceof Player p) {
-                                  String q = response.getText("search_query");
-                                  ViewState st = viewStates.computeIfAbsent(p.getUniqueId(), k -> new ViewState());
-                                  st.search = (q == null) ? "" : q.trim();
-                                  st.page = 0;
-                                  Bukkit.getScheduler().runTask(plugin, () -> openOrdersMain(p));
-                              }
-                          }, ClickCallback.Options.builder().uses(1).build())
-                  );
-                  ActionButton cancelBtn = ActionButton.create(
-                          Component.text("Cancel", NamedTextColor.RED), null, 140,
-                          DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openOrdersMain(p)); }, ClickCallback.Options.builder().uses(1).build())
-                  );
-                  Dialog dialog = Dialog.create(b -> b.empty()
-                          .base(DialogBase.builder(Component.text("Search", NamedTextColor.WHITE))
-                                  .inputs(List.of(DialogInput.text("search_query", Component.text("Search")).build())).build())
-                          .type(DialogType.confirmation(searchBtn, cancelBtn))
-                  );
-                  player.showDialog(dialog);
+                  player.closeInventory();
+                  Bukkit.getScheduler().runTask(plugin, () -> {
+                      if (!player.isOnline()) return;
+                      ActionButton searchBtn = ActionButton.create(
+                              Component.text("Search", NamedTextColor.GREEN), null, 140,
+                              DialogAction.customClick((response, audience) -> {
+                                  if (audience instanceof Player p) {
+                                      String q = response.getText("search_query");
+                                      ViewState st = viewStates.computeIfAbsent(p.getUniqueId(), k -> new ViewState());
+                                      st.search = (q == null) ? "" : q.trim();
+                                      st.page = 0;
+                                      Bukkit.getScheduler().runTask(plugin, () -> openOrdersMain(p));
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build())
+                      );
+                      ActionButton cancelBtn = ActionButton.create(
+                              Component.text("Cancel", NamedTextColor.RED), null, 140,
+                              DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openOrdersMain(p)); }, ClickCallback.Options.builder().uses(1).build())
+                      );
+                      Dialog dialog = Dialog.create(b -> b.empty()
+                              .base(DialogBase.builder(Component.text("Search", NamedTextColor.WHITE))
+                                      .inputs(List.of(DialogInput.text("search_query", Component.text("Search")).build())).build())
+                              .type(DialogType.confirmation(searchBtn, cancelBtn))
+                      );
+                      player.showDialog(dialog);
+                  });
               }
 
               public void openCreateOrderDialog(Player player) {
-                  ItemStack hand = player.getInventory().getItemInMainHand();
-                  String defaultMat = (!hand.getType().isAir()) ? hand.getType().name() : "ELYTRA";
+                  player.closeInventory();
+                  Bukkit.getScheduler().runTask(plugin, () -> {
+                      if (!player.isOnline()) return;
+                      ItemStack hand = player.getInventory().getItemInMainHand();
+                      String defaultMat = (!hand.getType().isAir()) ? hand.getType().name() : "ELYTRA";
 
-                  ActionButton createBtn = ActionButton.create(
-                          Component.text("Place Order", NamedTextColor.GREEN), null, 150,
-                          DialogAction.customClick((response, audience) -> {
-                              if (audience instanceof Player p) {
-                                  String matStr = response.getText("item_name");
-                                  String qtyStr = response.getText("item_qty");
-                                  String priceStr = response.getText("price_each");
+                      ActionButton createBtn = ActionButton.create(
+                              Component.text("Place Order", NamedTextColor.GREEN), null, 150,
+                              DialogAction.customClick((response, audience) -> {
+                                  if (audience instanceof Player p) {
+                                      String matStr = response.getText("item_name");
+                                      String qtyStr = response.getText("item_qty");
+                                      String priceStr = response.getText("price_each");
 
-                                  Material mat = matchMaterialSmart(matStr);
-                                  if (mat == null || !mat.isItem() || mat.isAir()) {
-                                      p.sendMessage(Component.text("[Orders] Invalid item name! Hold the item or enter e.g. ELYTRA, TOTEM_OF_UNDYING.", NamedTextColor.RED));
-                                      return;
+                                      Material mat = matchMaterialSmart(matStr);
+                                      if (mat == null || !mat.isItem() || mat.isAir()) {
+                                          p.sendMessage(Component.text("[Orders] Invalid item name! Hold the item or enter e.g. ELYTRA, TOTEM_OF_UNDYING.", NamedTextColor.RED));
+                                          return;
+                                      }
+
+                                      int qty;
+                                      long priceEach;
+                                      try {
+                                          qty = Integer.parseInt(qtyStr.trim());
+                                          priceEach = parseMoneyInput(priceStr.trim());
+                                      } catch (Exception ex) {
+                                          p.sendMessage(Component.text("[Orders] Enter valid numbers for amount and price per item.", NamedTextColor.RED));
+                                          return;
+                                      }
+
+                                      if (qty <= 0 || qty > 2304 || priceEach <= 0) {
+                                          p.sendMessage(Component.text("[Orders] Quantity must be 1–2304 and price must be > $0.", NamedTextColor.RED));
+                                          return;
+                                      }
+
+                                      long totalCost = (long) qty * priceEach;
+                                      if (!withdrawMoney(p.getUniqueId(), totalCost)) {
+                                          p.sendMessage(Component.text("[Orders] You need " + formatMoney(totalCost) + " to place this order!", NamedTextColor.RED));
+                                          return;
+                                      }
+
+                                      BuyOrder order = new BuyOrder();
+                                      order.id = UUID.randomUUID().toString().substring(0, 8);
+                                      order.buyer = p.getUniqueId();
+                                      order.material = mat;
+                                      order.amountNeeded = qty;
+                                      order.amountDelivered = 0;
+                                      order.pricePerItem = priceEach;
+                                      order.createdAt = System.currentTimeMillis();
+                                      orders.put(order.id, order);
+                                      saveOrders();
+
+                                      p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.9f, 1.4f);
+                                      p.sendMessage(Component.text("[Orders] ", NamedTextColor.LIGHT_PURPLE)
+                                              .append(Component.text("Placed buy order for " + qty + "x " + formatMat(mat) + " at " + formatMoney(priceEach) + " each!", NamedTextColor.GREEN)));
+                                      Bukkit.getScheduler().runTask(plugin, () -> openOrdersMain(p));
                                   }
-
-                                  int qty;
-                                  long priceEach;
-                                  try {
-                                      qty = Integer.parseInt(qtyStr.trim());
-                                      priceEach = parseMoneyInput(priceStr.trim());
-                                  } catch (Exception ex) {
-                                      p.sendMessage(Component.text("[Orders] Enter valid numbers for amount and price per item.", NamedTextColor.RED));
-                                      return;
-                                  }
-
-                                  if (qty <= 0 || qty > 2304 || priceEach <= 0) {
-                                      p.sendMessage(Component.text("[Orders] Quantity must be 1–2304 and price must be > $0.", NamedTextColor.RED));
-                                      return;
-                                  }
-
-                                  long totalCost = (long) qty * priceEach;
-                                  if (!withdrawMoney(p.getUniqueId(), totalCost)) {
-                                      p.sendMessage(Component.text("[Orders] You need " + formatMoney(totalCost) + " to place this order!", NamedTextColor.RED));
-                                      return;
-                                  }
-
-                                  BuyOrder order = new BuyOrder();
-                                  order.id = UUID.randomUUID().toString().substring(0, 8);
-                                  order.buyer = p.getUniqueId();
-                                  order.material = mat;
-                                  order.amountNeeded = qty;
-                                  order.amountDelivered = 0;
-                                  order.pricePerItem = priceEach;
-                                  order.createdAt = System.currentTimeMillis();
-                                  orders.put(order.id, order);
-                                  saveOrders();
-
-                                  p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.9f, 1.4f);
-                                  p.sendMessage(Component.text("[Orders] ", NamedTextColor.LIGHT_PURPLE)
-                                          .append(Component.text("Placed buy order for " + qty + "x " + formatMat(mat) + " at " + formatMoney(priceEach) + " each!", NamedTextColor.GREEN)));
-                                  Bukkit.getScheduler().runTask(plugin, () -> openOrdersMain(p));
-                              }
-                          }, ClickCallback.Options.builder().uses(1).build())
-                  );
-                  ActionButton cancelBtn = ActionButton.create(
-                          Component.text("Cancel", NamedTextColor.RED), null, 130,
-                          DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openOrdersMain(p)); }, ClickCallback.Options.builder().uses(1).build())
-                  );
-                  Dialog dialog = Dialog.create(b -> b.empty()
-                          .base(DialogBase.builder(Component.text("Create Buy Order", NamedTextColor.WHITE))
-                                  .body(List.of(DialogBody.plainMessage(Component.text("Tip: Hold an item before opening to auto-fill its name.", NamedTextColor.GRAY))))
-                                  .inputs(List.of(
-                                          DialogInput.text("item_name", Component.text("Item (e.g. " + defaultMat + ")")).initial(defaultMat).build(),
-                                          DialogInput.text("item_qty", Component.text("Quantity")).initial("1").build(),
-                                          DialogInput.text("price_each", Component.text("Price Per Item (e.g. 50000 or 5M)")).initial("10000").build()
-                                  )).build())
-                          .type(DialogType.confirmation(createBtn, cancelBtn))
-                  );
-                  player.showDialog(dialog);
+                              }, ClickCallback.Options.builder().uses(1).build())
+                      );
+                      ActionButton cancelBtn = ActionButton.create(
+                              Component.text("Cancel", NamedTextColor.RED), null, 130,
+                              DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openOrdersMain(p)); }, ClickCallback.Options.builder().uses(1).build())
+                      );
+                      Dialog dialog = Dialog.create(b -> b.empty()
+                              .base(DialogBase.builder(Component.text("Create Buy Order", NamedTextColor.WHITE))
+                                      .body(List.of(DialogBody.plainMessage(Component.text("Tip: Hold an item before opening to auto-fill its name.", NamedTextColor.GRAY))))
+                                      .inputs(List.of(
+                                              DialogInput.text("item_name", Component.text("Item (e.g. " + defaultMat + ")")).initial(defaultMat).build(),
+                                              DialogInput.text("item_qty", Component.text("Quantity")).initial("1").build(),
+                                              DialogInput.text("price_each", Component.text("Price Per Item (e.g. 50000 or 5M)")).initial("10000").build()
+                                      )).build())
+                              .type(DialogType.confirmation(createBtn, cancelBtn))
+                      );
+                      player.showDialog(dialog);
+                  });
               }
 
               @EventHandler
@@ -3024,9 +3115,9 @@ jobs:
                           case "NEXT_PAGE" -> { st.page++; openOrdersMain(player); }
                           case "FILTER" -> { st.filter = st.filter.next(); st.page = 0; openOrdersMain(player); }
                           case "REFRESH" -> openOrdersMain(player);
-                          case "SEARCH" -> { player.closeInventory(); openSearchDialog(player); }
+                          case "SEARCH" -> openSearchDialog(player);
                           case "YOUR_ORDERS" -> openYourOrders(player);
-                          case "CREATE_ORDER" -> { player.closeInventory(); openCreateOrderDialog(player); }
+                          case "CREATE_ORDER" -> openCreateOrderDialog(player);
                           case "BACK_MAIN" -> openOrdersMain(player);
                           case "CANCEL_ORDER" -> {
                               BuyOrder o = orders.remove(holder.editOrderId);
