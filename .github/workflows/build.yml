@@ -72,7 +72,6 @@ jobs:
           import org.bukkit.event.EventHandler;
           import org.bukkit.event.EventPriority;
           import org.bukkit.event.Listener;
-          import org.bukkit.event.entity.EntityPickupItemEvent;
           import org.bukkit.event.inventory.ClickType;
           import org.bukkit.event.inventory.InventoryClickEvent;
           import org.bukkit.event.inventory.InventoryCloseEvent;
@@ -388,7 +387,7 @@ jobs:
                   return true;
               }
 
-              // ==================== HOVER WORTH LORE (1x ITEM) ====================
+              // ==================== CLEANUP FOR PREVIOUSLY STAMPED WORTH LORE ====================
 
               private boolean isGuiButtonItem(ItemStack stack) {
                   if (stack == null || !stack.hasItemMeta()) return false;
@@ -398,77 +397,54 @@ jobs:
                           || pdc.has(pickerMatKey, PersistentDataType.STRING);
               }
 
-              private void applyHoverWorthLore(ItemStack stack) {
-                  if (stack == null || stack.getType().isAir() || isGuiButtonItem(stack)) return;
-                  long unitWorth = getUnitItemWorth(stack);
-                  ItemMeta meta = stack.getItemMeta();
-                  if (meta == null) return;
-
-                  List<Component> lore = meta.hasLore() ? new ArrayList<>(meta.lore()) : new ArrayList<>();
-                  lore.removeIf(line -> {
-                      String plain = PlainTextComponentSerializer.plainText().serialize(line).trim();
-                      return plain.startsWith("Worth:") || plain.startsWith("Worth (1x):");
-                  });
-
-                  if (unitWorth > 0L) {
-                      lore.add(Component.text("Worth: ", NamedTextColor.GRAY)
-                              .append(Component.text(formatMoney(unitWorth), NamedTextColor.GREEN))
-                              .decoration(TextDecoration.ITALIC, false));
-                  }
-                  meta.lore(lore.isEmpty() ? null : lore);
-                  stack.setItemMeta(meta);
-              }
-
               private ItemStack stripHoverWorthLore(ItemStack stack) {
-                  if (stack == null || stack.getType().isAir() || !stack.hasItemMeta()) return stack;
+                  if (stack == null || stack.getType().isAir() || !stack.hasItemMeta() || isGuiButtonItem(stack)) return stack;
                   ItemStack clean = stack.clone();
                   ItemMeta meta = clean.getItemMeta();
                   if (meta != null && meta.hasLore()) {
                       List<Component> lore = new ArrayList<>(meta.lore());
-                      lore.removeIf(line -> {
+                      boolean changed = lore.removeIf(line -> {
                           String plain = PlainTextComponentSerializer.plainText().serialize(line).trim();
                           return plain.startsWith("Worth:") || plain.startsWith("Worth (1x):");
                       });
-                      meta.lore(lore.isEmpty() ? null : lore);
-                      clean.setItemMeta(meta);
+                      if (changed) {
+                          meta.lore(lore.isEmpty() ? null : lore);
+                          clean.setItemMeta(meta);
+                      }
                   }
                   return clean;
               }
 
-              private void syncPlayerInventoryWorthLore(Player player) {
+              private void cleanPlayerInventoryWorthLore(Player player) {
                   if (player == null || !player.isOnline()) return;
                   Inventory pInv = player.getInventory();
                   for (int i = 0; i < pInv.getSize(); i++) {
                       ItemStack stack = pInv.getItem(i);
-                      if (stack != null && !stack.getType().isAir()) {
-                          applyHoverWorthLore(stack);
+                      if (stack == null || stack.getType().isAir() || !stack.hasItemMeta()) continue;
+                      ItemMeta meta = stack.getItemMeta();
+                      if (meta != null && meta.hasLore()) {
+                          List<Component> lore = new ArrayList<>(meta.lore());
+                          boolean changed = lore.removeIf(line -> {
+                              String plain = PlainTextComponentSerializer.plainText().serialize(line).trim();
+                              return plain.startsWith("Worth:") || plain.startsWith("Worth (1x):");
+                          });
+                          if (changed) {
+                              meta.lore(lore.isEmpty() ? null : lore);
+                              stack.setItemMeta(meta);
+                          }
                       }
                   }
               }
 
               @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-              public void onJoinWorthSync(PlayerJoinEvent event) {
-                  Bukkit.getScheduler().runTaskLater(plugin, () -> syncPlayerInventoryWorthLore(event.getPlayer()), 5L);
+              public void onJoinWorthCleanup(PlayerJoinEvent event) {
+                  cleanPlayerInventoryWorthLore(event.getPlayer());
               }
 
               @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-              public void onPickupWorthSync(EntityPickupItemEvent event) {
-                  if (event.getEntity() instanceof Player player) {
-                      Bukkit.getScheduler().runTaskLater(plugin, () -> syncPlayerInventoryWorthLore(player), 1L);
-                  }
-              }
-
-              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-              public void onInventoryOpenWorthSync(InventoryOpenEvent event) {
+              public void onInventoryOpenWorthCleanup(InventoryOpenEvent event) {
                   if (event.getPlayer() instanceof Player player) {
-                      Bukkit.getScheduler().runTaskLater(plugin, () -> syncPlayerInventoryWorthLore(player), 1L);
-                  }
-              }
-
-              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-              public void onInventoryClickWorthSync(InventoryClickEvent event) {
-                  if (event.getWhoClicked() instanceof Player player) {
-                      Bukkit.getScheduler().runTaskLater(plugin, () -> syncPlayerInventoryWorthLore(player), 1L);
+                      cleanPlayerInventoryWorthLore(player);
                   }
               }
 
@@ -931,7 +907,6 @@ jobs:
                   player.openInventory(inv);
               }
 
-              // Exact Paper Dialog Enchantment Selector matching user screenshots (rows of Name + I II III IV buttons + Back / Skip / Continue)
               public void openEnchantPickerDialog(Player player, int targetShopSlot, QuickShopEntry draft) {
                   List<Enchantment> applicable = getApplicableEnchantments(draft.material);
                   if (applicable.isEmpty()) {
@@ -940,13 +915,12 @@ jobs:
                       return;
                   }
 
-                  // Close any open chest inventory first so Paper Dialog never gets dropped by the client
                   player.closeInventory();
                   Bukkit.getScheduler().runTask(plugin, () -> {
                       if (!player.isOnline()) return;
 
                       List<ActionButton> gridButtons = new ArrayList<>();
-                      int maxButtons = 95; // Leave room for Back, Skip, and Continue buttons (Paper Dialog limit ~100)
+                      int maxButtons = 95;
 
                       for (Enchantment ench : applicable) {
                           if (gridButtons.size() >= maxButtons) break;
@@ -971,7 +945,6 @@ jobs:
                           String displayName = (maxLvl > 1 && currentLvl > 0) ? (baseName + " " + toRoman(currentLvl))
                                   : (maxLvl > 1 ? (baseName + " I") : baseName);
 
-                          // Left column label button (toggles level 1 / off)
                           gridButtons.add(ActionButton.create(
                                   Component.text(displayName, labelColor),
                                   null,
@@ -988,7 +961,6 @@ jobs:
                                   }, ClickCallback.Options.builder().uses(1).build())
                           ));
 
-                          // Roman numeral level buttons (I, II, III, IV, V) right next to the enchantment name
                           for (int lvl = 1; lvl <= 5; lvl++) {
                               if (lvl <= maxLvl) {
                                   final int targetLvl = lvl;
@@ -1014,7 +986,6 @@ jobs:
                                           }, ClickCallback.Options.builder().uses(1).build())
                                   ));
                               } else {
-                                  // Invisible spacer button to keep 6-column alignment across rows
                                   gridButtons.add(ActionButton.create(
                                           Component.text(" ", NamedTextColor.DARK_GRAY),
                                           null,
@@ -1399,7 +1370,6 @@ jobs:
 
                   Map<Integer, ItemStack> left = buyer.getInventory().addItem(boughtItem);
                   for (ItemStack rem : left.values()) buyer.getWorld().dropItemNaturally(buyer.getLocation(), rem);
-                  syncPlayerInventoryWorthLore(buyer);
 
                   buyer.playSound(buyer.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.45f);
                   buyer.sendMessage(Component.text(prefix, NamedTextColor.AQUA)
@@ -1542,7 +1512,6 @@ jobs:
                       if (entryClass != null) {
                           Object listing = instantiateAhEntry(entryClass, sellerUuid, item, price);
                           if (listing != null) {
-                              // Always use a fresh unique key so duplicate prices/items NEVER overwrite each other
                               Object uniqueKey = generateUniqueMapKey(map);
                               map.put(uniqueKey, listing);
                               return true;
@@ -1793,9 +1762,7 @@ jobs:
                   int newSlot = event.getNewSlot();
                   Bukkit.getScheduler().runTaskLater(plugin, () -> {
                       if (!player.isOnline()) return;
-                      ItemStack held = player.getInventory().getItem(newSlot);
-                      applyHoverWorthLore(held);
-                      sendLiveHandWorth(player, held);
+                      sendLiveHandWorth(player, player.getInventory().getItem(newSlot));
                   }, 1L);
               }
 
@@ -1804,9 +1771,7 @@ jobs:
                   Player player = event.getPlayer();
                   Bukkit.getScheduler().runTaskLater(plugin, () -> {
                       if (!player.isOnline()) return;
-                      ItemStack held = player.getInventory().getItemInMainHand();
-                      applyHoverWorthLore(held);
-                      sendLiveHandWorth(player, held);
+                      sendLiveHandWorth(player, player.getInventory().getItemInMainHand());
                   }, 1L);
               }
 
@@ -1880,10 +1845,7 @@ jobs:
                   if (taxPercent > 0.0) saveAdminSettings();
 
                   if (working.getAmount() <= 0) seller.getInventory().setItemInMainHand(null);
-                  else {
-                      applyHoverWorthLore(working);
-                      seller.getInventory().setItemInMainHand(working);
-                  }
+                  else seller.getInventory().setItemInMainHand(working);
 
                   seller.playSound(seller.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.9f, 1.45f);
                   seller.sendMessage(Component.text("[AH -> Orders] ", NamedTextColor.LIGHT_PURPLE)
@@ -2015,7 +1977,6 @@ jobs:
                       try { sellerUuid = UUID.fromString(active.sellerId()); } catch (Exception ignored) {}
                   }
                   recordCompletedSale(active.material(), actualQty, verifiedTotal, uuid, sellerUuid);
-                  syncPlayerInventoryWorthLore(player);
               }
 
               private int countMaterial(Player player, Material mat) {
@@ -2714,7 +2675,6 @@ jobs:
                       ItemStack leftover = processSingleStackForSell(seller, stack, totals);
                       inv.setItem(i, null);
                       if (leftover != null && !leftover.getType().isAir() && leftover.getAmount() > 0) {
-                          applyHoverWorthLore(leftover);
                           Map<Integer, ItemStack> drop = seller.getInventory().addItem(leftover);
                           for (ItemStack extra : drop.values()) seller.getWorld().dropItemNaturally(seller.getLocation(), extra);
                       }
@@ -2727,7 +2687,6 @@ jobs:
                   if (hand.getType().isAir()) { player.sendMessage(Component.text("[Sell] Hold an item to sell!", NamedTextColor.RED)); return; }
                   SellTotals totals = new SellTotals();
                   ItemStack leftover = processSingleStackForSell(player, hand, totals);
-                  if (leftover != null && !leftover.getType().isAir()) applyHoverWorthLore(leftover);
                   player.getInventory().setItemInMainHand(leftover);
                   finishSellSummary(player, totals);
               }
@@ -2738,9 +2697,7 @@ jobs:
                   for (int i = 0; i < 36; i++) {
                       ItemStack stack = pInv.getItem(i);
                       if (stack == null || stack.getType().isAir()) continue;
-                      ItemStack leftover = processSingleStackForSell(player, stack, totals);
-                      if (leftover != null && !leftover.getType().isAir()) applyHoverWorthLore(leftover);
-                      pInv.setItem(i, leftover);
+                      pInv.setItem(i, processSingleStackForSell(player, stack, totals));
                   }
                   finishSellSummary(player, totals);
               }
@@ -3125,7 +3082,6 @@ jobs:
                                   long refund = (long) o.remaining() * o.pricePerItem;
                                   if (refund > 0) depositMoney(player.getUniqueId(), refund);
                                   for (ItemStack col : o.collectedItems) {
-                                      applyHoverWorthLore(col);
                                       Map<Integer, ItemStack> left = player.getInventory().addItem(col);
                                       for (ItemStack rem : left.values()) player.getWorld().dropItemNaturally(player.getLocation(), rem);
                                   }
@@ -3139,7 +3095,6 @@ jobs:
                               if (o != null) {
                                   if (o.collectedItems.isEmpty()) { player.sendMessage(Component.text("[Orders] No items ready to collect yet.", NamedTextColor.RED)); return; }
                                   for (ItemStack col : o.collectedItems) {
-                                      applyHoverWorthLore(col);
                                       Map<Integer, ItemStack> left = player.getInventory().addItem(col);
                                       for (ItemStack rem : left.values()) player.getWorld().dropItemNaturally(player.getLocation(), rem);
                                   }
