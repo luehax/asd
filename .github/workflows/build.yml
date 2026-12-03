@@ -14,7 +14,7 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Rebrand Configs & Inject Annual Sales Log Market Engine
+      - name: Rebrand Configs & Inject Anti-Abuse Market, Sorted AH & Quick-Shop Browser
         working-directory: DonutEconomy
         run: |
           find . -type f \( -name "*.yml" -o -name "*.gradle" -o -name "*.kts" -o -name "*.java" \) -exec sed -i 's/DonutEconomy/StrudEconomy/g; s/donuteconomy/strudeconomy/g' {} +
@@ -92,13 +92,16 @@ jobs:
               private final File quickShopFile;
               private YamlConfiguration quickShopConfig;
 
-              // Static floor overrides, live 365-day completed sales log, and personal /shop quick-buy slots
               private final Map<Material, Double> manualBaseOverrides = new EnumMap<>(Material.class);
               private final Map<Material, Double> staticFloorCache = new EnumMap<>(Material.class);
               private final Map<Material, List<SaleRecord>> annualSalesLog = new EnumMap<>(Material.class);
+              private final Set<Material> rareMarketItems = EnumSet.noneOf(Material.class);
               private final Map<UUID, Map<Integer, Material>> playerQuickShops = new HashMap<>();
+              private final List<Material> alphabeticalItems = new ArrayList<>();
 
               private static final long ANNUAL_WINDOW_MS = 365L * 24L * 60L * 60L * 1000L;
+              private static final long PAIR_COOLDOWN_MS = 24L * 60L * 60L * 1000L;
+              private static final int MIN_UNIQUE_BUYERS = 5;
               private static final int FULL_CONFIDENCE_SALES = 100;
               private static final int MAX_LOGGED_SALES_PER_ITEM = 1000;
               private static final double WORTH_MARKET_RATIO = 0.93;
@@ -109,14 +112,15 @@ jobs:
               private final NamespacedKey orderIdKey;
               private final NamespacedKey actionKey;
               private final NamespacedKey sinExpiresKey;
+              private final NamespacedKey pickerMatKey;
 
               private final Map<String, BuyOrder> orders = new LinkedHashMap<>();
               private final Map<UUID, ViewState> viewStates = new HashMap<>();
               private final Map<UUID, AhSortMode> ahSortModes = new HashMap<>();
               private final Map<UUID, PendingAhBuy> pendingAhBuys = new HashMap<>();
 
-              private record SaleRecord(long timestampMs, double unitPrice, int quantity) {}
-              private record PendingAhBuy(Material material, int clickedAmount, long loreTotalPrice, int invCountBefore, long timestampMs) {}
+              private record SaleRecord(long timestampMs, double unitPrice, int quantity, String buyerId, String sellerId) {}
+              private record PendingAhBuy(Material material, int clickedAmount, long loreTotalPrice, int invCountBefore, String sellerId, long timestampMs) {}
               private record WorthEntry(Material material, long price) {}
               private record AhListingRef(Object entryObj, Collection<?> backingCollection, Map<?, ?> backingMap, Object mapKey,
                                           ItemStack item, long totalPrice, double unitPrice, UUID sellerUuid) {}
@@ -211,6 +215,37 @@ jobs:
                   public Inventory getInventory() { return inv; }
               }
 
+              private static class QuickShopPickerHolder implements InventoryHolder {
+                  final int targetShopSlot;
+                  final int page;
+                  final String searchQuery;
+                  Inventory inv;
+
+                  QuickShopPickerHolder(int targetShopSlot, int page, String searchQuery) {
+                      this.targetShopSlot = targetShopSlot;
+                      this.page = page;
+                      this.searchQuery = searchQuery == null ? "" : searchQuery;
+                  }
+
+                  @Override
+                  public Inventory getInventory() { return inv; }
+              }
+
+              private static class SortedAhHolder implements InventoryHolder {
+                  final int page;
+                  final AhSortMode mode;
+                  final Map<Integer, AhListingRef> slotListings = new HashMap<>();
+                  Inventory inv;
+
+                  SortedAhHolder(int page, AhSortMode mode) {
+                      this.page = page;
+                      this.mode = mode;
+                  }
+
+                  @Override
+                  public Inventory getInventory() { return inv; }
+              }
+
               public StrudOrdersAndAhRevamp(Plugin plugin) {
                   this.plugin = plugin;
                   this.ordersFile = new File(plugin.getDataFolder(), "revamped_orders.yml");
@@ -220,7 +255,10 @@ jobs:
                   this.orderIdKey = new NamespacedKey(plugin, "revamped_order_id");
                   this.actionKey = new NamespacedKey(plugin, "revamped_order_action");
                   this.sinExpiresKey = new NamespacedKey("strudssinshop", "sin_expires_at");
+                  this.pickerMatKey = new NamespacedKey(plugin, "qshop_picker_mat");
 
+                  initAlphabeticalItems();
+                  initDefaultRareItems();
                   loadOrders();
                   sanitizeEconomyMultipliers();
                   loadAdminSettings();
@@ -230,18 +268,89 @@ jobs:
                   Bukkit.getScheduler().runTaskTimer(plugin, this::tickAuctionHouseTimers, 20L, 20L);
               }
 
-              // ==================== LIVE ANNUAL SALES LOG & 100-SALE WEIGHTED WORTH ====================
+              private void initAlphabeticalItems() {
+                  alphabeticalItems.clear();
+                  for (Material m : Material.values()) {
+                      if (m.isItem() && !m.isAir()) {
+                          alphabeticalItems.add(m);
+                      }
+                  }
+                  alphabeticalItems.sort(Comparator.comparing(this::formatMat, String.CASE_INSENSITIVE_ORDER));
+              }
 
-              private void recordCompletedSale(Material mat, int qty, long totalPaid) {
+              private void initDefaultRareItems() {
+                  rareMarketItems.clear();
+                  List<String> defaults = List.of(
+                          "ELYTRA",
+                          "NETHERITE_HELMET", "NETHERITE_CHESTPLATE", "NETHERITE_LEGGINGS", "NETHERITE_BOOTS",
+                          "NETHERITE_SWORD", "NETHERITE_PICKAXE", "NETHERITE_AXE", "NETHERITE_SHOVEL", "NETHERITE_HOE",
+                          "NETHERITE_INGOT", "NETHERITE_SCRAP", "ANCIENT_DEBRIS", "NETHERITE_BLOCK",
+                          "NETHERITE_UPGRADE_SMITHING_TEMPLATE",
+                          "SPAWNER", "BEACON", "NETHER_STAR", "DRAGON_EGG", "DRAGON_HEAD",
+                          "MACE", "HEAVY_CORE", "TRIDENT", "ENCHANTED_GOLDEN_APPLE", "TOTEM_OF_UNDYING",
+                          "SHULKER_SHELL", "WITHER_SKELETON_SKULL", "CONDUIT", "HEART_OF_THE_SEA", "OMINOUS_TRIAL_KEY",
+                          "SILENCE_ARMOR_TRIM_SMITHING_TEMPLATE", "WARD_ARMOR_TRIM_SMITHING_TEMPLATE",
+                          "SPIRE_ARMOR_TRIM_SMITHING_TEMPLATE", "RIB_ARMOR_TRIM_SMITHING_TEMPLATE",
+                          "VEX_ARMOR_TRIM_SMITHING_TEMPLATE"
+                  );
+                  for (String name : defaults) {
+                      Material m = Material.matchMaterial(name);
+                      if (m != null && m.isItem() && !m.isAir()) {
+                          rareMarketItems.add(m);
+                      }
+                  }
+                  for (Material m : Material.values()) {
+                      if (m.isItem() && m.name().endsWith("SHULKER_BOX")) {
+                          rareMarketItems.add(m);
+                      }
+                  }
+              }
+
+              private boolean isRareDynamicItem(Material mat) {
+                  return mat != null && rareMarketItems.contains(mat);
+              }
+
+              // ==================== ANTI-ABUSE RARE-ONLY MARKET VALUATION ENGINE ====================
+
+              private void recordCompletedSale(Material mat, int qty, long totalPaid, UUID buyerUuid, UUID sellerUuid) {
                   if (mat == null || mat.isAir() || totalPaid <= 0L) return;
+                  // Common / farmable items NEVER inflate from player trades
+                  if (!isRareDynamicItem(mat)) return;
+
+                  // Block self-trades
+                  if (buyerUuid != null && sellerUuid != null && buyerUuid.equals(sellerUuid)) return;
+
                   int safeQty = Math.max(1, qty);
                   double unitPrice = (double) totalPaid / safeQty;
                   if (unitPrice <= 0.0) return;
 
                   long now = System.currentTimeMillis();
+                  String bId = buyerUuid != null ? buyerUuid.toString() : ("anon_b_" + now);
+                  String sId = sellerUuid != null ? sellerUuid.toString() : "unknown";
+
                   List<SaleRecord> log = annualSalesLog.computeIfAbsent(mat, k -> new ArrayList<>());
                   pruneExpiredSales(log, now);
-                  log.add(new SaleRecord(now, unitPrice, safeQty));
+
+                  // Buddy / wash-trade guard: max 1 counted sale per (buyer, seller) pair every 24 hours
+                  if (buyerUuid != null && sellerUuid != null) {
+                      for (int i = log.size() - 1; i >= 0; i--) {
+                          SaleRecord rec = log.get(i);
+                          if ((now - rec.timestampMs()) > PAIR_COOLDOWN_MS) break;
+                          boolean sameDir = bId.equals(rec.buyerId()) && sId.equals(rec.sellerId());
+                          boolean revDir = bId.equals(rec.sellerId()) && sId.equals(rec.buyerId());
+                          if (sameDir || revDir) {
+                              return;
+                          }
+                      }
+                  }
+
+                  // Outlier spike guard: if we already have history, clamp extreme >3x spikes down to 2x median
+                  double existingMed = getTrimmedSalesMedian(log);
+                  if (existingMed > 0.0 && unitPrice > existingMed * 3.0) {
+                      unitPrice = existingMed * 2.0;
+                  }
+
+                  log.add(new SaleRecord(now, unitPrice, safeQty, bId, sId));
                   while (log.size() > MAX_LOGGED_SALES_PER_ITEM) {
                       log.remove(0);
                   }
@@ -261,19 +370,33 @@ jobs:
                   return log;
               }
 
-              private double getAnnualSalesMedian(Material mat) {
-                  List<SaleRecord> active = getActiveAnnualSales(mat);
-                  if (active.isEmpty()) return 0.0;
-                  List<Double> prices = new ArrayList<>(active.size());
-                  for (SaleRecord rec : active) {
+              private int countUniqueBuyers(List<SaleRecord> sales) {
+                  Set<String> buyers = new HashSet<>();
+                  for (SaleRecord rec : sales) {
+                      if (rec.buyerId() != null && !rec.buyerId().isEmpty()) {
+                          buyers.add(rec.buyerId());
+                      }
+                  }
+                  return buyers.size();
+              }
+
+              // Trimmed median (drops top/bottom 10% extreme prices when 10+ sales exist)
+              private double getTrimmedSalesMedian(List<SaleRecord> sales) {
+                  if (sales == null || sales.isEmpty()) return 0.0;
+                  List<Double> prices = new ArrayList<>(sales.size());
+                  for (SaleRecord rec : sales) {
                       prices.add(rec.unitPrice());
                   }
                   Collections.sort(prices);
                   int n = prices.size();
-                  if (n % 2 == 1) {
-                      return prices.get(n / 2);
+                  int trim = n >= 10 ? (int) Math.floor(n * 0.10) : 0;
+                  List<Double> core = prices.subList(trim, n - trim);
+                  int m = core.size();
+                  if (m == 0) return 0.0;
+                  if (m % 2 == 1) {
+                      return core.get(m / 2);
                   }
-                  return (prices.get(n / 2 - 1) + prices.get(n / 2)) / 2.0;
+                  return (core.get(m / 2 - 1) + core.get(m / 2)) / 2.0;
               }
 
               private double getBaseMaterialPrice(Material mat) {
@@ -283,17 +406,21 @@ jobs:
                   return staticFloorCache.computeIfAbsent(mat, this::readBaseEconomySellPrice);
               }
 
-              // Driven strictly by COMPLETED sales logged over the rolling 365-day window (0% weight from unbought AH listings).
-              // Scales smoothly up to 100 completed sales before reaching full median weight.
+              // Common/farmable items ALWAYS stay at static floor.
+              // Rare items scale smoothly only after 5+ unique buyers & up to 100 legitimate sales.
               private long getLiveMarketUnitWorth(Material mat) {
                   if (mat == null || mat.isAir()) return 0L;
                   double floor = getBaseMaterialPrice(mat);
-                  List<SaleRecord> active = getActiveAnnualSales(mat);
-                  if (active.isEmpty()) {
+                  if (!isRareDynamicItem(mat)) {
                       return (long) Math.floor(Math.max(0.0, floor));
                   }
 
-                  double salesMedian = getAnnualSalesMedian(mat);
+                  List<SaleRecord> active = getActiveAnnualSales(mat);
+                  if (active.isEmpty() || countUniqueBuyers(active) < MIN_UNIQUE_BUYERS) {
+                      return (long) Math.floor(Math.max(0.0, floor));
+                  }
+
+                  double salesMedian = getTrimmedSalesMedian(active);
                   if (salesMedian <= 0.0) {
                       return (long) Math.floor(Math.max(0.0, floor));
                   }
@@ -305,7 +432,6 @@ jobs:
                   return (long) Math.floor(Math.max(floor, blendedWorth));
               }
 
-              // Live /worth for a specific ItemStack (live sales-backed worth + enchant/trim bonuses)
               private long getUnitItemWorth(ItemStack stack) {
                   if (stack == null || stack.getType().isAir()) return 0L;
                   Material mat = stack.getType();
@@ -415,7 +541,7 @@ jobs:
                   return Math.max(0L, grossAmount - tax);
               }
 
-              // ==================== PERSONAL /SHOP (QUICK-BUY CHEST CONNECTED TO /AH) ====================
+              // ==================== PERSONAL /SHOP + ALPHABETICAL ITEM BROWSER & SEARCH BAR ====================
 
               public void openQuickShop(Player player) {
                   QuickShopHolder holder = new QuickShopHolder();
@@ -442,7 +568,7 @@ jobs:
                           ItemMeta em = emptySlot.getItemMeta();
                           em.displayName(Component.text("+ Add Item", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
                           em.lore(List.of(
-                                  Component.text("Click to search & pin an item here", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                                  Component.text("Click to browse A-Z items or search", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
                                   Component.text("Quick-buys the cheapest listing from /ah", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false)
                           ));
                           em.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
@@ -453,7 +579,6 @@ jobs:
 
                       List<AhListingRef> available = byMat.getOrDefault(mat, Collections.emptyList());
                       long liveWorth = getLiveMarketUnitWorth(mat);
-                      int loggedSales = getActiveAnnualSales(mat).size();
                       ItemStack icon = new ItemStack(mat);
                       ItemMeta meta = icon.getItemMeta();
                       meta.displayName(Component.text(formatMat(mat), NamedTextColor.YELLOW, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
@@ -477,11 +602,14 @@ jobs:
                                   .decoration(TextDecoration.ITALIC, false));
                       }
                       lore.add(Component.text("Live /worth: ", NamedTextColor.GRAY)
-                              .append(Component.text(liveWorth > 0 ? formatMoney(liveWorth) + " each" : "No sales yet", NamedTextColor.GOLD))
+                              .append(Component.text(liveWorth > 0 ? formatMoney(liveWorth) + " each" : "No base value", NamedTextColor.GOLD))
                               .decoration(TextDecoration.ITALIC, false));
-                      lore.add(Component.text("Annual Sales Logged: ", NamedTextColor.GRAY)
-                              .append(Component.text(loggedSales + " (" + Math.min(100, loggedSales) + "% weight)", NamedTextColor.LIGHT_PURPLE))
-                              .decoration(TextDecoration.ITALIC, false));
+                      if (isRareDynamicItem(mat)) {
+                          int loggedSales = getActiveAnnualSales(mat).size();
+                          lore.add(Component.text("Rare Market Item • ", NamedTextColor.LIGHT_PURPLE)
+                                  .append(Component.text(loggedSales + " sales logged", NamedTextColor.AQUA))
+                                  .decoration(TextDecoration.ITALIC, false));
+                      }
                       lore.add(Component.empty());
                       lore.add(Component.text("Left-Click: Quick-Buy cheapest from /ah", NamedTextColor.GREEN).decoration(TextDecoration.ITALIC, false));
                       lore.add(Component.text("Right-Click: Remove from Quick Shop", NamedTextColor.RED).decoration(TextDecoration.ITALIC, false));
@@ -502,28 +630,78 @@ jobs:
                   player.openInventory(inv);
               }
 
-              public void openQuickShopAddDialog(Player player, int slot) {
-                  ItemStack hand = player.getInventory().getItemInMainHand();
-                  String defaultText = (!hand.getType().isAir()) ? hand.getType().name() : "";
+              public void openQuickShopItemPicker(Player player, int targetShopSlot, int page, String searchQuery) {
+                  String q = (searchQuery == null) ? "" : searchQuery.trim();
+                  String qLower = q.toLowerCase(Locale.ROOT);
 
-                  ActionButton addBtn = ActionButton.create(
-                          Component.text("Add to Shop", NamedTextColor.GREEN),
+                  List<Material> filtered = new ArrayList<>();
+                  for (Material m : alphabeticalItems) {
+                      if (qLower.isEmpty()
+                              || formatMat(m).toLowerCase(Locale.ROOT).contains(qLower)
+                              || m.name().toLowerCase(Locale.ROOT).contains(qLower.replace(" ", "_"))) {
+                          filtered.add(m);
+                      }
+                  }
+
+                  int perPage = 45;
+                  int maxPages = Math.max(1, (int) Math.ceil((double) filtered.size() / perPage));
+                  int safePage = Math.max(0, Math.min(page, maxPages - 1));
+
+                  String titleStr = q.isEmpty()
+                          ? ("Select Item A-Z (Page " + (safePage + 1) + "/" + maxPages + ")")
+                          : ("Search: " + q + " (" + filtered.size() + " found)");
+                  QuickShopPickerHolder holder = new QuickShopPickerHolder(targetShopSlot, safePage, q);
+                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text(titleStr, NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
+                  holder.inv = inv;
+
+                  int start = safePage * perPage;
+                  int end = Math.min(start + perPage, filtered.size());
+                  for (int i = start; i < end; i++) {
+                      Material mat = filtered.get(i);
+                      ItemStack icon = new ItemStack(mat);
+                      ItemMeta meta = icon.getItemMeta();
+                      meta.displayName(Component.text(formatMat(mat), NamedTextColor.YELLOW, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                      meta.lore(List.of(
+                              Component.text("Click to add to Quick Shop", NamedTextColor.GREEN).decoration(TextDecoration.ITALIC, false)
+                      ));
+                      meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
+                      meta.getPersistentDataContainer().set(pickerMatKey, PersistentDataType.STRING, mat.name());
+                      icon.setItemMeta(meta);
+                      inv.setItem(i - start, icon);
+                  }
+
+                  ItemStack filler = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
+                  for (int i = 45; i < 54; i++) inv.setItem(i, filler);
+
+                  if (safePage > 0) {
+                      inv.setItem(45, menuBtn(Material.ARROW, "Previous Page", List.of("Go to Page " + safePage), "QPICK_PREV"));
+                  }
+                  inv.setItem(48, menuBtn(Material.RED_BED, "Back to Quick Shop", List.of("Return to your Quick Shop"), "QPICK_BACK"));
+
+                  List<String> searchLore = q.isEmpty()
+                          ? List.of("Click to search items by name (A-Z)")
+                          : List.of("Current Search: " + q, "Click to type a new search");
+                  inv.setItem(49, menuBtn(Material.OAK_SIGN, "Search Items", searchLore, "QPICK_SEARCH"));
+
+                  if (!q.isEmpty()) {
+                      inv.setItem(50, menuBtn(Material.BARRIER, "Clear Search", List.of("Show all items A-Z"), "QPICK_CLEAR"));
+                  }
+                  if (safePage < maxPages - 1) {
+                      inv.setItem(53, menuBtn(Material.ARROW, "Next Page", List.of("Go to Page " + (safePage + 2)), "QPICK_NEXT"));
+                  }
+
+                  player.openInventory(inv);
+              }
+
+              public void openQuickShopPickerSearchDialog(Player player, int targetShopSlot) {
+                  ActionButton searchBtn = ActionButton.create(
+                          Component.text("Search", NamedTextColor.GREEN),
                           null,
                           150,
                           DialogAction.customClick((response, audience) -> {
                               if (audience instanceof Player p) {
-                                  String q = response.getText("qshop_item");
-                                  Material matched = matchMaterialSmart(q);
-                                  if (matched == null) {
-                                      p.sendMessage(Component.text("[Shop] Could not find an item matching '" + (q == null ? "" : q) + "'. Try e.g. elytra, gilded_blackstone, totem.", NamedTextColor.RED));
-                                      Bukkit.getScheduler().runTask(plugin, () -> openQuickShop(p));
-                                      return;
-                                  }
-                                  playerQuickShops.computeIfAbsent(p.getUniqueId(), k -> new HashMap<>()).put(slot, matched);
-                                  saveQuickShops();
-                                  p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.4f);
-                                  p.sendMessage(Component.text("[Shop] Added " + formatMat(matched) + " to your Quick Shop!", NamedTextColor.GREEN));
-                                  Bukkit.getScheduler().runTask(plugin, () -> openQuickShop(p));
+                                  String q = response.getText("qpick_query");
+                                  Bukkit.getScheduler().runTask(plugin, () -> openQuickShopItemPicker(p, targetShopSlot, 0, q == null ? "" : q.trim()));
                               }
                           }, ClickCallback.Options.builder().uses(1).build())
                   );
@@ -533,18 +711,68 @@ jobs:
                           null,
                           130,
                           DialogAction.customClick((r, a) -> {
-                              if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openQuickShop(p));
+                              if (a instanceof Player p) {
+                                  Bukkit.getScheduler().runTask(plugin, () -> openQuickShopItemPicker(p, targetShopSlot, 0, ""));
+                              }
                           }, ClickCallback.Options.builder().uses(1).build())
                   );
 
                   Dialog dialog = Dialog.create(b -> b.empty()
-                          .base(DialogBase.builder(Component.text("Add Item to Quick Shop", NamedTextColor.WHITE))
-                                  .body(List.of(DialogBody.plainMessage(Component.text("Search any item (e.g. elytra, totem, diamond, gilded_blackstone):", NamedTextColor.GRAY))))
-                                  .inputs(List.of(DialogInput.text("qshop_item", Component.text("Item Name")).initial(defaultText).build()))
+                          .base(DialogBase.builder(Component.text("Search Quick Shop Items", NamedTextColor.WHITE))
+                                  .body(List.of(DialogBody.plainMessage(Component.text("Type part of any item name to filter A-Z (e.g. elytra, sword, netherite):", NamedTextColor.GRAY))))
+                                  .inputs(List.of(DialogInput.text("qpick_query", Component.text("Item Name")).build()))
                                   .build())
-                          .type(DialogType.confirmation(addBtn, cancelBtn))
+                          .type(DialogType.confirmation(searchBtn, cancelBtn))
                   );
                   player.showDialog(dialog);
+              }
+
+              @EventHandler
+              public void onQuickShopPickerDrag(InventoryDragEvent event) {
+                  if (event.getInventory().getHolder() instanceof QuickShopPickerHolder) {
+                      event.setCancelled(true);
+                  }
+              }
+
+              @EventHandler
+              public void onQuickShopPickerClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player player)) return;
+                  if (!(event.getInventory().getHolder() instanceof QuickShopPickerHolder holder)) return;
+
+                  event.setCancelled(true);
+                  if (event.getClickedInventory() != event.getInventory()) return;
+
+                  ItemStack clicked = event.getCurrentItem();
+                  if (clicked == null || clicked.getType().isAir() || !clicked.hasItemMeta()) return;
+
+                  PersistentDataContainer pdc = clicked.getItemMeta().getPersistentDataContainer();
+                  String act = pdc.get(actionKey, PersistentDataType.STRING);
+                  if (act != null) {
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      switch (act) {
+                          case "QPICK_PREV" -> openQuickShopItemPicker(player, holder.targetShopSlot, holder.page - 1, holder.searchQuery);
+                          case "QPICK_NEXT" -> openQuickShopItemPicker(player, holder.targetShopSlot, holder.page + 1, holder.searchQuery);
+                          case "QPICK_BACK" -> openQuickShop(player);
+                          case "QPICK_CLEAR" -> openQuickShopItemPicker(player, holder.targetShopSlot, 0, "");
+                          case "QPICK_SEARCH" -> {
+                              player.closeInventory();
+                              openQuickShopPickerSearchDialog(player, holder.targetShopSlot);
+                          }
+                      }
+                      return;
+                  }
+
+                  String matName = pdc.get(pickerMatKey, PersistentDataType.STRING);
+                  if (matName != null) {
+                      Material chosen = Material.matchMaterial(matName);
+                      if (chosen != null && chosen.isItem() && !chosen.isAir()) {
+                          playerQuickShops.computeIfAbsent(player.getUniqueId(), k -> new HashMap<>()).put(holder.targetShopSlot, chosen);
+                          saveQuickShops();
+                          player.playSound(player.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.4f);
+                          player.sendMessage(Component.text("[Shop] Added " + formatMat(chosen) + " to your Quick Shop!", NamedTextColor.GREEN));
+                          openQuickShop(player);
+                      }
+                  }
               }
 
               private Material matchMaterialSmart(String raw) {
@@ -555,8 +783,7 @@ jobs:
 
                   Material bestStarts = null;
                   Material bestContains = null;
-                  for (Material m : Material.values()) {
-                      if (!m.isItem() || m.isAir()) continue;
+                  for (Material m : alphabeticalItems) {
                       String name = m.name();
                       if (name.startsWith(norm)) {
                           if (bestStarts == null || name.length() < bestStarts.name().length()) bestStarts = m;
@@ -593,10 +820,7 @@ jobs:
                       player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
                       switch (act) {
                           case "QSHOP_REFRESH" -> openQuickShop(player);
-                          case "QSHOP_OPEN_AH" -> {
-                              player.closeInventory();
-                              Bukkit.getScheduler().runTask(plugin, () -> player.performCommand("ah"));
-                          }
+                          case "QSHOP_OPEN_AH" -> openAhForPlayer(player, 0);
                           case "QSHOP_OPEN_ORDERS" -> openOrdersMain(player);
                       }
                       return;
@@ -607,8 +831,7 @@ jobs:
 
                   if (pinned == null) {
                       player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
-                      player.closeInventory();
-                      openQuickShopAddDialog(player, slot);
+                      openQuickShopItemPicker(player, slot, 0, "");
                       return;
                   }
 
@@ -621,7 +844,6 @@ jobs:
                       return;
                   }
 
-                  // Left-Click: Quick-Buy cheapest active listing from /ah
                   List<AhListingRef> listings = collectAhListingsForMaterial(pinned, System.currentTimeMillis());
                   listings.removeIf(r -> r.sellerUuid() != null && r.sellerUuid().equals(player.getUniqueId()));
                   if (listings.isEmpty()) {
@@ -638,6 +860,11 @@ jobs:
               }
 
               private boolean executeDirectAhPurchase(Player buyer, AhListingRef ref, String prefix) {
+                  if (ref.sellerUuid() != null && ref.sellerUuid().equals(buyer.getUniqueId())) {
+                      buyer.playSound(buyer.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                      buyer.sendMessage(Component.text(prefix + "You cannot buy your own listing!", NamedTextColor.RED));
+                      return false;
+                  }
                   long buyerBal = getBalance(buyer.getUniqueId());
                   if (buyerBal < ref.totalPrice()) {
                       buyer.playSound(buyer.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
@@ -661,7 +888,7 @@ jobs:
                   ItemStack boughtItem = ref.item().clone();
                   int qty = boughtItem.getAmount();
                   Material mat = boughtItem.getType();
-                  recordCompletedSale(mat, qty, ref.totalPrice());
+                  recordCompletedSale(mat, qty, ref.totalPrice(), buyer.getUniqueId(), ref.sellerUuid());
 
                   Map<Integer, ItemStack> left = buyer.getInventory().addItem(boughtItem);
                   for (ItemStack rem : left.values()) {
@@ -684,6 +911,157 @@ jobs:
                       }
                   }
                   return true;
+              }
+
+              // ==================== SORTED AUCTION HOUSE VIEW (NO FLICKER, TRUE PRICE SORTING) ====================
+
+              private void openAhForPlayer(Player player, int page) {
+                  AhSortMode mode = ahSortModes.getOrDefault(player.getUniqueId(), AhSortMode.DEFAULT);
+                  if (mode == AhSortMode.DEFAULT) {
+                      player.closeInventory();
+                      Bukkit.getScheduler().runTask(plugin, () -> player.performCommand("ah"));
+                  } else {
+                      openSortedAhView(player, page, mode);
+                  }
+              }
+
+              private void openSortedAhView(Player player, int page, AhSortMode mode) {
+                  long now = System.currentTimeMillis();
+                  List<AhListingRef> listings = collectAllAhListings(now);
+
+                  if (mode == AhSortMode.HIGHEST_TO_LOWEST) {
+                      listings.sort((a, b) -> {
+                          int c = Long.compare(b.totalPrice(), a.totalPrice());
+                          return c != 0 ? c : Double.compare(b.unitPrice(), a.unitPrice());
+                      });
+                  } else if (mode == AhSortMode.LOWEST_TO_HIGHEST) {
+                      listings.sort((a, b) -> {
+                          int c = Long.compare(a.totalPrice(), b.totalPrice());
+                          return c != 0 ? c : Double.compare(a.unitPrice(), b.unitPrice());
+                      });
+                  }
+
+                  int perPage = 45;
+                  int maxPages = Math.max(1, (int) Math.ceil((double) listings.size() / perPage));
+                  int safePage = Math.max(0, Math.min(page, maxPages - 1));
+
+                  SortedAhHolder holder = new SortedAhHolder(safePage, mode);
+                  Inventory inv = Bukkit.createInventory(holder, 54,
+                          Component.text("Auction House • " + (mode == AhSortMode.HIGHEST_TO_LOWEST ? "High -> Low" : "Low -> High") + " (" + (safePage + 1) + "/" + maxPages + ")",
+                                  NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
+                  holder.inv = inv;
+
+                  int start = safePage * perPage;
+                  int end = Math.min(start + perPage, listings.size());
+                  for (int i = start; i < end; i++) {
+                      AhListingRef ref = listings.get(i);
+                      ItemStack display = ref.item().clone();
+                      ItemMeta meta = display.getItemMeta();
+                      Long exp = meta.getPersistentDataContainer().get(sinExpiresKey, PersistentDataType.LONG);
+                      updateLiveLoreAndStripSeller(meta, exp, now);
+
+                      List<Component> lore = meta.hasLore() ? new ArrayList<>(meta.lore()) : new ArrayList<>();
+                      boolean hasPriceLine = false;
+                      for (Component line : lore) {
+                          if (PlainTextComponentSerializer.plainText().serialize(line).contains("$")) {
+                              hasPriceLine = true;
+                              break;
+                          }
+                      }
+                      if (!hasPriceLine) {
+                          lore.add(Component.empty());
+                          lore.add(Component.text("Price: ", NamedTextColor.GRAY)
+                                  .append(Component.text(formatMoney(ref.totalPrice()), NamedTextColor.GREEN, TextDecoration.BOLD))
+                                  .decoration(TextDecoration.ITALIC, false));
+                          lore.add(Component.text("Click to buy", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false));
+                      }
+                      meta.lore(lore);
+                      display.setItemMeta(meta);
+
+                      int slot = i - start;
+                      inv.setItem(slot, display);
+                      holder.slotListings.put(slot, ref);
+                  }
+
+                  ItemStack filler = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
+                  for (int i = 45; i < 54; i++) inv.setItem(i, filler);
+
+                  if (safePage > 0) {
+                      inv.setItem(45, menuBtn(Material.ARROW, "Previous Page", List.of("Go to Page " + safePage), "SAH_PREV"));
+                  }
+                  List<String> filterLore = new ArrayList<>();
+                  filterLore.add("Click to switch sort order");
+                  for (AhSortMode m : AhSortMode.values()) {
+                      filterLore.add((m == mode ? "• " : "  ") + m.label);
+                  }
+                  inv.setItem(47, menuBtn(Material.HOPPER, "Filter Price", filterLore, "SAH_FILTER"));
+                  inv.setItem(49, menuBtn(Material.BOOK, "Refresh", List.of("Reload active listings"), "SAH_REFRESH"));
+                  if (safePage < maxPages - 1) {
+                      inv.setItem(53, menuBtn(Material.ARROW, "Next Page", List.of("Go to Page " + (safePage + 2)), "SAH_NEXT"));
+                  }
+
+                  player.openInventory(inv);
+              }
+
+              @EventHandler
+              public void onSortedAhDrag(InventoryDragEvent event) {
+                  if (event.getInventory().getHolder() instanceof SortedAhHolder) {
+                      event.setCancelled(true);
+                  }
+              }
+
+              @EventHandler
+              public void onSortedAhClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player player)) return;
+                  if (!(event.getInventory().getHolder() instanceof SortedAhHolder holder)) return;
+
+                  event.setCancelled(true);
+                  if (event.getClickedInventory() != event.getInventory()) return;
+
+                  int slot = event.getRawSlot();
+                  ItemStack clicked = event.getCurrentItem();
+                  if (clicked == null || clicked.getType().isAir()) return;
+
+                  if (slot >= 45) {
+                      if (!clicked.hasItemMeta()) return;
+                      String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
+                      if (act == null) return;
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      switch (act) {
+                          case "SAH_PREV" -> openSortedAhView(player, holder.page - 1, holder.mode);
+                          case "SAH_NEXT" -> openSortedAhView(player, holder.page + 1, holder.mode);
+                          case "SAH_REFRESH" -> openSortedAhView(player, holder.page, holder.mode);
+                          case "SAH_FILTER" -> {
+                              AhSortMode next = holder.mode.next();
+                              ahSortModes.put(player.getUniqueId(), next);
+                              if (next == AhSortMode.DEFAULT) {
+                                  player.closeInventory();
+                                  Bukkit.getScheduler().runTask(plugin, () -> player.performCommand("ah"));
+                              } else {
+                                  openSortedAhView(player, 0, next);
+                              }
+                          }
+                      }
+                      return;
+                  }
+
+                  AhListingRef chosen = holder.slotListings.get(slot);
+                  if (chosen == null) return;
+
+                  // Cheapest-listing protection: if a strictly cheaper listing exists for the same material, buy that instead
+                  Material mat = chosen.item().getType();
+                  List<AhListingRef> sameMat = collectAhListingsForMaterial(mat, System.currentTimeMillis());
+                  AhListingRef best = chosen;
+                  for (AhListingRef ref : sameMat) {
+                      if (ref.sellerUuid() != null && ref.sellerUuid().equals(player.getUniqueId())) continue;
+                      if (ref.unitPrice() + 0.001 < best.unitPrice()) {
+                          best = ref;
+                      }
+                  }
+
+                  if (executeDirectAhPurchase(player, best, "[AH] ")) {
+                      openSortedAhView(player, holder.page, holder.mode);
+                  }
               }
 
               // ==================== IN-HAND WORTH ACTION BAR SYNC ====================
@@ -722,7 +1100,7 @@ jobs:
                   player.sendActionBar(msg);
               }
 
-              // ==================== AUCTION HOUSE: AUTO-MATCH /ORDERS, CHEAPEST BUY, SALE LOGGING, FILTER ====================
+              // ==================== AUCTION HOUSE: AUTO-MATCH /ORDERS, CHEAPEST BUY, SALE LOGGING ====================
 
               private boolean handleAhListAutoMatchOrders(Player seller, String[] parts) {
                   if (parts.length < 3) return false;
@@ -766,7 +1144,7 @@ jobs:
                       long pay = (long) take * order.pricePerItem;
                       filledQty += take;
                       grossPayout += pay;
-                      recordCompletedSale(mat, take, pay);
+                      recordCompletedSale(mat, take, pay, order.buyer, seller.getUniqueId());
                       working.setAmount(working.getAmount() - take);
 
                       Player buyerOnline = Bukkit.getPlayer(order.buyer);
@@ -893,47 +1271,6 @@ jobs:
                   return false;
               }
 
-              private void sortUnderlyingAhLists(AhSortMode mode) {
-                  if (mode == AhSortMode.DEFAULT) return;
-                  long now = System.currentTimeMillis();
-                  try {
-                      for (Field f : plugin.getClass().getDeclaredFields()) {
-                          f.setAccessible(true);
-                          trySortObjectLists(f.get(plugin), mode, now, 0);
-                      }
-                  } catch (Exception ignored) {}
-              }
-
-              @SuppressWarnings("unchecked")
-              private void trySortObjectLists(Object obj, AhSortMode mode, long now, int depth) {
-                  if (obj == null || depth > 2) return;
-                  if (obj instanceof List<?> rawList && rawList.size() > 1) {
-                      AhListingRef sample = tryParseAhEntry(rawList.get(0), rawList, null, null, now);
-                      if (sample != null) {
-                          List<Object> list = (List<Object>) rawList;
-                          list.sort((a, b) -> {
-                              AhListingRef ra = tryParseAhEntry(a, rawList, null, null, now);
-                              AhListingRef rb = tryParseAhEntry(b, rawList, null, null, now);
-                              double pa = ra != null ? ra.unitPrice() : 0.0;
-                              double pb = rb != null ? rb.unitPrice() : 0.0;
-                              return mode == AhSortMode.HIGHEST_TO_LOWEST
-                                      ? Double.compare(pb, pa)
-                                      : Double.compare(pa, pb);
-                          });
-                      }
-                  } else {
-                      String cname = obj.getClass().getName().toLowerCase(Locale.ROOT);
-                      if (cname.contains("auction") || cname.contains("ah")) {
-                          for (Field f : obj.getClass().getDeclaredFields()) {
-                              try {
-                                  f.setAccessible(true);
-                                  trySortObjectLists(f.get(obj), mode, now, depth + 1);
-                              } catch (Exception ignored) {}
-                          }
-                      }
-                  }
-              }
-
               private void injectAhFilterButton(Inventory inv, Player viewer) {
                   if (inv.getSize() < 54) return;
                   AhSortMode mode = ahSortModes.getOrDefault(viewer.getUniqueId(), AhSortMode.DEFAULT);
@@ -972,7 +1309,11 @@ jobs:
                   int invDelta = countMaterial(player, active.material()) - active.invCountBefore();
                   int actualQty = (invDelta > 0) ? Math.max(invDelta, active.clickedAmount()) : Math.max(1, active.clickedAmount());
 
-                  recordCompletedSale(active.material(), actualQty, verifiedTotal);
+                  UUID sellerUuid = null;
+                  if (active.sellerId() != null) {
+                      try { sellerUuid = UUID.fromString(active.sellerId()); } catch (Exception ignored) {}
+                  }
+                  recordCompletedSale(active.material(), actualQty, verifiedTotal, uuid, sellerUuid);
               }
 
               private int countMaterial(Player player, Material mat) {
@@ -990,6 +1331,8 @@ jobs:
                   if (event.getInventory().getHolder() instanceof SellHolder) return;
                   if (event.getInventory().getHolder() instanceof WorthListHolder) return;
                   if (event.getInventory().getHolder() instanceof QuickShopHolder) return;
+                  if (event.getInventory().getHolder() instanceof QuickShopPickerHolder) return;
+                  if (event.getInventory().getHolder() instanceof SortedAhHolder) return;
                   if (event.getClickedInventory() != event.getView().getTopInventory()) return;
 
                   ItemStack clicked = event.getCurrentItem();
@@ -1011,7 +1354,7 @@ jobs:
 
                   if (!title.contains("auction")) return;
 
-                  // 1. AH Price Filter Hopper
+                  // 1. AH Price Filter Hopper -> switch cleanly into SortedAhHolder without flicker!
                   if (clicked.hasItemMeta()) {
                       String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
                       if ("AH_FILTER_TOGGLE".equals(act)) {
@@ -1019,9 +1362,9 @@ jobs:
                           player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
                           AhSortMode next = ahSortModes.getOrDefault(uuid, AhSortMode.DEFAULT).next();
                           ahSortModes.put(uuid, next);
-                          sortUnderlyingAhLists(next);
-                          player.closeInventory();
-                          Bukkit.getScheduler().runTask(plugin, () -> player.performCommand("ah"));
+                          if (next != AhSortMode.DEFAULT) {
+                              openSortedAhView(player, 0, next);
+                          }
                           return;
                       }
                   }
@@ -1034,10 +1377,14 @@ jobs:
                   Material mat = clicked.getType();
                   long now = System.currentTimeMillis();
 
-                  // 2. Cheapest-Listing Protection: if a strictly cheaper listing exists for the same Material, buy that instead
+                  // 2. Cheapest-Listing Protection
                   List<AhListingRef> sameMat = collectAhListingsForMaterial(mat, now);
                   AhListingRef cheapest = null;
+                  String matchedSellerId = null;
                   for (AhListingRef ref : sameMat) {
+                      if (ref.totalPrice() == clickedTotalPrice && ref.sellerUuid() != null && matchedSellerId == null) {
+                          matchedSellerId = ref.sellerUuid().toString();
+                      }
                       if (ref.sellerUuid() != null && ref.sellerUuid().equals(uuid)) continue;
                       if (ref.unitPrice() + 0.001 < clickedUnitPrice) {
                           if (cheapest == null || ref.unitPrice() < cheapest.unitPrice()) {
@@ -1055,9 +1402,9 @@ jobs:
                       return;
                   }
 
-                  // 3. Track normal AH purchase so ONLY completed sales log to the annual sales history
+                  // 3. Track normal AH purchase
                   int countBefore = countMaterial(player, mat);
-                  pendingAhBuys.put(uuid, new PendingAhBuy(mat, clicked.getAmount(), clickedTotalPrice, countBefore, now));
+                  pendingAhBuys.put(uuid, new PendingAhBuy(mat, clicked.getAmount(), clickedTotalPrice, countBefore, matchedSellerId, now));
                   long balBefore = getBalance(uuid);
                   Bukkit.getScheduler().runTaskLater(plugin, () -> {
                       if (player.isOnline()) finalizePendingNormalAhBuy(player, balBefore);
@@ -1099,10 +1446,12 @@ jobs:
                   purgeExpiredFromEconomyStore(now);
 
                   for (Player p : Bukkit.getOnlinePlayers()) {
-                      String title = PlainTextComponentSerializer.plainText().serialize(p.getOpenInventory().title());
-                      if (!title.toLowerCase(Locale.ROOT).contains("auction")) continue;
                       Inventory top = p.getOpenInventory().getTopInventory();
-                      for (int i = 0; i < top.getSize(); i++) {
+                      String title = PlainTextComponentSerializer.plainText().serialize(p.getOpenInventory().title());
+                      boolean isAh = (top.getHolder() instanceof SortedAhHolder) || title.toLowerCase(Locale.ROOT).contains("auction");
+                      if (!isAh) continue;
+
+                      for (int i = 0; i < Math.min(45, top.getSize()); i++) {
                           ItemStack stack = top.getItem(i);
                           if (stack == null || stack.getType().isAir() || !stack.hasItemMeta()) continue;
                           ItemMeta meta = stack.getItemMeta();
@@ -1203,6 +1552,7 @@ jobs:
               @EventHandler(priority = EventPriority.HIGHEST)
               public void onAhInventoryOpen(InventoryOpenEvent event) {
                   if (!(event.getPlayer() instanceof Player viewer)) return;
+                  if (event.getInventory().getHolder() instanceof SortedAhHolder) return;
                   String title = PlainTextComponentSerializer.plainText().serialize(event.getView().title()).toLowerCase(Locale.ROOT);
                   if (!title.contains("auction") || title.contains("confirm")) return;
 
@@ -1269,9 +1619,13 @@ jobs:
                           event.setCancelled(true);
                           return;
                       }
-                      AhSortMode mode = ahSortModes.getOrDefault(p.getUniqueId(), AhSortMode.DEFAULT);
-                      if (mode != AhSortMode.DEFAULT) {
-                          sortUnderlyingAhLists(mode);
+                      // If user just typed "/ah" and has a non-default sort mode active, open the clean sorted AH view directly!
+                      if (parts.length == 1) {
+                          AhSortMode mode = ahSortModes.getOrDefault(p.getUniqueId(), AhSortMode.DEFAULT);
+                          if (mode != AhSortMode.DEFAULT) {
+                              event.setCancelled(true);
+                              openSortedAhView(p, 0, mode);
+                          }
                       }
                       return;
                   }
@@ -1326,8 +1680,7 @@ jobs:
 
               private void openWorthListGui(Player player, int page) {
                   List<WorthEntry> items = new ArrayList<>();
-                  for (Material m : Material.values()) {
-                      if (!m.isItem() || m.isAir()) continue;
+                  for (Material m : alphabeticalItems) {
                       long price = getLiveMarketUnitWorth(m);
                       if (price > 0L) {
                           items.add(new WorthEntry(m, price));
@@ -1351,21 +1704,24 @@ jobs:
                   int end = Math.min(start + perPage, items.size());
                   for (int i = start; i < end; i++) {
                       WorthEntry entry = items.get(i);
-                      int salesCount = getActiveAnnualSales(entry.material()).size();
                       ItemStack icon = new ItemStack(entry.material());
                       ItemMeta meta = icon.getItemMeta();
                       meta.displayName(Component.text(formatMat(entry.material()), NamedTextColor.YELLOW, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
-                      meta.lore(List.of(
-                              Component.text("Live /worth: ", NamedTextColor.GRAY)
-                                      .append(Component.text(formatMoney(entry.price()), NamedTextColor.GREEN, TextDecoration.BOLD))
-                                      .decoration(TextDecoration.ITALIC, false),
-                              Component.text("Stack (64): ", NamedTextColor.GRAY)
-                                      .append(Component.text(formatMoney(entry.price() * 64L), NamedTextColor.GREEN))
-                                      .decoration(TextDecoration.ITALIC, false),
-                              Component.text("Annual Sales Logged: ", NamedTextColor.GRAY)
-                                      .append(Component.text(String.valueOf(salesCount), NamedTextColor.AQUA))
-                                      .decoration(TextDecoration.ITALIC, false)
-                      ));
+
+                      List<Component> lore = new ArrayList<>();
+                      lore.add(Component.text("Live /worth: ", NamedTextColor.GRAY)
+                              .append(Component.text(formatMoney(entry.price()), NamedTextColor.GREEN, TextDecoration.BOLD))
+                              .decoration(TextDecoration.ITALIC, false));
+                      lore.add(Component.text("Stack (64): ", NamedTextColor.GRAY)
+                              .append(Component.text(formatMoney(entry.price() * 64L), NamedTextColor.GREEN))
+                              .decoration(TextDecoration.ITALIC, false));
+                      if (isRareDynamicItem(entry.material())) {
+                          int salesCount = getActiveAnnualSales(entry.material()).size();
+                          lore.add(Component.text("Rare Market Item (" + salesCount + " sales)", NamedTextColor.LIGHT_PURPLE).decoration(TextDecoration.ITALIC, false));
+                      } else {
+                          lore.add(Component.text("Static Base Price (Protected)", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false));
+                      }
+                      meta.lore(lore);
                       meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
                       icon.setItemMeta(meta);
                       inv.setItem(i - start, icon);
@@ -1410,10 +1766,46 @@ jobs:
 
               private void handleMarketCommand(Player p, String[] parts) {
                   if (parts.length < 2) {
-                      p.sendMessage(Component.text("[Market] Usage: /market <item> | /market log <item> | /market tax [0-50] | /market setprice <item> <price> | /market resetprice <item> | /market resetall", NamedTextColor.YELLOW));
+                      p.sendMessage(Component.text("[Market] Usage: /market <item> | /market log <item> | /market rare <add|remove|list> [item] | /market tax [0-50] | /market setprice <item> <price> | /market resetall", NamedTextColor.YELLOW));
                       return;
                   }
                   String sub = parts[1].toLowerCase(Locale.ROOT);
+
+                  if (sub.equals("rare")) {
+                      if (parts.length < 3 || parts[2].equalsIgnoreCase("list")) {
+                          List<String> names = new ArrayList<>();
+                          for (Material m : rareMarketItems) names.add(formatMat(m));
+                          Collections.sort(names);
+                          p.sendMessage(Component.text("✦ Rare Dynamic Market Items (" + names.size() + "):", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD));
+                          p.sendMessage(Component.text(String.join(", ", names), NamedTextColor.GRAY));
+                          return;
+                      }
+                      if (!p.isOp() && !p.hasPermission("strudsmp.admin")) {
+                          p.sendMessage(Component.text("No permission.", NamedTextColor.RED));
+                          return;
+                      }
+                      if (parts.length < 4) {
+                          p.sendMessage(Component.text("[Market] Usage: /market rare <add|remove> <item>", NamedTextColor.RED));
+                          return;
+                      }
+                      Material mat = matchMaterialSmart(parts[3]);
+                      if (mat == null) {
+                          p.sendMessage(Component.text("[Market] Unknown item: " + parts[3], NamedTextColor.RED));
+                          return;
+                      }
+                      if (parts[2].equalsIgnoreCase("add")) {
+                          rareMarketItems.add(mat);
+                          saveAdminSettings();
+                          p.sendMessage(Component.text("[Market] Added " + formatMat(mat) + " to the Rare Dynamic Market whitelist.", NamedTextColor.GREEN));
+                      } else if (parts[2].equalsIgnoreCase("remove")) {
+                          rareMarketItems.remove(mat);
+                          annualSalesLog.remove(mat);
+                          saveAdminSettings();
+                          saveSalesLog();
+                          p.sendMessage(Component.text("[Market] Removed " + formatMat(mat) + " from Rare whitelist — now locked at static base floor.", NamedTextColor.YELLOW));
+                      }
+                      return;
+                  }
 
                   if (sub.equals("log") && parts.length >= 3) {
                       Material mat = matchMaterialSmart(parts[2]);
@@ -1422,7 +1814,7 @@ jobs:
                           return;
                       }
                       List<SaleRecord> active = getActiveAnnualSales(mat);
-                      p.sendMessage(Component.text("✦ Annual Sales Log: " + formatMat(mat) + " (" + active.size() + " sales in past 365d)", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD));
+                      p.sendMessage(Component.text("✦ Annual Sales Log: " + formatMat(mat) + " (" + active.size() + " sales, " + countUniqueBuyers(active) + " unique buyers)", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD));
                       if (active.isEmpty()) {
                           p.sendMessage(Component.text("  No completed sales logged yet.", NamedTextColor.GRAY));
                           return;
@@ -1470,7 +1862,7 @@ jobs:
                       sanitizeEconomyMultipliers();
                       saveAdminSettings();
                       saveSalesLog();
-                      p.sendMessage(Component.text("[Market] Reset all annual sales logs and overrides back to base prices.", NamedTextColor.GREEN));
+                      p.sendMessage(Component.text("[Market] Reset all annual sales logs and overrides back to static base prices.", NamedTextColor.GREEN));
                       return;
                   }
 
@@ -1522,17 +1914,23 @@ jobs:
                       return;
                   }
                   long floor = (long) Math.floor(getBaseMaterialPrice(mat));
-                  int salesCount = getActiveAnnualSales(mat).size();
-                  double weightPct = Math.min(100.0, (salesCount * 100.0) / FULL_CONFIDENCE_SALES);
-                  long salesMed = (long) Math.floor(getAnnualSalesMedian(mat));
+                  boolean rare = isRareDynamicItem(mat);
+                  List<SaleRecord> active = getActiveAnnualSales(mat);
+                  int salesCount = active.size();
+                  int uniqueBuyers = countUniqueBuyers(active);
+                  double weightPct = (rare && uniqueBuyers >= MIN_UNIQUE_BUYERS) ? Math.min(100.0, (salesCount * 100.0) / FULL_CONFIDENCE_SALES) : 0.0;
+                  long salesMed = (long) Math.floor(getTrimmedSalesMedian(active));
                   long liveWorth = getLiveMarketUnitWorth(mat);
-                  List<BuyOrder> active = getHighestOrdersForMaterial(mat, null);
-                  long topOrder = active.isEmpty() ? 0L : active.get(0).pricePerItem;
+                  List<BuyOrder> activeOrders = getHighestOrdersForMaterial(mat, null);
+                  long topOrder = activeOrders.isEmpty() ? 0L : activeOrders.get(0).pricePerItem;
 
                   p.sendMessage(Component.text("✦ Market Info: " + formatMat(mat), NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD));
+                  p.sendMessage(Component.text("  • Type: ", NamedTextColor.GRAY).append(Component.text(rare ? "Rare Dynamic Item" : "Common/Farmable (Locked to Floor)", rare ? NamedTextColor.LIGHT_PURPLE : NamedTextColor.WHITE)));
                   p.sendMessage(Component.text("  • Static Base Floor: ", NamedTextColor.GRAY).append(Component.text(formatMoney(floor), NamedTextColor.WHITE)));
-                  p.sendMessage(Component.text("  • Annual Logged Sales: ", NamedTextColor.GRAY).append(Component.text(salesCount + " / " + FULL_CONFIDENCE_SALES + " (" + trim(weightPct) + "% weight)", NamedTextColor.AQUA)));
-                  p.sendMessage(Component.text("  • Annual Sold Median: ", NamedTextColor.GRAY).append(Component.text(salesMed > 0 ? formatMoney(salesMed) : "No sales yet", NamedTextColor.AQUA)));
+                  if (rare) {
+                      p.sendMessage(Component.text("  • Verified Sales: ", NamedTextColor.GRAY).append(Component.text(salesCount + " / " + FULL_CONFIDENCE_SALES + " (" + uniqueBuyers + "/" + MIN_UNIQUE_BUYERS + " unique buyers • " + trim(weightPct) + "% weight)", NamedTextColor.AQUA)));
+                      p.sendMessage(Component.text("  • Trimmed Sold Median: ", NamedTextColor.GRAY).append(Component.text(salesMed > 0 ? formatMoney(salesMed) : "No sales yet", NamedTextColor.AQUA)));
+                  }
                   p.sendMessage(Component.text("  • Live /worth: ", NamedTextColor.GRAY).append(Component.text(formatMoney(liveWorth), NamedTextColor.GREEN, TextDecoration.BOLD)));
                   p.sendMessage(Component.text("  • Highest /orders Bid: ", NamedTextColor.GRAY).append(Component.text(topOrder > 0 ? formatMoney(topOrder) : "No active orders", NamedTextColor.YELLOW)));
               }
@@ -1718,7 +2116,6 @@ jobs:
                   ItemStack working = stack.clone();
                   long unitWorth = getUnitItemWorth(working);
 
-                  // 1. Fulfill highest-paying active /orders first if order price >= live /worth
                   List<BuyOrder> matching = getHighestOrdersForMaterial(mat, seller.getUniqueId());
                   for (BuyOrder order : matching) {
                       if (working.getAmount() <= 0) break;
@@ -1738,7 +2135,7 @@ jobs:
                       totals.orderItems += take;
                       totals.ordersModified = true;
 
-                      recordCompletedSale(mat, take, grossPay);
+                      recordCompletedSale(mat, take, grossPay, order.buyer, seller.getUniqueId());
                       working.setAmount(working.getAmount() - take);
 
                       Player buyerOnline = Bukkit.getPlayer(order.buyer);
@@ -1750,7 +2147,6 @@ jobs:
 
                   if (working.getAmount() <= 0) return null;
 
-                  // 2. Otherwise delete item and spawn money at live /worth (never below static floor)
                   if (unitWorth > 0L) {
                       long pay = unitWorth * working.getAmount();
                       totals.floorPayout += pay;
@@ -2201,7 +2597,7 @@ jobs:
                   long grossPayout = (long) deliveredCount * order.pricePerItem;
                   long netPayout = applyTax(grossPayout);
                   depositMoney(deliverer.getUniqueId(), netPayout);
-                  recordCompletedSale(order.material, deliveredCount, grossPayout);
+                  recordCompletedSale(order.material, deliveredCount, grossPayout, order.buyer, deliverer.getUniqueId());
                   saveOrders();
                   if (taxPercent > 0.0) saveAdminSettings();
 
@@ -2322,6 +2718,7 @@ jobs:
                       for (String key : sec.getKeys(false)) {
                           try {
                               Material mat = Material.valueOf(key);
+                              if (!isRareDynamicItem(mat)) continue;
                               List<String> rawEntries = sec.getStringList(key);
                               List<SaleRecord> parsed = new ArrayList<>();
                               for (String entry : rawEntries) {
@@ -2330,8 +2727,10 @@ jobs:
                                   long ts = Long.parseLong(parts[0]);
                                   double unitP = Double.parseDouble(parts[1]);
                                   int qty = Integer.parseInt(parts[2]);
+                                  String bId = parts.length >= 4 ? parts[3] : ("legacy_" + ts);
+                                  String sId = parts.length >= 5 ? parts[4] : "unknown";
                                   if (ts >= cutoff && unitP > 0.0 && qty > 0) {
-                                      parsed.add(new SaleRecord(ts, unitP, qty));
+                                      parsed.add(new SaleRecord(ts, unitP, qty, bId, sId));
                                   }
                               }
                               if (!parsed.isEmpty()) {
@@ -2346,12 +2745,13 @@ jobs:
                   salesLogConfig = new YamlConfiguration();
                   long now = System.currentTimeMillis();
                   for (Map.Entry<Material, List<SaleRecord>> e : annualSalesLog.entrySet()) {
+                      if (!isRareDynamicItem(e.getKey())) continue;
                       List<SaleRecord> list = e.getValue();
                       pruneExpiredSales(list, now);
                       if (list.isEmpty()) continue;
                       List<String> encoded = new ArrayList<>(list.size());
                       for (SaleRecord rec : list) {
-                          encoded.add(rec.timestampMs() + ":" + rec.unitPrice() + ":" + rec.quantity());
+                          encoded.add(rec.timestampMs() + ":" + rec.unitPrice() + ":" + rec.quantity() + ":" + rec.buyerId() + ":" + rec.sellerId());
                       }
                       salesLogConfig.set("sales." + e.getKey().name(), encoded);
                   }
@@ -2403,6 +2803,15 @@ jobs:
                   taxPercent = settingsConfig.getDouble("taxPercent", 0.0);
                   totalTaxSunk = settingsConfig.getLong("totalTaxSunk", 0L);
 
+                  List<String> savedRare = settingsConfig.getStringList("rareItems");
+                  if (!savedRare.isEmpty()) {
+                      rareMarketItems.clear();
+                      for (String name : savedRare) {
+                          Material m = Material.matchMaterial(name);
+                          if (m != null && m.isItem() && !m.isAir()) rareMarketItems.add(m);
+                      }
+                  }
+
                   ConfigurationSection sec = settingsConfig.getConfigurationSection("overrides");
                   if (sec != null) {
                       for (String key : sec.getKeys(false)) {
@@ -2422,6 +2831,10 @@ jobs:
                   settingsConfig = new YamlConfiguration();
                   settingsConfig.set("taxPercent", taxPercent);
                   settingsConfig.set("totalTaxSunk", totalTaxSunk);
+                  List<String> rareNames = new ArrayList<>();
+                  for (Material m : rareMarketItems) rareNames.add(m.name());
+                  Collections.sort(rareNames);
+                  settingsConfig.set("rareItems", rareNames);
                   for (Map.Entry<Material, Double> e : manualBaseOverrides.entrySet()) {
                       settingsConfig.set("overrides." + e.getKey().name(), e.getValue());
                   }
