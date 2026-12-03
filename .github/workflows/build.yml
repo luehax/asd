@@ -14,7 +14,7 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Rebrand Configs & Inject Supply-Demand Economy Loop
+      - name: Rebrand Configs & Inject Unified Quick-Shop, AH, Orders & Market Engine
         working-directory: DonutEconomy
         run: |
           find . -type f \( -name "*.yml" -o -name "*.gradle" -o -name "*.kts" -o -name "*.java" \) -exec sed -i 's/DonutEconomy/StrudEconomy/g; s/donuteconomy/strudeconomy/g' {} +
@@ -52,6 +52,7 @@ jobs:
           import org.bukkit.event.EventHandler;
           import org.bukkit.event.EventPriority;
           import org.bukkit.event.Listener;
+          import org.bukkit.event.inventory.ClickType;
           import org.bukkit.event.inventory.InventoryClickEvent;
           import org.bukkit.event.inventory.InventoryCloseEvent;
           import org.bukkit.event.inventory.InventoryDragEvent;
@@ -84,9 +85,22 @@ jobs:
               private final File settingsFile;
               private YamlConfiguration settingsConfig;
 
-              // Manual admin price overrides & economy sink tax (NO automatic percentage inflation!)
+              private final File marketDataFile;
+              private YamlConfiguration marketDataConfig;
+
+              private final File quickShopFile;
+              private YamlConfiguration quickShopConfig;
+
+              // Static floor overrides, rolling completed sales history, and personal /shop quick-buy slots
               private final Map<Material, Double> manualBaseOverrides = new EnumMap<>(Material.class);
               private final Map<Material, Double> staticFloorCache = new EnumMap<>(Material.class);
+              private final Map<Material, List<Double>> recentSales = new EnumMap<>(Material.class);
+              private final Map<UUID, Map<Integer, Material>> playerQuickShops = new HashMap<>();
+
+              private static final int MAX_SALES_HISTORY = 20;
+              private static final int MIN_BULK_AH_LISTINGS = 3;
+              private static final double WORTH_MARKET_RATIO = 0.93;
+
               private double taxPercent = 0.0;
               private long totalTaxSunk = 0L;
 
@@ -97,6 +111,12 @@ jobs:
               private final Map<String, BuyOrder> orders = new LinkedHashMap<>();
               private final Map<UUID, ViewState> viewStates = new HashMap<>();
               private final Map<UUID, AhSortMode> ahSortModes = new HashMap<>();
+              private final Map<UUID, PendingAhBuy> pendingAhBuys = new HashMap<>();
+
+              private record PendingAhBuy(Material material, int clickedAmount, long loreTotalPrice, int invCountBefore, long timestampMs) {}
+              private record WorthEntry(Material material, long price) {}
+              private record AhListingRef(Object entryObj, Collection<?> backingCollection, Map<?, ?> backingMap, Object mapKey,
+                                          ItemStack item, long totalPrice, double unitPrice, UUID sellerUuid) {}
 
               private enum FilterMode {
                   MOST_PER_ITEM("Most Per Item"),
@@ -181,26 +201,67 @@ jobs:
                   public Inventory getInventory() { return inv; }
               }
 
-              private record WorthEntry(Material material, long price) {}
+              private static class QuickShopHolder implements InventoryHolder {
+                  Inventory inv;
 
-              private record AhListingRef(Object entryObj, Collection<?> backingCollection, Map<?, ?> backingMap, Object mapKey,
-                                          ItemStack item, long totalPrice, double unitPrice, UUID sellerUuid) {}
+                  @Override
+                  public Inventory getInventory() { return inv; }
+              }
 
               public StrudOrdersAndAhRevamp(Plugin plugin) {
                   this.plugin = plugin;
                   this.ordersFile = new File(plugin.getDataFolder(), "revamped_orders.yml");
                   this.settingsFile = new File(plugin.getDataFolder(), "market_settings.yml");
+                  this.marketDataFile = new File(plugin.getDataFolder(), "market_data.yml");
+                  this.quickShopFile = new File(plugin.getDataFolder(), "quick_shop.yml");
                   this.orderIdKey = new NamespacedKey(plugin, "revamped_order_id");
                   this.actionKey = new NamespacedKey(plugin, "revamped_order_action");
                   this.sinExpiresKey = new NamespacedKey("strudssinshop", "sin_expires_at");
+
                   loadOrders();
                   sanitizeEconomyMultipliers();
                   loadAdminSettings();
+                  loadMarketData();
+                  loadQuickShops();
 
                   Bukkit.getScheduler().runTaskTimer(plugin, this::tickAuctionHouseTimers, 20L, 20L);
               }
 
-              // ==================== STATIC BASE PRICE + ENCHANT & TRIM BONUSES ====================
+              // ==================== MARKET VALUATION ENGINE (ANTI-MANIPULATION) ====================
+
+              private void recordCompletedSale(Material mat, int qty, long totalPaid) {
+                  if (mat == null || mat.isAir() || totalPaid <= 0L) return;
+                  double unitPrice = (double) totalPaid / Math.max(1, qty);
+                  if (unitPrice <= 0.0) return;
+
+                  List<Double> history = recentSales.computeIfAbsent(mat, k -> new ArrayList<>());
+                  history.add(unitPrice);
+                  while (history.size() > MAX_SALES_HISTORY) {
+                      history.remove(0);
+                  }
+                  saveMarketData();
+              }
+
+              private double getSalesMedian(Material mat) {
+                  List<Double> history = recentSales.get(mat);
+                  if (history == null || history.isEmpty()) return 0.0;
+                  List<Double> sorted = new ArrayList<>(history);
+                  Collections.sort(sorted);
+                  int n = sorted.size();
+                  if (n % 2 == 1) {
+                      return sorted.get(n / 2);
+                  }
+                  return (sorted.get(n / 2 - 1) + sorted.get(n / 2)) / 2.0;
+              }
+
+              // Returns 25th percentile (cheapest cluster) when 3+ active AH listings exist, ignoring overpriced troll listings
+              private double getActiveAhClusterPrice(Material mat) {
+                  List<AhListingRef> listings = collectAhListingsForMaterial(mat, System.currentTimeMillis());
+                  if (listings.size() < MIN_BULK_AH_LISTINGS) return 0.0;
+                  listings.sort(Comparator.comparingDouble(AhListingRef::unitPrice));
+                  int idx = Math.max(0, (int) Math.floor((listings.size() - 1) * 0.25));
+                  return listings.get(idx).unitPrice();
+              }
 
               private double getBaseMaterialPrice(Material mat) {
                   if (mat == null || mat.isAir()) return 0.0;
@@ -209,13 +270,33 @@ jobs:
                   return staticFloorCache.computeIfAbsent(mat, this::readBaseEconomySellPrice);
               }
 
-              // Static server base price for a single unit of this exact ItemStack (base + enchants + armor trims)
-              private long getUnitBaseWorth(ItemStack stack) {
+              // Live market /worth for a material: ~93% of verified market price (sales median & bulk AH cheapest cluster), never below static floor
+              private long getLiveMarketUnitWorth(Material mat) {
+                  if (mat == null || mat.isAir()) return 0L;
+                  double floor = getBaseMaterialPrice(mat);
+                  double salesMed = getSalesMedian(mat);
+                  double ahCluster = getActiveAhClusterPrice(mat);
+
+                  double marketRef = 0.0;
+                  if (salesMed > 0.0 && ahCluster > 0.0) {
+                      // Cap at AH cheapest cluster so /worth never exceeds what players can buy on /ah
+                      marketRef = Math.min(ahCluster, (salesMed * 0.5) + (ahCluster * 0.5));
+                  } else if (ahCluster > 0.0) {
+                      marketRef = ahCluster;
+                  } else if (salesMed > 0.0) {
+                      marketRef = salesMed;
+                  }
+
+                  double worth = marketRef > 0.0 ? Math.max(floor, marketRef * WORTH_MARKET_RATIO) : floor;
+                  return (long) Math.floor(Math.max(0.0, worth));
+              }
+
+              // Live /worth for a specific ItemStack (live market worth + enchant/trim bonuses)
+              private long getUnitItemWorth(ItemStack stack) {
                   if (stack == null || stack.getType().isAir()) return 0L;
                   Material mat = stack.getType();
-                  double baseMat = getBaseMaterialPrice(mat);
+                  long marketUnit = getLiveMarketUnitWorth(mat);
 
-                  // Check if StrudEconomy's own sellValue already includes enchant/trim bonuses
                   double rawItemTotal = readRawEconomyItemSellValue(stack);
                   double rawUnit = rawItemTotal / Math.max(1, stack.getAmount());
                   double rawPlain = readBaseEconomySellPrice(mat);
@@ -237,9 +318,8 @@ jobs:
                       }
                   }
 
-                  double total = baseMat + bonus;
-                  if (baseMat <= 0.0 && bonus <= 0.0) return 0L;
-                  return (long) Math.floor(total);
+                  if (marketUnit <= 0L && bonus <= 0.0) return 0L;
+                  return marketUnit + (long) Math.floor(bonus);
               }
 
               private double readBaseEconomySellPrice(Material mat) {
@@ -321,6 +401,273 @@ jobs:
                   return Math.max(0L, grossAmount - tax);
               }
 
+              // ==================== PERSONAL /SHOP (QUICK-BUY CHEST CONNECTED TO /AH) ====================
+
+              public void openQuickShop(Player player) {
+                  QuickShopHolder holder = new QuickShopHolder();
+                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Quick Shop (/ah)", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
+                  holder.inv = inv;
+
+                  Map<Integer, Material> slots = playerQuickShops.computeIfAbsent(player.getUniqueId(), k -> new HashMap<>());
+                  long now = System.currentTimeMillis();
+                  List<AhListingRef> allAh = collectAllAhListings(now);
+
+                  Map<Material, List<AhListingRef>> byMat = new EnumMap<>(Material.class);
+                  for (AhListingRef ref : allAh) {
+                      if (ref.sellerUuid() != null && ref.sellerUuid().equals(player.getUniqueId())) continue;
+                      byMat.computeIfAbsent(ref.item().getType(), k -> new ArrayList<>()).add(ref);
+                  }
+                  for (List<AhListingRef> list : byMat.values()) {
+                      list.sort(Comparator.comparingDouble(AhListingRef::unitPrice));
+                  }
+
+                  for (int i = 0; i < 45; i++) {
+                      Material mat = slots.get(i);
+                      if (mat == null) {
+                          ItemStack emptySlot = new ItemStack(Material.LIGHT_GRAY_STAINED_GLASS_PANE);
+                          ItemMeta em = emptySlot.getItemMeta();
+                          em.displayName(Component.text("+ Add Item", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                          em.lore(List.of(
+                                  Component.text("Click to search & pin an item here", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                                  Component.text("Quick-buys the cheapest listing from /ah", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false)
+                          ));
+                          em.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
+                          emptySlot.setItemMeta(em);
+                          inv.setItem(i, emptySlot);
+                          continue;
+                      }
+
+                      List<AhListingRef> available = byMat.getOrDefault(mat, Collections.emptyList());
+                      long liveWorth = getLiveMarketUnitWorth(mat);
+                      ItemStack icon = new ItemStack(mat);
+                      ItemMeta meta = icon.getItemMeta();
+                      meta.displayName(Component.text(formatMat(mat), NamedTextColor.YELLOW, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+
+                      List<Component> lore = new ArrayList<>();
+                      if (available.isEmpty()) {
+                          lore.add(Component.text("Cheapest /ah: ", NamedTextColor.GRAY)
+                                  .append(Component.text("Out of Stock", NamedTextColor.RED, TextDecoration.BOLD))
+                                  .decoration(TextDecoration.ITALIC, false));
+                          lore.add(Component.text("Active Listings: ", NamedTextColor.GRAY)
+                                  .append(Component.text("0", NamedTextColor.RED))
+                                  .decoration(TextDecoration.ITALIC, false));
+                      } else {
+                          AhListingRef cheapest = available.get(0);
+                          String qtyLabel = cheapest.item().getAmount() > 1 ? (" (x" + cheapest.item().getAmount() + ")") : "";
+                          lore.add(Component.text("Cheapest /ah: ", NamedTextColor.GRAY)
+                                  .append(Component.text(formatMoney(cheapest.totalPrice()) + qtyLabel, NamedTextColor.GREEN, TextDecoration.BOLD))
+                                  .decoration(TextDecoration.ITALIC, false));
+                          lore.add(Component.text("Active Listings: ", NamedTextColor.GRAY)
+                                  .append(Component.text(String.valueOf(available.size()), NamedTextColor.AQUA))
+                                  .decoration(TextDecoration.ITALIC, false));
+                      }
+                      lore.add(Component.text("Live /worth: ", NamedTextColor.GRAY)
+                              .append(Component.text(liveWorth > 0 ? formatMoney(liveWorth) + " each" : "No sales yet", NamedTextColor.GOLD))
+                              .decoration(TextDecoration.ITALIC, false));
+                      lore.add(Component.empty());
+                      lore.add(Component.text("Left-Click: Quick-Buy cheapest from /ah", NamedTextColor.GREEN).decoration(TextDecoration.ITALIC, false));
+                      lore.add(Component.text("Right-Click: Remove from Quick Shop", NamedTextColor.RED).decoration(TextDecoration.ITALIC, false));
+
+                      meta.lore(lore);
+                      meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
+                      icon.setItemMeta(meta);
+                      inv.setItem(i, icon);
+                  }
+
+                  ItemStack filler = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
+                  for (int i = 45; i < 54; i++) inv.setItem(i, filler);
+
+                  inv.setItem(48, menuBtn(Material.BOOK, "Refresh Prices", List.of("Reload live /ah stock & prices"), "QSHOP_REFRESH"));
+                  inv.setItem(49, menuBtn(Material.CHEST, "Open Auction House", List.of("Browse all /ah listings"), "QSHOP_OPEN_AH"));
+                  inv.setItem(50, menuBtn(Material.EMERALD, "Open /orders", List.of("Place or fill bulk buy orders"), "QSHOP_OPEN_ORDERS"));
+
+                  player.openInventory(inv);
+              }
+
+              public void openQuickShopAddDialog(Player player, int slot) {
+                  ItemStack hand = player.getInventory().getItemInMainHand();
+                  String defaultText = (!hand.getType().isAir()) ? hand.getType().name() : "";
+
+                  ActionButton addBtn = ActionButton.create(
+                          Component.text("Add to Shop", NamedTextColor.GREEN),
+                          null,
+                          150,
+                          DialogAction.customClick((response, audience) -> {
+                              if (audience instanceof Player p) {
+                                  String q = response.getText("qshop_item");
+                                  Material matched = matchMaterialSmart(q);
+                                  if (matched == null) {
+                                      p.sendMessage(Component.text("[Shop] Could not find an item matching '" + (q == null ? "" : q) + "'. Try e.g. elytra, gilded_blackstone, totem.", NamedTextColor.RED));
+                                      Bukkit.getScheduler().runTask(plugin, () -> openQuickShop(p));
+                                      return;
+                                  }
+                                  playerQuickShops.computeIfAbsent(p.getUniqueId(), k -> new HashMap<>()).put(slot, matched);
+                                  saveQuickShops();
+                                  p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.4f);
+                                  p.sendMessage(Component.text("[Shop] Added " + formatMat(matched) + " to your Quick Shop!", NamedTextColor.GREEN));
+                                  Bukkit.getScheduler().runTask(plugin, () -> openQuickShop(p));
+                              }
+                          }, ClickCallback.Options.builder().uses(1).build())
+                  );
+
+                  ActionButton cancelBtn = ActionButton.create(
+                          Component.text("Cancel", NamedTextColor.RED),
+                          null,
+                          130,
+                          DialogAction.customClick((r, a) -> {
+                              if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openQuickShop(p));
+                          }, ClickCallback.Options.builder().uses(1).build())
+                  );
+
+                  Dialog dialog = Dialog.create(b -> b.empty()
+                          .base(DialogBase.builder(Component.text("Add Item to Quick Shop", NamedTextColor.WHITE))
+                                  .body(List.of(DialogBody.plainMessage(Component.text("Search any item (e.g. elytra, totem, diamond, gilded_blackstone):", NamedTextColor.GRAY))))
+                                  .inputs(List.of(DialogInput.text("qshop_item", Component.text("Item Name")).initial(defaultText).build()))
+                                  .build())
+                          .type(DialogType.confirmation(addBtn, cancelBtn))
+                  );
+                  player.showDialog(dialog);
+              }
+
+              private Material matchMaterialSmart(String raw) {
+                  if (raw == null || raw.isBlank()) return null;
+                  String norm = raw.trim().replace(" ", "_").toUpperCase(Locale.ROOT);
+                  Material exact = Material.matchMaterial(norm);
+                  if (exact != null && exact.isItem() && !exact.isAir()) return exact;
+
+                  Material bestStarts = null;
+                  Material bestContains = null;
+                  for (Material m : Material.values()) {
+                      if (!m.isItem() || m.isAir()) continue;
+                      String name = m.name();
+                      if (name.startsWith(norm)) {
+                          if (bestStarts == null || name.length() < bestStarts.name().length()) bestStarts = m;
+                      } else if (name.contains(norm)) {
+                          if (bestContains == null || name.length() < bestContains.name().length()) bestContains = m;
+                      }
+                  }
+                  return bestStarts != null ? bestStarts : bestContains;
+              }
+
+              @EventHandler
+              public void onQuickShopDrag(InventoryDragEvent event) {
+                  if (event.getInventory().getHolder() instanceof QuickShopHolder) {
+                      event.setCancelled(true);
+                  }
+              }
+
+              @EventHandler
+              public void onQuickShopClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player player)) return;
+                  if (!(event.getInventory().getHolder() instanceof QuickShopHolder)) return;
+
+                  event.setCancelled(true);
+                  if (event.getClickedInventory() != event.getInventory()) return;
+
+                  int slot = event.getRawSlot();
+                  ItemStack clicked = event.getCurrentItem();
+                  if (clicked == null || clicked.getType().isAir()) return;
+
+                  if (slot >= 45) {
+                      if (!clicked.hasItemMeta()) return;
+                      String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
+                      if (act == null) return;
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      switch (act) {
+                          case "QSHOP_REFRESH" -> openQuickShop(player);
+                          case "QSHOP_OPEN_AH" -> {
+                              player.closeInventory();
+                              Bukkit.getScheduler().runTask(plugin, () -> player.performCommand("ah"));
+                          }
+                          case "QSHOP_OPEN_ORDERS" -> openOrdersMain(player);
+                      }
+                      return;
+                  }
+
+                  Map<Integer, Material> slots = playerQuickShops.computeIfAbsent(player.getUniqueId(), k -> new HashMap<>());
+                  Material pinned = slots.get(slot);
+
+                  if (pinned == null) {
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      player.closeInventory();
+                      openQuickShopAddDialog(player, slot);
+                      return;
+                  }
+
+                  if (event.getClick() == ClickType.RIGHT || event.getClick() == ClickType.SHIFT_RIGHT) {
+                      slots.remove(slot);
+                      saveQuickShops();
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 0.9f);
+                      player.sendMessage(Component.text("[Shop] Removed " + formatMat(pinned) + " from your Quick Shop.", NamedTextColor.YELLOW));
+                      openQuickShop(player);
+                      return;
+                  }
+
+                  // Left-Click: Quick-Buy cheapest active listing from /ah
+                  List<AhListingRef> listings = collectAhListingsForMaterial(pinned, System.currentTimeMillis());
+                  listings.removeIf(r -> r.sellerUuid() != null && r.sellerUuid().equals(player.getUniqueId()));
+                  if (listings.isEmpty()) {
+                      player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                      player.sendMessage(Component.text("[Shop] No active /ah listings for " + formatMat(pinned) + " right now! Try placing a /order.", NamedTextColor.RED));
+                      return;
+                  }
+
+                  listings.sort(Comparator.comparingDouble(AhListingRef::unitPrice));
+                  AhListingRef cheapest = listings.get(0);
+                  if (executeDirectAhPurchase(player, cheapest, "[Shop] ")) {
+                      openQuickShop(player);
+                  }
+              }
+
+              private boolean executeDirectAhPurchase(Player buyer, AhListingRef ref, String prefix) {
+                  long buyerBal = getBalance(buyer.getUniqueId());
+                  if (buyerBal < ref.totalPrice()) {
+                      buyer.playSound(buyer.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                      buyer.sendMessage(Component.text(prefix + "You need " + formatMoney(ref.totalPrice()) + " to buy this!", NamedTextColor.RED));
+                      return false;
+                  }
+                  if (!removeAhListing(ref)) {
+                      buyer.sendMessage(Component.text(prefix + "That listing was just bought by someone else!", NamedTextColor.RED));
+                      return false;
+                  }
+                  if (!withdrawMoney(buyer.getUniqueId(), ref.totalPrice())) {
+                      return false;
+                  }
+
+                  long sellerNet = applyTax(ref.totalPrice());
+                  if (ref.sellerUuid() != null) {
+                      depositMoney(ref.sellerUuid(), sellerNet);
+                  }
+                  if (taxPercent > 0.0) saveAdminSettings();
+
+                  ItemStack boughtItem = ref.item().clone();
+                  int qty = boughtItem.getAmount();
+                  Material mat = boughtItem.getType();
+                  recordCompletedSale(mat, qty, ref.totalPrice());
+
+                  Map<Integer, ItemStack> left = buyer.getInventory().addItem(boughtItem);
+                  for (ItemStack rem : left.values()) {
+                      buyer.getWorld().dropItemNaturally(buyer.getLocation(), rem);
+                  }
+
+                  buyer.playSound(buyer.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.45f);
+                  buyer.sendMessage(Component.text(prefix, NamedTextColor.AQUA)
+                          .append(Component.text("Bought " + qty + "x " + formatMat(mat) + " from /ah for ", NamedTextColor.GREEN))
+                          .append(Component.text(formatMoney(ref.totalPrice()), NamedTextColor.GOLD, TextDecoration.BOLD))
+                          .append(Component.text("!", NamedTextColor.GREEN)));
+
+                  if (ref.sellerUuid() != null) {
+                      Player sellerOnline = Bukkit.getPlayer(ref.sellerUuid());
+                      if (sellerOnline != null && sellerOnline.isOnline()) {
+                          sellerOnline.sendMessage(Component.text("[AH] ", NamedTextColor.AQUA)
+                                  .append(Component.text(buyer.getName() + " bought your " + qty + "x " + formatMat(mat) + " for ", NamedTextColor.GREEN))
+                                  .append(Component.text(formatMoney(sellerNet), NamedTextColor.GOLD, TextDecoration.BOLD))
+                                  .append(Component.text("!", NamedTextColor.GREEN)));
+                      }
+                  }
+                  return true;
+              }
+
               // ==================== IN-HAND WORTH ACTION BAR SYNC ====================
 
               @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -344,7 +691,7 @@ jobs:
 
               private void sendLiveHandWorth(Player player, ItemStack item) {
                   if (item == null || item.getType().isAir()) return;
-                  long unitPrice = getUnitBaseWorth(item);
+                  long unitPrice = getUnitItemWorth(item);
                   if (unitPrice <= 0L) return;
 
                   Component msg = Component.text(formatMat(item.getType()) + " - ", NamedTextColor.YELLOW)
@@ -357,10 +704,9 @@ jobs:
                   player.sendActionBar(msg);
               }
 
-              // ==================== AUCTION HOUSE: AUTO-MATCH /ORDERS ON LIST, CHEAPEST BUY, FILTER ====================
+              // ==================== AUCTION HOUSE: AUTO-MATCH /ORDERS, CHEAPEST BUY, SALE TRACKING, FILTER ====================
 
               private boolean handleAhListAutoMatchOrders(Player seller, String[] parts) {
-                  // Matches: /ah sell <price> or /ah list <price>
                   if (parts.length < 3) return false;
                   String sub = parts[1].toLowerCase(Locale.ROOT);
                   if (!sub.equals("sell") && !sub.equals("list") && !sub.equals("add")) return false;
@@ -380,7 +726,6 @@ jobs:
                   double unitListPrice = (double) listTotalPrice / Math.max(1, totalQty);
                   Material mat = hand.getType();
 
-                  // Highest-paying active orders first (ignores durability & armor trims)
                   List<BuyOrder> matching = getHighestOrdersForMaterial(mat, seller.getUniqueId());
                   if (matching.isEmpty()) return false;
 
@@ -390,7 +735,6 @@ jobs:
 
                   for (BuyOrder order : matching) {
                       if (working.getAmount() <= 0) break;
-                      // Only auto-sell to orders paying >= the listing's per-item price
                       if (order.pricePerItem < unitListPrice) break;
 
                       int take = Math.min(working.getAmount(), order.remaining());
@@ -401,8 +745,10 @@ jobs:
                       order.collectedItems.add(piece);
                       order.amountDelivered += take;
 
+                      long pay = (long) take * order.pricePerItem;
                       filledQty += take;
-                      grossPayout += (long) take * order.pricePerItem;
+                      grossPayout += pay;
+                      recordCompletedSale(mat, take, pay);
                       working.setAmount(working.getAmount() - take);
 
                       Player buyerOnline = Bukkit.getPlayer(order.buyer);
@@ -437,13 +783,21 @@ jobs:
                   return true;
               }
 
+              private List<AhListingRef> collectAhListingsForMaterial(Material mat, long now) {
+                  List<AhListingRef> all = collectAllAhListings(now);
+                  List<AhListingRef> filtered = new ArrayList<>();
+                  for (AhListingRef ref : all) {
+                      if (ref.item().getType() == mat) filtered.add(ref);
+                  }
+                  return filtered;
+              }
+
               private List<AhListingRef> collectAllAhListings(long now) {
                   List<AhListingRef> results = new ArrayList<>();
                   try {
                       for (Field f : plugin.getClass().getDeclaredFields()) {
                           f.setAccessible(true);
-                          Object val = f.get(plugin);
-                          inspectPotentialAhContainer(val, now, results, 0);
+                          inspectPotentialAhContainer(f.get(plugin), now, results, 0);
                       }
                   } catch (Exception ignored) {}
                   return results;
@@ -496,11 +850,9 @@ jobs:
                               }
                           } else if (v instanceof Number n) {
                               String fn = f.getName().toLowerCase(Locale.ROOT);
-                              if (fn.contains("price") || fn.contains("cost") || fn.contains("amount")) {
+                              if (fn.contains("price") || fn.contains("cost")) {
                                   long p = n.longValue();
-                                  if (p > 0L && (fn.contains("price") || fn.contains("cost"))) {
-                                      foundPrice = p;
-                                  }
+                                  if (p > 0L) foundPrice = p;
                               }
                           }
                       }
@@ -587,28 +939,69 @@ jobs:
                   inv.setItem(targetSlot, menuBtn(Material.HOPPER, "Filter Price", lore, "AH_FILTER_TOGGLE"));
               }
 
+              private void finalizePendingNormalAhBuy(Player player, long balBefore) {
+                  UUID uuid = player.getUniqueId();
+                  long balAfter = getBalance(uuid);
+                  if (balAfter >= balBefore) return;
+
+                  PendingAhBuy active = pendingAhBuys.remove(uuid);
+                  if (active == null || (System.currentTimeMillis() - active.timestampMs()) > 15_000L) return;
+
+                  long balDelta = balBefore - balAfter;
+                  long verifiedTotal = (active.loreTotalPrice() > 0L && balDelta > active.loreTotalPrice())
+                          ? active.loreTotalPrice()
+                          : balDelta;
+                  int invDelta = countMaterial(player, active.material()) - active.invCountBefore();
+                  int actualQty = (invDelta > 0) ? Math.max(invDelta, active.clickedAmount()) : Math.max(1, active.clickedAmount());
+
+                  recordCompletedSale(active.material(), actualQty, verifiedTotal);
+              }
+
+              private int countMaterial(Player player, Material mat) {
+                  int total = 0;
+                  for (ItemStack is : player.getInventory().getContents()) {
+                      if (is != null && is.getType() == mat) total += is.getAmount();
+                  }
+                  return total;
+              }
+
               @EventHandler(priority = EventPriority.LOWEST)
               public void onAhClickHandler(InventoryClickEvent event) {
                   if (!(event.getWhoClicked() instanceof Player player)) return;
                   if (event.getInventory().getHolder() instanceof OrdersHolder) return;
                   if (event.getInventory().getHolder() instanceof SellHolder) return;
                   if (event.getInventory().getHolder() instanceof WorthListHolder) return;
+                  if (event.getInventory().getHolder() instanceof QuickShopHolder) return;
                   if (event.getClickedInventory() != event.getView().getTopInventory()) return;
 
                   ItemStack clicked = event.getCurrentItem();
                   if (clicked == null || clicked.getType().isAir()) return;
 
                   String title = PlainTextComponentSerializer.plainText().serialize(event.getView().title()).toLowerCase(Locale.ROOT);
-                  if (!title.contains("auction") || title.contains("confirm")) return;
+                  UUID uuid = player.getUniqueId();
 
-                  // 1. Check if player clicked the AH Price Filter Hopper
+                  // Track confirm-screen normal AH buys for market /worth
+                  if (title.contains("confirm")) {
+                      PendingAhBuy existing = pendingAhBuys.get(uuid);
+                      if (existing != null && (System.currentTimeMillis() - existing.timestampMs()) <= 15_000L) {
+                          long balBefore = getBalance(uuid);
+                          Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                              if (player.isOnline()) finalizePendingNormalAhBuy(player, balBefore);
+                          }, 1L);
+                      }
+                      return;
+                  }
+
+                  if (!title.contains("auction")) return;
+
+                  // 1. AH Price Filter Hopper
                   if (clicked.hasItemMeta()) {
                       String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
                       if ("AH_FILTER_TOGGLE".equals(act)) {
                           event.setCancelled(true);
                           player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
-                          AhSortMode next = ahSortModes.getOrDefault(player.getUniqueId(), AhSortMode.DEFAULT).next();
-                          ahSortModes.put(player.getUniqueId(), next);
+                          AhSortMode next = ahSortModes.getOrDefault(uuid, AhSortMode.DEFAULT).next();
+                          ahSortModes.put(uuid, next);
                           sortUnderlyingAhLists(next);
                           player.closeInventory();
                           Bukkit.getScheduler().runTask(plugin, () -> player.performCommand("ah"));
@@ -618,18 +1011,17 @@ jobs:
 
                   if (isUiControlItem(clicked)) return;
 
-                  // 2. Cheapest-Listing Protection: if a strictly cheaper listing exists for the same Material, buy that instead!
                   long clickedTotalPrice = parsePriceFromLore(clicked);
                   if (clickedTotalPrice <= 0L) return;
                   double clickedUnitPrice = (double) clickedTotalPrice / Math.max(1, clicked.getAmount());
                   Material mat = clicked.getType();
                   long now = System.currentTimeMillis();
 
-                  List<AhListingRef> all = collectAllAhListings(now);
+                  // 2. Cheapest-Listing Protection: if a strictly cheaper listing exists for the same Material, buy that instead
+                  List<AhListingRef> sameMat = collectAhListingsForMaterial(mat, now);
                   AhListingRef cheapest = null;
-                  for (AhListingRef ref : all) {
-                      if (ref.item().getType() != mat) continue;
-                      if (ref.sellerUuid() != null && ref.sellerUuid().equals(player.getUniqueId())) continue;
+                  for (AhListingRef ref : sameMat) {
+                      if (ref.sellerUuid() != null && ref.sellerUuid().equals(uuid)) continue;
                       if (ref.unitPrice() + 0.001 < clickedUnitPrice) {
                           if (cheapest == null || ref.unitPrice() < cheapest.unitPrice()) {
                               cheapest = ref;
@@ -638,42 +1030,21 @@ jobs:
                   }
 
                   if (cheapest != null && cheapest.sellerUuid() != null) {
-                      long buyerBal = getBalance(player.getUniqueId());
-                      if (buyerBal < cheapest.totalPrice()) return;
-
-                      if (removeAhListing(cheapest)) {
-                          event.setCancelled(true);
-                          if (!withdrawMoney(player.getUniqueId(), cheapest.totalPrice())) {
-                              return;
-                          }
-                          long sellerNet = applyTax(cheapest.totalPrice());
-                          depositMoney(cheapest.sellerUuid(), sellerNet);
-                          if (taxPercent > 0.0) saveAdminSettings();
-
-                          ItemStack boughtItem = cheapest.item().clone();
-                          Map<Integer, ItemStack> left = player.getInventory().addItem(boughtItem);
-                          for (ItemStack rem : left.values()) {
-                              player.getWorld().dropItemNaturally(player.getLocation(), rem);
-                          }
-
-                          player.playSound(player.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.45f);
-                          player.sendMessage(Component.text("[AH] ", NamedTextColor.AQUA)
-                                  .append(Component.text("Auto-bought the cheapest active listing of " + formatMat(mat) + " for ", NamedTextColor.GREEN))
-                                  .append(Component.text(formatMoney(cheapest.totalPrice()), NamedTextColor.GOLD, TextDecoration.BOLD))
-                                  .append(Component.text(" instead of " + formatMoney(clickedTotalPrice) + "!", NamedTextColor.GREEN)));
-
-                          Player sellerOnline = Bukkit.getPlayer(cheapest.sellerUuid());
-                          if (sellerOnline != null && sellerOnline.isOnline()) {
-                              sellerOnline.sendMessage(Component.text("[AH] ", NamedTextColor.AQUA)
-                                      .append(Component.text(player.getName() + " bought your " + formatMat(mat) + " for ", NamedTextColor.GREEN))
-                                      .append(Component.text(formatMoney(sellerNet), NamedTextColor.GOLD, TextDecoration.BOLD))
-                                      .append(Component.text("!", NamedTextColor.GREEN)));
-                          }
-
+                      event.setCancelled(true);
+                      if (executeDirectAhPurchase(player, cheapest, "[AH] ")) {
                           player.closeInventory();
                           Bukkit.getScheduler().runTask(plugin, () -> player.performCommand("ah"));
                       }
+                      return;
                   }
+
+                  // 3. Otherwise track normal AH purchase so it updates market /worth on completion
+                  int countBefore = countMaterial(player, mat);
+                  pendingAhBuys.put(uuid, new PendingAhBuy(mat, clicked.getAmount(), clickedTotalPrice, countBefore, now));
+                  long balBefore = getBalance(uuid);
+                  Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                      if (player.isOnline()) finalizePendingNormalAhBuy(player, balBefore);
+                  }, 1L);
               }
 
               private long parsePriceFromLore(ItemStack item) {
@@ -835,7 +1206,7 @@ jobs:
                   injectAhFilterButton(inv, viewer);
               }
 
-              // ==================== COMMANDS: /ORDERS, /SELL, /WORTH, /AH, /MARKET ====================
+              // ==================== COMMANDS: /SHOP, /ORDERS, /SELL, /WORTH, /AH, /MARKET ====================
 
               @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
               public void onEconomyCommands(PlayerCommandPreprocessEvent event) {
@@ -844,6 +1215,12 @@ jobs:
                   if (parts.length == 0) return;
                   String base = parts[0].toLowerCase(Locale.ROOT);
                   Player p = event.getPlayer();
+
+                  if (base.equals("/shop") || base.equals("/strudeconomy:shop")) {
+                      event.setCancelled(true);
+                      openQuickShop(p);
+                      return;
+                  }
 
                   if (base.equals("/orders") || base.equals("/order")
                           || base.equals("/strudeconomy:orders") || base.equals("/strudeconomy:order")) {
@@ -890,35 +1267,34 @@ jobs:
 
               private void handleWorthCommand(Player p, String[] parts) {
                   if (parts.length >= 2) {
-                      Material mat = Material.matchMaterial(parts[1].toUpperCase(Locale.ROOT));
+                      Material mat = matchMaterialSmart(parts[1]);
                       if (mat == null || mat.isAir()) {
                           p.sendMessage(Component.text("[StrudSMP] Unknown item: " + parts[1], NamedTextColor.RED));
                           return;
                       }
-                      long unitPrice = (long) Math.floor(getBaseMaterialPrice(mat));
+                      long unitPrice = getLiveMarketUnitWorth(mat);
                       if (unitPrice <= 0L) {
                           p.sendMessage(Component.text("[StrudSMP] ", NamedTextColor.GOLD)
-                                  .append(Component.text(mat.name() + " has no static /sell base price.", NamedTextColor.YELLOW)));
+                                  .append(Component.text(mat.name() + " has no sell value yet.", NamedTextColor.YELLOW)));
                           return;
                       }
                       p.sendMessage(Component.text("[StrudSMP] ", NamedTextColor.GOLD)
-                              .append(Component.text(mat.name() + " base price is ", NamedTextColor.YELLOW))
+                              .append(Component.text(mat.name() + " is worth ", NamedTextColor.YELLOW))
                               .append(Component.text(formatMoney(unitPrice), NamedTextColor.GREEN))
                               .append(Component.text(" each", NamedTextColor.YELLOW)));
                       return;
                   }
 
                   ItemStack hand = p.getInventory().getItemInMainHand();
-                  // Empty hand -> open browsable Server Base Prices GUI!
                   if (hand.getType().isAir()) {
                       openWorthListGui(p, 0);
                       return;
                   }
 
-                  long unitPrice = getUnitBaseWorth(hand);
+                  long unitPrice = getUnitItemWorth(hand);
                   if (unitPrice <= 0L) {
                       p.sendMessage(Component.text("[StrudSMP] ", NamedTextColor.GOLD)
-                              .append(Component.text(hand.getType().name() + " has no static /sell base price.", NamedTextColor.YELLOW)));
+                              .append(Component.text(hand.getType().name() + " has no sell value yet.", NamedTextColor.YELLOW)));
                       return;
                   }
                   int qty = hand.getAmount();
@@ -935,7 +1311,7 @@ jobs:
                   List<WorthEntry> items = new ArrayList<>();
                   for (Material m : Material.values()) {
                       if (!m.isItem() || m.isAir()) continue;
-                      long price = (long) Math.floor(getBaseMaterialPrice(m));
+                      long price = getLiveMarketUnitWorth(m);
                       if (price > 0L) {
                           items.add(new WorthEntry(m, price));
                       }
@@ -962,7 +1338,7 @@ jobs:
                       ItemMeta meta = icon.getItemMeta();
                       meta.displayName(Component.text(formatMat(entry.material()), NamedTextColor.YELLOW, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
                       meta.lore(List.of(
-                              Component.text("Base /sell Price: ", NamedTextColor.GRAY)
+                              Component.text("Live /worth: ", NamedTextColor.GRAY)
                                       .append(Component.text(formatMoney(entry.price()), NamedTextColor.GREEN, TextDecoration.BOLD))
                                       .decoration(TextDecoration.ITALIC, false),
                               Component.text("Stack (64): ", NamedTextColor.GRAY)
@@ -1013,7 +1389,7 @@ jobs:
 
               private void handleMarketCommand(Player p, String[] parts) {
                   if (parts.length < 2) {
-                      p.sendMessage(Component.text("[Market] Usage: /market <item> | /market tax [percent] | /market setprice <item> <price> | /market resetprice <item> | /market resetall", NamedTextColor.YELLOW));
+                      p.sendMessage(Component.text("[Market] Usage: /market <item> | /market tax [0-50] | /market setprice <item> <price> | /market resetprice <item> | /market resetall", NamedTextColor.YELLOW));
                       return;
                   }
                   String sub = parts[1].toLowerCase(Locale.ROOT);
@@ -1046,9 +1422,11 @@ jobs:
                       }
                       manualBaseOverrides.clear();
                       staticFloorCache.clear();
+                      recentSales.clear();
                       sanitizeEconomyMultipliers();
                       saveAdminSettings();
-                      p.sendMessage(Component.text("[Market] Cleared all manual price overrides.", NamedTextColor.GREEN));
+                      saveMarketData();
+                      p.sendMessage(Component.text("[Market] Reset all market sales history and overrides back to base prices.", NamedTextColor.GREEN));
                       return;
                   }
 
@@ -1057,15 +1435,17 @@ jobs:
                           p.sendMessage(Component.text("No permission.", NamedTextColor.RED));
                           return;
                       }
-                      Material mat = Material.matchMaterial(parts[2].toUpperCase(Locale.ROOT));
+                      Material mat = matchMaterialSmart(parts[2]);
                       if (mat == null) {
                           p.sendMessage(Component.text("[Market] Unknown item: " + parts[2], NamedTextColor.RED));
                           return;
                       }
                       manualBaseOverrides.remove(mat);
                       staticFloorCache.remove(mat);
+                      recentSales.remove(mat);
                       saveAdminSettings();
-                      p.sendMessage(Component.text("[Market] Reset " + formatMat(mat) + " to default base price (" + formatMoney((long) getBaseMaterialPrice(mat)) + ").", NamedTextColor.GREEN));
+                      saveMarketData();
+                      p.sendMessage(Component.text("[Market] Reset " + formatMat(mat) + " to base floor (" + formatMoney((long) getBaseMaterialPrice(mat)) + ").", NamedTextColor.GREEN));
                       return;
                   }
 
@@ -1074,7 +1454,7 @@ jobs:
                           p.sendMessage(Component.text("No permission.", NamedTextColor.RED));
                           return;
                       }
-                      Material mat = Material.matchMaterial(parts[2].toUpperCase(Locale.ROOT));
+                      Material mat = matchMaterialSmart(parts[2]);
                       if (mat == null) {
                           p.sendMessage(Component.text("[Market] Unknown item: " + parts[2], NamedTextColor.RED));
                           return;
@@ -1085,26 +1465,31 @@ jobs:
                           manualBaseOverrides.put(mat, (double) newPrice);
                           syncManualPriceToEconomy(mat, (double) newPrice);
                           saveAdminSettings();
-                          p.sendMessage(Component.text("[Market] Set " + formatMat(mat) + " static /sell & /worth base price to " + formatMoney(newPrice) + ".", NamedTextColor.GREEN));
+                          p.sendMessage(Component.text("[Market] Set " + formatMat(mat) + " static base floor to " + formatMoney(newPrice) + ".", NamedTextColor.GREEN));
                       } catch (Exception ex) {
                           p.sendMessage(Component.text("[Market] Usage: /market setprice <item> <price>", NamedTextColor.RED));
                       }
                       return;
                   }
 
-                  Material mat = Material.matchMaterial(parts[1].toUpperCase(Locale.ROOT));
+                  Material mat = matchMaterialSmart(parts[1]);
                   if (mat == null) {
                       p.sendMessage(Component.text("[Market] Unknown item: " + parts[1], NamedTextColor.RED));
                       return;
                   }
                   long floor = (long) Math.floor(getBaseMaterialPrice(mat));
+                  long salesMed = (long) Math.floor(getSalesMedian(mat));
+                  long ahCluster = (long) Math.floor(getActiveAhClusterPrice(mat));
+                  long liveWorth = getLiveMarketUnitWorth(mat);
                   List<BuyOrder> active = getHighestOrdersForMaterial(mat, null);
                   long topOrder = active.isEmpty() ? 0L : active.get(0).pricePerItem;
 
                   p.sendMessage(Component.text("✦ Market Info: " + formatMat(mat), NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD));
-                  p.sendMessage(Component.text("  • Static /sell Base Price: ", NamedTextColor.GRAY).append(Component.text(formatMoney(floor), NamedTextColor.WHITE)));
-                  p.sendMessage(Component.text("  • Highest Active /orders Bid: ", NamedTextColor.GRAY).append(Component.text(topOrder > 0 ? formatMoney(topOrder) : "No active orders", NamedTextColor.YELLOW)));
-                  p.sendMessage(Component.text("  • Economy Sink Tax: ", NamedTextColor.GRAY).append(Component.text(trim(taxPercent) + "%", NamedTextColor.GOLD)));
+                  p.sendMessage(Component.text("  • Static Base Floor: ", NamedTextColor.GRAY).append(Component.text(formatMoney(floor), NamedTextColor.WHITE)));
+                  p.sendMessage(Component.text("  • Recent Sales Median: ", NamedTextColor.GRAY).append(Component.text(salesMed > 0 ? formatMoney(salesMed) : "No sales yet", NamedTextColor.AQUA)));
+                  p.sendMessage(Component.text("  • Bulk AH Cluster (3+): ", NamedTextColor.GRAY).append(Component.text(ahCluster > 0 ? formatMoney(ahCluster) : "Under 3 listings", NamedTextColor.AQUA)));
+                  p.sendMessage(Component.text("  • Live /worth (93%): ", NamedTextColor.GRAY).append(Component.text(formatMoney(liveWorth), NamedTextColor.GREEN, TextDecoration.BOLD)));
+                  p.sendMessage(Component.text("  • Highest /orders Bid: ", NamedTextColor.GRAY).append(Component.text(topOrder > 0 ? formatMoney(topOrder) : "No active orders", NamedTextColor.YELLOW)));
               }
 
               // ==================== UNIFIED /SELL GUI (GREEN CONFIRM PANEL + EXIT-TO-SELL) ====================
@@ -1154,13 +1539,12 @@ jobs:
 
                       Material mat = stack.getType();
                       int qtyLeft = stack.getAmount();
-                      long unitBase = getUnitBaseWorth(stack);
+                      long unitWorth = getUnitItemWorth(stack);
 
                       List<BuyOrder> matching = getHighestOrdersForMaterial(mat, seller.getUniqueId());
                       for (BuyOrder order : matching) {
                           if (qtyLeft <= 0) break;
-                          // Only fulfill order if order price >= static base price
-                          if (order.pricePerItem < unitBase) break;
+                          if (order.pricePerItem < unitWorth) break;
                           int avail = simRemaining.computeIfAbsent(order.id, k -> order.remaining());
                           if (avail <= 0) continue;
                           int take = Math.min(qtyLeft, avail);
@@ -1171,8 +1555,8 @@ jobs:
                           qtyLeft -= take;
                       }
 
-                      if (qtyLeft > 0 && unitBase > 0L) {
-                          total += unitBase * qtyLeft;
+                      if (qtyLeft > 0 && unitWorth > 0L) {
+                          total += unitWorth * qtyLeft;
                       }
                   }
                   return total;
@@ -1287,13 +1671,13 @@ jobs:
 
                   Material mat = stack.getType();
                   ItemStack working = stack.clone();
-                  long unitBase = getUnitBaseWorth(working);
+                  long unitWorth = getUnitItemWorth(working);
 
-                  // 1. Fulfill highest-paying active /orders ONLY if order price >= static base price
+                  // 1. Fulfill highest-paying active /orders first if order price >= live /worth
                   List<BuyOrder> matching = getHighestOrdersForMaterial(mat, seller.getUniqueId());
                   for (BuyOrder order : matching) {
                       if (working.getAmount() <= 0) break;
-                      if (order.pricePerItem < unitBase) break;
+                      if (order.pricePerItem < unitWorth) break;
 
                       int take = Math.min(working.getAmount(), order.remaining());
                       if (take <= 0) continue;
@@ -1309,6 +1693,7 @@ jobs:
                       totals.orderItems += take;
                       totals.ordersModified = true;
 
+                      recordCompletedSale(mat, take, grossPay);
                       working.setAmount(working.getAmount() - take);
 
                       Player buyerOnline = Bukkit.getPlayer(order.buyer);
@@ -1320,9 +1705,9 @@ jobs:
 
                   if (working.getAmount() <= 0) return null;
 
-                  // 2. Otherwise delete item and spawn brand new money at static server base price
-                  if (unitBase > 0L) {
-                      long pay = unitBase * working.getAmount();
+                  // 2. Otherwise delete item and spawn money at live /worth (never below static floor)
+                  if (unitWorth > 0L) {
+                      long pay = unitWorth * working.getAmount();
                       totals.floorPayout += pay;
                       totals.floorItems += working.getAmount();
                       return null;
@@ -1563,7 +1948,7 @@ jobs:
                                   String qtyStr = response.getText("item_qty");
                                   String priceStr = response.getText("price_each");
 
-                                  Material mat = Material.matchMaterial(matStr == null ? "" : matStr.trim().replace(" ", "_").toUpperCase(Locale.ROOT));
+                                  Material mat = matchMaterialSmart(matStr);
                                   if (mat == null || !mat.isItem() || mat.isAir()) {
                                       p.sendMessage(Component.text("[Orders] Invalid item name! Hold the item or enter e.g. ELYTRA, TOTEM_OF_UNDYING.", NamedTextColor.RED));
                                       return;
@@ -1771,6 +2156,7 @@ jobs:
                   long grossPayout = (long) deliveredCount * order.pricePerItem;
                   long netPayout = applyTax(grossPayout);
                   depositMoney(deliverer.getUniqueId(), netPayout);
+                  recordCompletedSale(order.material, deliveredCount, grossPayout);
                   saveOrders();
                   if (taxPercent > 0.0) saveAdminSettings();
 
@@ -1874,6 +2260,70 @@ jobs:
                   if (action != null) meta.getPersistentDataContainer().set(actionKey, PersistentDataType.STRING, action);
                   item.setItemMeta(meta);
                   return item;
+              }
+
+              private void loadMarketData() {
+                  recentSales.clear();
+                  if (!marketDataFile.exists()) {
+                      plugin.getDataFolder().mkdirs();
+                      try { marketDataFile.createNewFile(); } catch (IOException ignored) {}
+                  }
+                  marketDataConfig = YamlConfiguration.loadConfiguration(marketDataFile);
+                  ConfigurationSection sec = marketDataConfig.getConfigurationSection("sales");
+                  if (sec != null) {
+                      for (String key : sec.getKeys(false)) {
+                          try {
+                              Material mat = Material.valueOf(key);
+                              List<Double> list = sec.getDoubleList(key);
+                              if (!list.isEmpty()) {
+                                  recentSales.put(mat, new ArrayList<>(list));
+                              }
+                          } catch (Exception ignored) {}
+                      }
+                  }
+              }
+
+              private void saveMarketData() {
+                  marketDataConfig = new YamlConfiguration();
+                  for (Map.Entry<Material, List<Double>> e : recentSales.entrySet()) {
+                      marketDataConfig.set("sales." + e.getKey().name(), e.getValue());
+                  }
+                  try { marketDataConfig.save(marketDataFile); } catch (IOException ignored) {}
+              }
+
+              private void loadQuickShops() {
+                  playerQuickShops.clear();
+                  if (!quickShopFile.exists()) {
+                      plugin.getDataFolder().mkdirs();
+                      try { quickShopFile.createNewFile(); } catch (IOException ignored) {}
+                  }
+                  quickShopConfig = YamlConfiguration.loadConfiguration(quickShopFile);
+                  for (String uuidStr : quickShopConfig.getKeys(false)) {
+                      try {
+                          UUID uuid = UUID.fromString(uuidStr);
+                          ConfigurationSection sec = quickShopConfig.getConfigurationSection(uuidStr);
+                          if (sec == null) continue;
+                          Map<Integer, Material> map = new HashMap<>();
+                          for (String slotKey : sec.getKeys(false)) {
+                              try {
+                                  int slot = Integer.parseInt(slotKey);
+                                  Material mat = Material.valueOf(sec.getString(slotKey));
+                                  if (slot >= 0 && slot < 45) map.put(slot, mat);
+                              } catch (Exception ignored) {}
+                          }
+                          playerQuickShops.put(uuid, map);
+                      } catch (Exception ignored) {}
+                  }
+              }
+
+              private void saveQuickShops() {
+                  quickShopConfig = new YamlConfiguration();
+                  for (Map.Entry<UUID, Map<Integer, Material>> e : playerQuickShops.entrySet()) {
+                      for (Map.Entry<Integer, Material> slotEntry : e.getValue().entrySet()) {
+                          quickShopConfig.set(e.getKey() + "." + slotEntry.getKey(), slotEntry.getValue().name());
+                      }
+                  }
+                  try { quickShopConfig.save(quickShopFile); } catch (IOException ignored) {}
               }
 
               private void loadAdminSettings() {
