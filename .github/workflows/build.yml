@@ -1271,12 +1271,7 @@ jobs:
                   }
                   AhListingRef chosen = holder.slotListings.get(slot);
                   if (chosen == null) return;
-                  AhListingRef best = chosen;
-                  for (AhListingRef ref : collectAhListingsForMaterial(chosen.item().getType(), System.currentTimeMillis())) {
-                      if (ref.sellerUuid() != null && ref.sellerUuid().equals(player.getUniqueId())) continue;
-                      if (ref.unitPrice() + 0.001 < best.unitPrice()) best = ref;
-                  }
-                  if (executeDirectAhPurchase(player, best, "[AH] ")) openSortedAhView(player, holder.page, holder.mode);
+                  if (executeDirectAhPurchase(player, chosen, "[AH] ")) openSortedAhView(player, holder.page, holder.mode);
               }
 
               // ==================== IN-HAND WORTH ACTION BAR SYNC ====================
@@ -1456,19 +1451,14 @@ jobs:
 
                   long clickedTotalPrice = parsePriceFromLore(clicked);
                   if (clickedTotalPrice <= 0L) return;
-                  double clickedUnitPrice = (double) clickedTotalPrice / Math.max(1, clicked.getAmount());
                   Material mat = clicked.getType(); long now = System.currentTimeMillis();
 
-                  AhListingRef cheapest = null; String matchedSellerId = null;
+                  String matchedSellerId = null;
                   for (AhListingRef ref : collectAhListingsForMaterial(mat, now)) {
-                      if (ref.totalPrice() == clickedTotalPrice && ref.sellerUuid() != null && matchedSellerId == null) matchedSellerId = ref.sellerUuid().toString();
-                      if (ref.sellerUuid() != null && ref.sellerUuid().equals(uuid)) continue;
-                      if (ref.unitPrice() + 0.001 < clickedUnitPrice && (cheapest == null || ref.unitPrice() < cheapest.unitPrice())) cheapest = ref;
-                  }
-                  if (cheapest != null && cheapest.sellerUuid() != null) {
-                      event.setCancelled(true);
-                      if (executeDirectAhPurchase(player, cheapest, "[AH] ")) { player.closeInventory(); Bukkit.getScheduler().runTask(plugin, () -> player.performCommand("ah")); }
-                      return;
+                      if (ref.totalPrice() == clickedTotalPrice && ref.sellerUuid() != null) {
+                          matchedSellerId = ref.sellerUuid().toString();
+                          break;
+                      }
                   }
                   pendingAhBuys.put(uuid, new PendingAhBuy(mat, clicked.getAmount(), clickedTotalPrice, countMaterial(player, mat), matchedSellerId, now));
                   long balBefore = getBalance(uuid);
