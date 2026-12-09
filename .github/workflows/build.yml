@@ -559,7 +559,45 @@ jobs:
                   Double override = manualBaseOverrides.get(mat);
                   return (override != null && override > 0.0) ? override : staticFloorCache.computeIfAbsent(mat, this::readBaseEconomySellPrice);
               }
-              private long getLiveMarketUnitWorth(Material mat) {
+              private static final Map<Material, Map<Material, Integer>> LINKED_RECIPES = buildLinkedRecipes();
+
+              private static Map<Material, Map<Material, Integer>> buildLinkedRecipes() {
+                  Map<Material, Map<Material, Integer>> m = new EnumMap<>(Material.class);
+                  // Compressed mineral blocks & ingots
+                  m.put(Material.NETHERITE_BLOCK, Map.of(Material.NETHERITE_INGOT, 9));
+                  m.put(Material.NETHERITE_INGOT, Map.of(Material.NETHERITE_SCRAP, 4, Material.GOLD_INGOT, 4));
+                  m.put(Material.DIAMOND_BLOCK, Map.of(Material.DIAMOND, 9));
+                  m.put(Material.EMERALD_BLOCK, Map.of(Material.EMERALD, 9));
+                  m.put(Material.GOLD_BLOCK, Map.of(Material.GOLD_INGOT, 9));
+                  m.put(Material.IRON_BLOCK, Map.of(Material.IRON_INGOT, 9));
+                  m.put(Material.COAL_BLOCK, Map.of(Material.COAL, 9));
+                  m.put(Material.REDSTONE_BLOCK, Map.of(Material.REDSTONE, 9));
+                  m.put(Material.LAPIS_BLOCK, Map.of(Material.LAPIS_LAZULI, 9));
+                  m.put(Material.COPPER_BLOCK, Map.of(Material.COPPER_INGOT, 9));
+                  // Diamond gear
+                  m.put(Material.DIAMOND_HELMET, Map.of(Material.DIAMOND, 5));
+                  m.put(Material.DIAMOND_CHESTPLATE, Map.of(Material.DIAMOND, 8));
+                  m.put(Material.DIAMOND_LEGGINGS, Map.of(Material.DIAMOND, 7));
+                  m.put(Material.DIAMOND_BOOTS, Map.of(Material.DIAMOND, 4));
+                  m.put(Material.DIAMOND_SWORD, Map.of(Material.DIAMOND, 2));
+                  m.put(Material.DIAMOND_PICKAXE, Map.of(Material.DIAMOND, 3));
+                  m.put(Material.DIAMOND_AXE, Map.of(Material.DIAMOND, 3));
+                  m.put(Material.DIAMOND_SHOVEL, Map.of(Material.DIAMOND, 1));
+                  m.put(Material.DIAMOND_HOE, Map.of(Material.DIAMOND, 2));
+                  // Netherite gear (base diamond + netherite ingot + upgrade template)
+                  m.put(Material.NETHERITE_HELMET, Map.of(Material.DIAMOND, 5, Material.NETHERITE_INGOT, 1, Material.NETHERITE_UPGRADE_SMITHING_TEMPLATE, 1));
+                  m.put(Material.NETHERITE_CHESTPLATE, Map.of(Material.DIAMOND, 8, Material.NETHERITE_INGOT, 1, Material.NETHERITE_UPGRADE_SMITHING_TEMPLATE, 1));
+                  m.put(Material.NETHERITE_LEGGINGS, Map.of(Material.DIAMOND, 7, Material.NETHERITE_INGOT, 1, Material.NETHERITE_UPGRADE_SMITHING_TEMPLATE, 1));
+                  m.put(Material.NETHERITE_BOOTS, Map.of(Material.DIAMOND, 4, Material.NETHERITE_INGOT, 1, Material.NETHERITE_UPGRADE_SMITHING_TEMPLATE, 1));
+                  m.put(Material.NETHERITE_SWORD, Map.of(Material.DIAMOND, 2, Material.NETHERITE_INGOT, 1, Material.NETHERITE_UPGRADE_SMITHING_TEMPLATE, 1));
+                  m.put(Material.NETHERITE_PICKAXE, Map.of(Material.DIAMOND, 3, Material.NETHERITE_INGOT, 1, Material.NETHERITE_UPGRADE_SMITHING_TEMPLATE, 1));
+                  m.put(Material.NETHERITE_AXE, Map.of(Material.DIAMOND, 3, Material.NETHERITE_INGOT, 1, Material.NETHERITE_UPGRADE_SMITHING_TEMPLATE, 1));
+                  m.put(Material.NETHERITE_SHOVEL, Map.of(Material.DIAMOND, 1, Material.NETHERITE_INGOT, 1, Material.NETHERITE_UPGRADE_SMITHING_TEMPLATE, 1));
+                  m.put(Material.NETHERITE_HOE, Map.of(Material.DIAMOND, 2, Material.NETHERITE_INGOT, 1, Material.NETHERITE_UPGRADE_SMITHING_TEMPLATE, 1));
+                  return m;
+              }
+
+              private long getDirectMarketUnitWorth(Material mat) {
                   if (mat == null || mat.isAir()) return 0L;
                   double floor = getBaseMaterialPrice(mat);
                   boolean rare = isRareDynamicItem(mat);
@@ -573,20 +611,95 @@ jobs:
                   double confidence = Math.min(1.0, (double) active.size() / (double) FULL_CONFIDENCE_SALES);
                   return (long) Math.floor(Math.max(floor, floor + ((targetWorth - floor) * confidence)));
               }
+
+              private long getLiveMarketUnitWorth(Material mat) {
+                  return getLiveMarketUnitWorthInternal(mat, EnumSet.noneOf(Material.class));
+              }
+
+              private long getLiveMarketUnitWorthInternal(Material mat, Set<Material> visited) {
+                  if (mat == null || mat.isAir()) return 0L;
+                  long direct = getDirectMarketUnitWorth(mat);
+                  Map<Material, Integer> recipe = LINKED_RECIPES.get(mat);
+                  if (recipe == null || !visited.add(mat)) return direct;
+                  long materialCost = 0L;
+                  for (Map.Entry<Material, Integer> ing : recipe.entrySet()) {
+                      long ingWorth = getLiveMarketUnitWorthInternal(ing.getKey(), visited);
+                      if (ingWorth > 0L) materialCost += ingWorth * ing.getValue();
+                  }
+                  visited.remove(mat);
+                  return Math.max(direct, materialCost);
+              }
+
+              private double calculateGearEnchantAndTrimBonus(ItemStack stack) {
+                  if (stack == null || !stack.hasItemMeta()) return 0.0;
+                  ItemMeta meta = stack.getItemMeta();
+                  double enchBonus = 0.0;
+                  int maxedEnchants = 0;
+
+                  Map<Enchantment, Integer> enchMap = (meta instanceof EnchantmentStorageMeta esm) ? esm.getStoredEnchants() : meta.getEnchants();
+                  for (Map.Entry<Enchantment, Integer> e : enchMap.entrySet()) {
+                      Enchantment ench = e.getKey();
+                      int lvl = Math.max(1, e.getValue());
+                      String key = ench.getKey().getKey();
+                      if (key.contains("curse")) continue;
+                      double perLevel = switch (key) {
+                          case "mending" -> 45000.0;
+                          case "swift_sneak", "wind_burst" -> 25000.0;
+                          case "silk_touch", "infinity" -> 20000.0;
+                          case "soul_speed", "fortune", "looting" -> 15000.0;
+                          case "protection", "aqua_affinity", "breach" -> 12000.0;
+                          case "sharpness", "unbreaking", "feather_falling", "depth_strider", "density" -> 10000.0;
+                          case "efficiency", "thorns", "power", "respiration", "fire_aspect", "sweeping_edge" -> 8000.0;
+                          default -> 5000.0;
+                      };
+                      enchBonus += perLevel * lvl;
+                      if (lvl >= ench.getMaxLevel()) maxedEnchants++;
+                  }
+
+                  if (maxedEnchants >= 5) enchBonus *= 1.45;
+                  else if (maxedEnchants == 4) enchBonus *= 1.30;
+                  else if (maxedEnchants == 3) enchBonus *= 1.15;
+                  else if (maxedEnchants == 2) enchBonus *= 1.05;
+
+                  double trimBonus = 0.0;
+                  if (meta instanceof ArmorMeta am && am.hasTrim()) {
+                      try {
+                          var trim = am.getTrim();
+                          if (trim != null) {
+                              String pat = trim.getPattern().getKey().getKey();
+                              String matKey = trim.getMaterial().getKey().getKey();
+                              trimBonus += switch (pat) {
+                                  case "silence" -> 75000.0;
+                                  case "ward" -> 45000.0;
+                                  case "spire" -> 35000.0;
+                                  case "rib", "vex" -> 30000.0;
+                                  case "eye", "snout", "tide" -> 25000.0;
+                                  default -> 15000.0;
+                              };
+                              trimBonus += switch (matKey) {
+                                  case "netherite" -> 40000.0;
+                                  case "diamond" -> 20000.0;
+                                  case "emerald" -> 15000.0;
+                                  case "amethyst" -> 10000.0;
+                                  case "gold" -> 8000.0;
+                                  default -> 5000.0;
+                              };
+                          }
+                      } catch (Throwable ignored) {
+                          trimBonus += 15000.0;
+                      }
+                  }
+                  return enchBonus + trimBonus;
+              }
+
               private long getUnitItemWorth(ItemStack stack) {
                   if (stack == null || stack.getType().isAir()) return 0L;
                   Material mat = stack.getType();
                   long marketUnit = getLiveMarketUnitWorth(mat);
                   double rawUnit = readRawEconomyItemSellValue(stack) / Math.max(1, stack.getAmount());
                   double rawPlain = readBaseEconomySellPrice(mat);
-                  double bonus = 0.0;
-                  if (rawUnit > rawPlain + 0.01) bonus = rawUnit - rawPlain;
-                  else if (stack.hasItemMeta()) {
-                      ItemMeta meta = stack.getItemMeta();
-                      Map<Enchantment, Integer> enchMap = (meta instanceof EnchantmentStorageMeta esm) ? esm.getStoredEnchants() : meta.getEnchants();
-                      if (!enchMap.isEmpty()) { int lvls = 0; for (int l : enchMap.values()) lvls += Math.max(1, l); bonus += lvls * 500.0; }
-                      if (meta instanceof ArmorMeta am && am.hasTrim()) bonus += 1000.0;
-                  }
+                  double rawDiff = (rawUnit > rawPlain + 0.01) ? (rawUnit - rawPlain) : 0.0;
+                  double bonus = (mat == Material.ELYTRA) ? rawDiff : Math.max(rawDiff, calculateGearEnchantAndTrimBonus(stack));
                   return (marketUnit <= 0L && bonus <= 0.0) ? 0L : (marketUnit + (long) Math.floor(bonus));
               }
               private double readBaseEconomySellPrice(Material mat) { return readRawEconomyItemSellValue(new ItemStack(mat, 1)); }
