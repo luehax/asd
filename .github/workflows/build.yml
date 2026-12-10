@@ -139,6 +139,7 @@ jobs:
               private final Map<UUID, ViewState> viewStates = new HashMap<>();
               private final Map<UUID, AhSortMode> ahSortModes = new HashMap<>();
               private final Map<UUID, PendingAhBuy> pendingAhBuys = new HashMap<>();
+              private final Map<UUID, AdminAhState> adminAhStates = new HashMap<>();
 
               private record SaleRecord(long timestampMs, double unitPrice, int quantity, String buyerId, String sellerId) {}
               private record PendingAhBuy(Material material, int clickedAmount, long loreTotalPrice, int invCountBefore, String sellerId, long timestampMs) {}
@@ -201,6 +202,25 @@ jobs:
                   SortedAhHolder(int p, AhSortMode m) { this.page = p; this.mode = m; }
                   @Override public Inventory getInventory() { return inv; }
               }
+              private static class AdminAhState {
+                  long price = 1000L;
+                  int count = 1;
+                  boolean fullStack = false;
+                  final List<ItemStack> stagedItems = new ArrayList<>();
+              }
+              private static class AdminAhGuiHolder implements InventoryHolder {
+                  Inventory inv;
+                  boolean reopeningForDialog = false;
+                  boolean listed = false;
+                  @Override public Inventory getInventory() { return inv; }
+              }
+              private static class AdminAhManageHolder implements InventoryHolder {
+                  final int page;
+                  final Map<Integer, AhListingRef> slotListings = new HashMap<>();
+                  Inventory inv;
+                  AdminAhManageHolder(int p) { this.page = p; }
+                  @Override public Inventory getInventory() { return inv; }
+              }
 
               public StrudOrdersAndAhRevamp(Plugin plugin) {
                   this.plugin = plugin;
@@ -251,7 +271,7 @@ jobs:
                   List<String> out = new ArrayList<>();
                   if (cmdName.equals("ah") || cmdName.equals("auctionhouse")) {
                       if (args.length == 1) {
-                          for (String s : List.of("sell", "add")) if (s.startsWith(args[0].toLowerCase(Locale.ROOT))) out.add(s);
+                          for (String s : List.of("sell", "add", "admin")) if (s.startsWith(args[0].toLowerCase(Locale.ROOT))) out.add(s);
                       } else if (args.length == 2 && args[0].equalsIgnoreCase("add")) {
                           String prefix = args[1]; int comma = prefix.lastIndexOf(',');
                           String head = comma >= 0 ? prefix.substring(0, comma + 1) : "";
@@ -1175,13 +1195,20 @@ jobs:
                   return true;
               }
 
-              // ==================== ADMIN BULK /AH ADD ====================
+              // ==================== ADMIN AH GUI & FIXED BULK /AH ADD ====================
 
               private void handleAdminBulkAhAdd(Player admin, String[] parts) {
-                  if (!admin.isOp() && !admin.hasPermission("strudsmp.admin")) { admin.sendMessage(Component.text("[AH] Only admins/OP can use /ah add <items> <price> [count].", NamedTextColor.RED)); return; }
+                  if (!admin.isOp() && !admin.hasPermission("strudsmp.admin")) {
+                      admin.sendMessage(Component.text("[AH] Only admins/OP can use /ah add or /ah admin.", NamedTextColor.RED));
+                      return;
+                  }
+                  // No extra args (or /ah admin) -> open the Admin AH Listing Chest GUI!
+                  if (parts.length < 3 || parts[1].equalsIgnoreCase("admin")) {
+                      openAdminAhGui(admin);
+                      return;
+                  }
                   if (parts.length < 4) {
-                      admin.sendMessage(Component.text("[AH] Usage: /ah add <item1,item2,...> <price> [count]", NamedTextColor.YELLOW));
-                      admin.sendMessage(Component.text("  Example: /ah add elytra 1 64  |  /ah add cobble,dirt,stone 1 1", NamedTextColor.GRAY));
+                      admin.sendMessage(Component.text("[AH] Usage: /ah add (opens Admin GUI)  |  /ah add <items> <price> [count] [stack|1]", NamedTextColor.YELLOW));
                       return;
                   }
                   long price;
@@ -1192,25 +1219,302 @@ jobs:
                       try { count = Math.max(1, Math.min(2304, Integer.parseInt(parts[4].trim()))); }
                       catch (Exception ex) { admin.sendMessage(Component.text("[AH] Invalid count: " + parts[4], NamedTextColor.RED)); return; }
                   }
+                  boolean fullStack = parts.length >= 6 && (parts[5].equalsIgnoreCase("stack") || parts[5].equalsIgnoreCase("64") || parts[5].equalsIgnoreCase("full"));
 
                   List<String> summaryList = new ArrayList<>(), failedNames = new ArrayList<>();
                   for (String rawName : parts[2].split(",")) {
                       if (rawName == null || rawName.isBlank()) continue;
                       Material mat = matchMaterialSmart(rawName.trim());
                       if (mat == null || !mat.isItem() || mat.isAir()) { failedNames.add(rawName.trim()); continue; }
+                      int qty = fullStack ? mat.getMaxStackSize() : 1;
                       int listed = 0;
                       for (int n = 0; n < count; n++) {
-                          if (injectListingIntoAhStore(admin.getUniqueId(), new ItemStack(mat, 1), price)) listed++; else break;
+                          if (injectListingIntoAhStore(admin.getUniqueId(), new ItemStack(mat, qty), price)) listed++; else break;
                       }
-                      if (listed > 0) summaryList.add(listed + "x " + formatMat(mat)); else failedNames.add(rawName.trim() + " (AH store error)");
+                      if (listed > 0) summaryList.add(listed + "x (" + qty + "x " + formatMat(mat) + ")"); else failedNames.add(rawName.trim() + " (AH store error)");
                   }
                   saveAhStoreIfPossible();
                   if (!summaryList.isEmpty()) {
                       admin.playSound(admin.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.9f, 1.4f);
-                      admin.sendMessage(Component.text("[AH] ", NamedTextColor.AQUA).append(Component.text("Created separate listings: " + String.join(", ", summaryList) + " at ", NamedTextColor.GREEN))
+                      admin.sendMessage(Component.text("[AH] ", NamedTextColor.AQUA).append(Component.text("Listed: " + String.join(", ", summaryList) + " at ", NamedTextColor.GREEN))
                               .append(Component.text(formatMoney(price), NamedTextColor.GOLD, TextDecoration.BOLD)).append(Component.text(" each!", NamedTextColor.GREEN)));
                   }
                   if (!failedNames.isEmpty()) admin.sendMessage(Component.text("[AH] Could not add: " + String.join(", ", failedNames), NamedTextColor.RED));
+              }
+
+              public void openAdminAhGui(Player admin) {
+                  AdminAhState st = adminAhStates.computeIfAbsent(admin.getUniqueId(), k -> new AdminAhState());
+                  AdminAhGuiHolder holder = new AdminAhGuiHolder();
+                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Admin AH Adder • Drop Items Above", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
+                  holder.inv = inv;
+
+                  // Restore any staged items if returning from a dialog
+                  for (int i = 0; i < Math.min(45, st.stagedItems.size()); i++) {
+                      ItemStack item = st.stagedItems.get(i);
+                      if (item != null && !item.getType().isAir()) inv.setItem(i, item.clone());
+                  }
+                  st.stagedItems.clear();
+
+                  renderAdminAhControlBar(holder, st);
+                  admin.openInventory(inv);
+              }
+
+              private void renderAdminAhControlBar(AdminAhGuiHolder holder, AdminAhState st) {
+                  ItemStack filler = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
+                  for (int i = 45; i < 54; i++) holder.inv.setItem(i, filler);
+
+                  holder.inv.setItem(45, menuBtn(
+                          st.fullStack ? Material.CHEST : Material.IRON_NUGGET,
+                          "Size Mode: " + (st.fullStack ? "Full Stack (Max)" : "1 Piece (1x)"),
+                          List.of(
+                                  st.fullStack ? "Lists each item as a FULL STACK (64x / 16x / 1x)" : "Lists each item as 1 SINGLE PIECE (1x)",
+                                  "Click to toggle between 1 Piece & Full Stack"
+                          ),
+                          "ADMIN_AH_TOGGLE_STACK"
+                  ));
+                  holder.inv.setItem(47, menuBtn(
+                          Material.GOLD_INGOT,
+                          "Price: " + formatMoney(st.price),
+                          List.of("Price per listing", "Click to type a custom price (e.g. 100, 10K, 1M)"),
+                          "ADMIN_AH_SET_PRICE"
+                  ));
+                  holder.inv.setItem(48, menuBtn(
+                          Material.PAPER,
+                          "Copies Per Item: " + st.count + "x",
+                          List.of("How many listings to create for each item above", "Left-click to type count • Right-click to cycle"),
+                          "ADMIN_AH_SET_COUNT"
+                  ));
+                  holder.inv.setItem(49, menuBtn(
+                          Material.LIME_WOOL,
+                          "Confirm & List to /ah",
+                          List.of(
+                                  "Publishes every item in slots 1–45 to /ah",
+                                  "Mode: " + (st.fullStack ? "Full Stack" : "1 Piece") + " | Price: " + formatMoney(st.price) + " | Copies: " + st.count + "x"
+                          ),
+                          "ADMIN_AH_CONFIRM"
+                  ));
+                  holder.inv.setItem(51, menuBtn(
+                          Material.TNT,
+                          "Manage / Remove AH Listings",
+                          List.of("View all active /ah listings", "Click any listing to force-remove it immediately"),
+                          "ADMIN_AH_MANAGE"
+                  ));
+                  holder.inv.setItem(53, menuBtn(
+                          Material.BARRIER,
+                          "Close & Return Items",
+                          List.of("Closes GUI and returns staged items"),
+                          "ADMIN_AH_CLOSE"
+                  ));
+              }
+
+              private void stageAdminGuiItems(AdminAhGuiHolder holder, AdminAhState st) {
+                  st.stagedItems.clear();
+                  for (int i = 0; i < 45; i++) {
+                      ItemStack is = holder.inv.getItem(i);
+                      st.stagedItems.add(is != null ? is.clone() : null);
+                      holder.inv.setItem(i, null);
+                  }
+              }
+
+              private void openAdminAhPriceDialog(Player admin, AdminAhState st) {
+                  Bukkit.getScheduler().runTask(plugin, () -> {
+                      if (!admin.isOnline()) return;
+                      ActionButton saveBtn = ActionButton.create(Component.text("Set Price", NamedTextColor.GREEN), null, 150,
+                              DialogAction.customClick((response, audience) -> {
+                                  if (audience instanceof Player p) {
+                                      try {
+                                          long parsed = parseMoneyInput(response.getText("admin_ah_price").trim());
+                                          if (parsed > 0L) st.price = parsed;
+                                      } catch (Exception ignored) {}
+                                      Bukkit.getScheduler().runTask(plugin, () -> openAdminAhGui(p));
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build()));
+                      ActionButton cancelBtn = ActionButton.create(Component.text("Back", NamedTextColor.RED), null, 130,
+                              DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openAdminAhGui(p)); }, ClickCallback.Options.builder().uses(1).build()));
+                      admin.showDialog(Dialog.create(b -> b.empty()
+                              .base(DialogBase.builder(Component.text("Admin AH — Set Price", NamedTextColor.WHITE))
+                                      .body(List.of(DialogBody.plainMessage(Component.text("Enter price per listing (supports 100, 10K, 1M, etc.):", NamedTextColor.GRAY))))
+                                      .inputs(List.of(DialogInput.text("admin_ah_price", Component.text("Price")).initial(String.valueOf(st.price)).build())).build())
+                              .type(DialogType.confirmation(saveBtn, cancelBtn))));
+                  });
+              }
+
+              private void openAdminAhCountDialog(Player admin, AdminAhState st) {
+                  Bukkit.getScheduler().runTask(plugin, () -> {
+                      if (!admin.isOnline()) return;
+                      ActionButton saveBtn = ActionButton.create(Component.text("Set Copies", NamedTextColor.GREEN), null, 150,
+                              DialogAction.customClick((response, audience) -> {
+                                  if (audience instanceof Player p) {
+                                      try {
+                                          int parsed = Integer.parseInt(response.getText("admin_ah_count").trim());
+                                          st.count = Math.max(1, Math.min(64, parsed));
+                                      } catch (Exception ignored) {}
+                                      Bukkit.getScheduler().runTask(plugin, () -> openAdminAhGui(p));
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build()));
+                      ActionButton cancelBtn = ActionButton.create(Component.text("Back", NamedTextColor.RED), null, 130,
+                              DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openAdminAhGui(p)); }, ClickCallback.Options.builder().uses(1).build()));
+                      admin.showDialog(Dialog.create(b -> b.empty()
+                              .base(DialogBase.builder(Component.text("Admin AH — Set Copies", NamedTextColor.WHITE))
+                                      .body(List.of(DialogBody.plainMessage(Component.text("Enter how many listings to create per item (1–64):", NamedTextColor.GRAY))))
+                                      .inputs(List.of(DialogInput.text("admin_ah_count", Component.text("Copies")).initial(String.valueOf(st.count)).build())).build())
+                              .type(DialogType.confirmation(saveBtn, cancelBtn))));
+                  });
+              }
+
+              public void openAdminAhManageGui(Player admin, int page) {
+                  long now = System.currentTimeMillis();
+                  List<AhListingRef> listings = collectAllAhListings(now);
+                  int perPage = 45, maxPages = Math.max(1, (int) Math.ceil((double) listings.size() / perPage));
+                  int safePage = Math.max(0, Math.min(page, maxPages - 1));
+                  AdminAhManageHolder holder = new AdminAhManageHolder(safePage);
+                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Admin AH Manager (" + (safePage + 1) + "/" + maxPages + ")", NamedTextColor.RED, TextDecoration.BOLD));
+                  holder.inv = inv;
+
+                  int start = safePage * perPage, end = Math.min(start + perPage, listings.size());
+                  for (int i = start; i < end; i++) {
+                      AhListingRef ref = listings.get(i);
+                      ItemStack display = ref.item().clone();
+                      ItemMeta meta = display.getItemMeta();
+                      List<Component> lore = meta.hasLore() ? new ArrayList<>(meta.lore()) : new ArrayList<>();
+                      lore.add(Component.empty());
+                      lore.add(Component.text("Price: ", NamedTextColor.GRAY).append(Component.text(formatMoney(ref.totalPrice()), NamedTextColor.GREEN)).decoration(TextDecoration.ITALIC, false));
+                      lore.add(Component.text("CLICK TO FORCE-REMOVE", NamedTextColor.RED, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                      meta.lore(lore);
+                      display.setItemMeta(meta);
+                      int slot = i - start;
+                      inv.setItem(slot, display);
+                      holder.slotListings.put(slot, ref);
+                  }
+
+                  ItemStack filler = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
+                  for (int i = 45; i < 54; i++) inv.setItem(i, filler);
+                  if (safePage > 0) inv.setItem(45, menuBtn(Material.ARROW, "Previous Page", List.of("Page " + safePage), "ADMIN_MGR_PREV"));
+                  inv.setItem(49, menuBtn(Material.ARROW, "Back to Admin AH Adder", List.of("Return to item drop GUI"), "ADMIN_MGR_BACK"));
+                  if (safePage < maxPages - 1) inv.setItem(53, menuBtn(Material.ARROW, "Next Page", List.of("Page " + (safePage + 2)), "ADMIN_MGR_NEXT"));
+                  admin.openInventory(inv);
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onAdminAhGuiClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player admin)) return;
+                  if (!(event.getInventory().getHolder() instanceof AdminAhGuiHolder holder)) return;
+                  if (event.getClickedInventory() == event.getInventory() && event.getRawSlot() >= 45) {
+                      event.setCancelled(true);
+                      ItemStack clicked = event.getCurrentItem();
+                      if (clicked == null || !clicked.hasItemMeta()) return;
+                      String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
+                      if (act == null) return;
+                      AdminAhState st = adminAhStates.computeIfAbsent(admin.getUniqueId(), k -> new AdminAhState());
+                      admin.playSound(admin.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      switch (act) {
+                          case "ADMIN_AH_TOGGLE_STACK" -> {
+                              st.fullStack = !st.fullStack;
+                              renderAdminAhControlBar(holder, st);
+                          }
+                          case "ADMIN_AH_SET_PRICE" -> {
+                              holder.reopeningForDialog = true;
+                              stageAdminGuiItems(holder, st);
+                              admin.closeInventory();
+                              openAdminAhPriceDialog(admin, st);
+                          }
+                          case "ADMIN_AH_SET_COUNT" -> {
+                              if (event.isRightClick()) {
+                                  st.count = switch (st.count) { case 1 -> 5; case 5 -> 10; case 10 -> 32; case 32 -> 64; default -> 1; };
+                                  renderAdminAhControlBar(holder, st);
+                              } else {
+                                  holder.reopeningForDialog = true;
+                                  stageAdminGuiItems(holder, st);
+                                  admin.closeInventory();
+                                  openAdminAhCountDialog(admin, st);
+                              }
+                          }
+                          case "ADMIN_AH_CONFIRM" -> {
+                              int totalListings = 0;
+                              for (int i = 0; i < 45; i++) {
+                                  ItemStack raw = holder.inv.getItem(i);
+                                  if (raw == null || raw.getType().isAir()) continue;
+                                  ItemStack template = stripHoverWorthLore(raw.clone());
+                                  template.setAmount(st.fullStack ? template.getMaxStackSize() : 1);
+                                  for (int c = 0; c < st.count; c++) {
+                                      if (injectListingIntoAhStore(admin.getUniqueId(), template, st.price)) totalListings++;
+                                  }
+                                  holder.inv.setItem(i, null);
+                              }
+                              saveAhStoreIfPossible();
+                              holder.listed = true;
+                              admin.closeInventory();
+                              if (totalListings > 0) {
+                                  admin.playSound(admin.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.9f, 1.4f);
+                                  admin.sendMessage(Component.text("[AH] ", NamedTextColor.AQUA)
+                                          .append(Component.text("Published " + totalListings + " listing(s) (" + (st.fullStack ? "Full Stack" : "1 Piece") + ") at ", NamedTextColor.GREEN))
+                                          .append(Component.text(formatMoney(st.price), NamedTextColor.GOLD, TextDecoration.BOLD))
+                                          .append(Component.text(" each!", NamedTextColor.GREEN)));
+                              } else {
+                                  admin.sendMessage(Component.text("[AH] Drop at least one item into the chest slots before confirming!", NamedTextColor.YELLOW));
+                              }
+                          }
+                          case "ADMIN_AH_MANAGE" -> {
+                              holder.reopeningForDialog = true;
+                              stageAdminGuiItems(holder, st);
+                              openAdminAhManageGui(admin, 0);
+                          }
+                          case "ADMIN_AH_CLOSE" -> admin.closeInventory();
+                      }
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onAdminAhGuiDrag(InventoryDragEvent event) {
+                  if (!(event.getInventory().getHolder() instanceof AdminAhGuiHolder)) return;
+                  for (int rawSlot : event.getRawSlots()) if (rawSlot >= 45 && rawSlot < 54) { event.setCancelled(true); return; }
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onAdminAhGuiClose(InventoryCloseEvent event) {
+                  if (!(event.getPlayer() instanceof Player admin)) return;
+                  if (!(event.getInventory().getHolder() instanceof AdminAhGuiHolder holder)) return;
+                  if (holder.reopeningForDialog || holder.listed) return;
+                  for (int i = 0; i < 45; i++) {
+                      ItemStack is = holder.inv.getItem(i);
+                      if (is != null && !is.getType().isAir()) {
+                          holder.inv.setItem(i, null);
+                          for (ItemStack drop : admin.getInventory().addItem(is).values()) admin.getWorld().dropItemNaturally(admin.getLocation(), drop);
+                      }
+                  }
+              }
+
+              @EventHandler public void onAdminAhManageDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof AdminAhManageHolder) event.setCancelled(true); }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onAdminAhManageClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player admin)) return;
+                  if (!(event.getInventory().getHolder() instanceof AdminAhManageHolder holder)) return;
+                  event.setCancelled(true);
+                  if (event.getClickedInventory() != event.getInventory()) return;
+                  int slot = event.getRawSlot();
+                  ItemStack clicked = event.getCurrentItem();
+                  if (clicked == null || clicked.getType().isAir()) return;
+
+                  if (slot >= 45) {
+                      if (!clicked.hasItemMeta()) return;
+                      String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
+                      if (act == null) return;
+                      admin.playSound(admin.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      switch (act) {
+                          case "ADMIN_MGR_PREV" -> openAdminAhManageGui(admin, holder.page - 1);
+                          case "ADMIN_MGR_NEXT" -> openAdminAhManageGui(admin, holder.page + 1);
+                          case "ADMIN_MGR_BACK" -> openAdminAhGui(admin);
+                      }
+                      return;
+                  }
+                  AhListingRef ref = holder.slotListings.get(slot);
+                  if (ref != null && removeAhListing(ref)) {
+                      saveAhStoreIfPossible();
+                      admin.playSound(admin.getLocation(), Sound.ENTITY_ITEM_BREAK, 0.8f, 1.2f);
+                      admin.sendMessage(Component.text("[AH] Force-removed " + ref.item().getAmount() + "x " + formatMat(ref.item().getType()) + " from /ah.", NamedTextColor.YELLOW));
+                      openAdminAhManageGui(admin, holder.page);
+                  }
               }
 
               private void saveAhStoreIfPossible() {
@@ -1238,10 +1542,18 @@ jobs:
                   if (target == null || depth > 2) return false;
                   if (target instanceof Collection col) {
                       Class<?> ec = detectAhEntryClass(col);
-                      if (ec != null) { Object l = instantiateAhEntry(ec, sellerUuid, item, price); if (l != null) { col.add(l); return true; } }
+                      if (ec != null) {
+                          Object key = UUID.randomUUID().toString().substring(0, 8);
+                          Object l = instantiateAhEntry(ec, sellerUuid, item, price, key);
+                          if (l != null) { col.add(l); return true; }
+                      }
                   } else if (target instanceof Map map) {
                       Class<?> ec = detectAhEntryClass(map.values());
-                      if (ec != null) { Object l = instantiateAhEntry(ec, sellerUuid, item, price); if (l != null) { map.put(generateUniqueMapKey(map), l); return true; } }
+                      if (ec != null) {
+                          Object key = generateUniqueMapKey(map);
+                          Object l = instantiateAhEntry(ec, sellerUuid, item, price, key);
+                          if (l != null) { map.put(key, l); return true; }
+                      }
                   } else {
                       String cn = target.getClass().getName().toLowerCase(Locale.ROOT);
                       if (cn.contains("auction") || cn.contains("ah")) {
@@ -1255,6 +1567,7 @@ jobs:
                       Object sk = map.keySet().iterator().next();
                       if (sk instanceof String) { String id; do { id = UUID.randomUUID().toString().substring(0, 8); } while (map.containsKey(id)); return id; }
                       if (sk instanceof Integer) { int id; do { id = new Random().nextInt(1_000_000_000); } while (map.containsKey(id)); return id; }
+                      if (sk instanceof Long) { long id; do { id = Math.abs(new Random().nextLong()); } while (map.containsKey(id)); return id; }
                   }
                   return UUID.randomUUID();
               }
@@ -1263,39 +1576,50 @@ jobs:
                   for (Class<?> inner : plugin.getClass().getDeclaredClasses()) { String cn = inner.getSimpleName().toLowerCase(Locale.ROOT); if (cn.contains("auction") || cn.contains("listing")) return inner; }
                   return null;
               }
-              private Object instantiateAhEntry(Class<?> cls, UUID sellerUuid, ItemStack item, long price) {
+              private Object instantiateAhEntry(Class<?> cls, UUID sellerUuid, ItemStack item, long price, Object keyObj) {
                   long now = System.currentTimeMillis(), exp = now + (24L * 60L * 60L * 1000L);
-                  String idStr = UUID.randomUUID().toString().substring(0, 8);
+                  String idStr = String.valueOf(keyObj);
+                  UUID keyUuid = (keyObj instanceof UUID u) ? u : null;
                   for (Constructor<?> c : cls.getDeclaredConstructors()) {
                       try {
                           c.setAccessible(true); Class<?>[] pt = c.getParameterTypes(); Object[] args = new Object[pt.length]; boolean usedPrice = false;
+                          int uuidCount = 0;
+                          for (Class<?> t : pt) if (t == UUID.class) uuidCount++;
+                          boolean usedIdUuid = false;
                           for (int i = 0; i < pt.length; i++) {
                               Class<?> t = pt[i];
-                              if (t == UUID.class) args[i] = sellerUuid;
-                              else if (t == ItemStack.class) args[i] = item.clone();
+                              if (t == UUID.class) {
+                                  if (uuidCount >= 2 && keyUuid != null && !usedIdUuid) { args[i] = keyUuid; usedIdUuid = true; }
+                                  else args[i] = sellerUuid;
+                              } else if (t == ItemStack.class) args[i] = item.clone();
                               else if (t == String.class) args[i] = idStr;
                               else if (t == long.class || t == Long.class) { if (!usedPrice) { args[i] = price; usedPrice = true; } else args[i] = exp; }
                               else if (t == double.class || t == Double.class) args[i] = (double) price;
-                              else if (t == int.class || t == Integer.class) args[i] = (int) Math.min(Integer.MAX_VALUE, price);
+                              else if (t == int.class || t == Integer.class) args[i] = (keyObj instanceof Integer ki) ? ki : (int) Math.min(Integer.MAX_VALUE, price);
                               else if (t == boolean.class || t == Boolean.class) args[i] = false;
                               else args[i] = null;
                           }
                           Object instance = c.newInstance(args);
-                          populateAhEntryFields(instance, sellerUuid, item, price, now, exp, idStr);
+                          populateAhEntryFields(instance, sellerUuid, item, price, now, exp, keyObj);
                           return instance;
                       } catch (Exception ignored) {}
                   }
                   return null;
               }
-              private void populateAhEntryFields(Object instance, UUID sellerUuid, ItemStack item, long price, long now, long exp, String idStr) {
+              private void populateAhEntryFields(Object instance, UUID sellerUuid, ItemStack item, long price, long now, long exp, Object keyObj) {
+                  String idStr = String.valueOf(keyObj);
                   for (Field f : instance.getClass().getDeclaredFields()) {
                       try {
                           f.setAccessible(true); Class<?> t = f.getType(); String fn = f.getName().toLowerCase(Locale.ROOT);
                           if (t == ItemStack.class) f.set(instance, item.clone());
-                          else if (t == UUID.class) f.set(instance, sellerUuid);
-                          else if (t == String.class && (fn.contains("id") || fn.contains("key"))) f.set(instance, idStr);
+                          else if (t == UUID.class) {
+                              if ((fn.contains("id") || fn.contains("key")) && !fn.contains("sell") && !fn.contains("owner") && !fn.contains("player") && keyObj instanceof UUID ku) f.set(instance, ku);
+                              else f.set(instance, sellerUuid);
+                          } else if (t == String.class && (fn.contains("id") || fn.contains("key"))) f.set(instance, idStr);
+                          else if ((t == int.class || t == Integer.class) && (fn.contains("id") || fn.contains("key")) && keyObj instanceof Integer ki) f.set(instance, ki);
                           else if (t == long.class || t == Long.class) {
-                              if (fn.contains("price") || fn.contains("cost")) f.set(instance, price);
+                              if ((fn.contains("id") || fn.contains("key")) && keyObj instanceof Long kl) f.set(instance, kl);
+                              else if (fn.contains("price") || fn.contains("cost")) f.set(instance, price);
                               else if (fn.contains("exp")) f.set(instance, exp);
                               else if (fn.contains("time") || fn.contains("create") || fn.contains("list")) f.set(instance, now);
                           } else if ((t == double.class || t == Double.class) && (fn.contains("price") || fn.contains("cost"))) f.set(instance, (double) price);
@@ -1534,7 +1858,7 @@ jobs:
                   if (!(event.getWhoClicked() instanceof Player player)) return;
                   InventoryHolder h = event.getInventory().getHolder();
                   if (h instanceof OrdersHolder || h instanceof SellHolder || h instanceof WorthListHolder || h instanceof QuickShopHolder
-                          || h instanceof QuickShopPickerHolder || h instanceof SortedAhHolder) return;
+                          || h instanceof QuickShopPickerHolder || h instanceof SortedAhHolder || h instanceof AdminAhGuiHolder || h instanceof AdminAhManageHolder) return;
                   if (event.getClickedInventory() != event.getView().getTopInventory()) return;
 
                   ItemStack clicked = event.getCurrentItem();
@@ -1689,7 +2013,7 @@ jobs:
                   }
                   if (base.equals("/worth") || base.equals("/strudeconomy:worth")) { event.setCancelled(true); handleWorthCommand(p, parts); return; }
                   if (base.equals("/ah") || base.equals("/auctionhouse") || base.equals("/strudeconomy:ah") || base.equals("/strudeconomy:auctionhouse")) {
-                      if (parts.length >= 2 && parts[1].equalsIgnoreCase("add")) { event.setCancelled(true); handleAdminBulkAhAdd(p, parts); return; }
+                      if (parts.length >= 2 && (parts[1].equalsIgnoreCase("add") || parts[1].equalsIgnoreCase("admin"))) { event.setCancelled(true); handleAdminBulkAhAdd(p, parts); return; }
                       if (parts.length >= 3 && handleAhListAutoMatchOrders(p, parts)) { event.setCancelled(true); return; }
                       if (parts.length == 1) {
                           AhSortMode mode = ahSortModes.getOrDefault(p.getUniqueId(), AhSortMode.DEFAULT);
