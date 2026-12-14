@@ -2002,6 +2002,7 @@ jobs:
                   String base = parts[0].toLowerCase(Locale.ROOT);
                   Player p = event.getPlayer();
 
+                  if (base.equals("/bal") || base.equals("/balance") || base.equals("/strudeconomy:bal") || base.equals("/strudeconomy:balance")) { event.setCancelled(true); handleExactBalanceCommand(p, parts); return; }
                   if (base.equals("/shop") || base.equals("/strudeconomy:shop")) { event.setCancelled(true); openQuickShop(p); return; }
                   if (base.equals("/orders") || base.equals("/order") || base.equals("/strudeconomy:orders") || base.equals("/strudeconomy:order")) { event.setCancelled(true); openOrdersMain(p); return; }
                   if (base.equals("/sell") || base.equals("/strudeconomy:sell")) {
@@ -2022,6 +2023,23 @@ jobs:
                       return;
                   }
                   if (base.equals("/market") || base.equals("/strudeconomy:market")) { event.setCancelled(true); handleMarketCommand(p, parts); }
+              }
+
+              private void handleExactBalanceCommand(Player p, String[] parts) {
+                  if (parts.length >= 2) {
+                      Player online = Bukkit.getPlayerExact(parts[1]);
+                      OfflinePlayer target = (online != null) ? online : Bukkit.getOfflinePlayer(parts[1]);
+                      String name = target.getName() != null ? target.getName() : parts[1];
+                      long bal = getBalance(target.getUniqueId());
+                      p.sendMessage(Component.text("[StrudSMP] ", NamedTextColor.GOLD)
+                              .append(Component.text(name + "'s balance: ", NamedTextColor.YELLOW))
+                              .append(Component.text("$" + String.format(Locale.US, "%,d", bal), NamedTextColor.GREEN, TextDecoration.BOLD)));
+                      return;
+                  }
+                  long bal = getBalance(p.getUniqueId());
+                  p.sendMessage(Component.text("[StrudSMP] ", NamedTextColor.GOLD)
+                          .append(Component.text("Your balance: ", NamedTextColor.YELLOW))
+                          .append(Component.text("$" + String.format(Locale.US, "%,d", bal), NamedTextColor.GREEN, TextDecoration.BOLD)));
               }
 
               private void handleWorthCommand(Player p, String[] parts) {
@@ -2650,16 +2668,30 @@ jobs:
               private long parseMoneyInput(String raw) {
                   String s = raw.replace("$", "").replace(",", "").trim().toUpperCase(Locale.ROOT);
                   double mult = 1.0;
-                  if (s.endsWith("B")) { mult = 1_000_000_000.0; s = s.substring(0, s.length() - 1); }
+                  if (s.endsWith("T")) { mult = 1_000_000_000_000.0; s = s.substring(0, s.length() - 1); }
+                  else if (s.endsWith("B")) { mult = 1_000_000_000.0; s = s.substring(0, s.length() - 1); }
                   else if (s.endsWith("M")) { mult = 1_000_000.0; s = s.substring(0, s.length() - 1); }
                   else if (s.endsWith("K")) { mult = 1_000.0; s = s.substring(0, s.length() - 1); }
                   return (long) Math.floor(Double.parseDouble(s) * mult);
               }
               private String formatMoney(long amount) {
+                  if (amount >= 1_000_000_000_000L) return "$" + trim(amount / 1_000_000_000_000.0) + "T";
                   if (amount >= 1_000_000_000L) return "$" + trim(amount / 1_000_000_000.0) + "B";
                   if (amount >= 1_000_000L) return "$" + trim(amount / 1_000_000.0) + "M";
                   if (amount >= 1_000L) return "$" + trim(amount / 1_000.0) + "K";
                   return "$" + amount;
+              }
+              public static String formatShortNumber(long amount) {
+                  if (amount >= 1_000_000_000_000L) return trimStatic(amount / 1_000_000_000_000.0) + "T";
+                  if (amount >= 1_000_000_000L) return trimStatic(amount / 1_000_000_000.0) + "B";
+                  if (amount >= 1_000_000L) return trimStatic(amount / 1_000_000.0) + "M";
+                  if (amount >= 1_000L) return trimStatic(amount / 1_000.0) + "K";
+                  return String.valueOf(amount);
+              }
+              private static String trimStatic(double d) {
+                  String s = String.format(Locale.US, "%.2f", d);
+                  while (s.contains(".") && (s.endsWith("0") || s.endsWith("."))) s = s.substring(0, s.length() - 1);
+                  return s;
               }
               private String trim(double d) {
                   String s = String.format(Locale.US, "%.2f", d);
@@ -2857,6 +2889,61 @@ jobs:
               }
           }
           EOF
+
+          # Patch base DonutEconomy Java files for Trillion (T) formatting/parsing & scoreboard Sins shorthand
+          PKG_NAME=$(echo "$PKG_LINE" | sed 's/^package //; s/;//; s/[[:space:]]//g')
+          python3 - "$PKG_NAME.StrudOrdersAndAhRevamp" << 'PYEOF'
+          import os, re, sys
+          fq_helper = sys.argv[1]
+
+          def to_trillion_text(text):
+              t = text.replace('1_000_000_000', '1_000_000_000_000').replace('1000000000', '1000000000000')
+              t = re.sub(r'1([eE])9\b', r'1\g<1>12', t)
+              t = re.sub(r'"([^"]*?)B"', r'"\1T"', t)
+              t = re.sub(r'"([^"]*?)b"', r'"\1t"', t)
+              return t.replace("'B'", "'T'").replace("'b'", "'t'")
+
+          for root, _, files in os.walk('src/main/java'):
+              for fn in files:
+                  if not fn.endswith('.java') or fn in ('StrudOrdersAndAhRevamp.java', 'StrudPurchaseSoundListener.java'):
+                      continue
+                  path = os.path.join(root, fn)
+                  with open(path, 'r', encoding='utf-8') as f:
+                      src = f.read()
+                  orig = src
+                  if not re.search(r'1_000_000_000_000|1000000000000|1[eE]12', src):
+                      lines = src.splitlines(keepends=True)
+                      out, i = [], 0
+                      while i < len(lines):
+                          line = lines[i]
+                          if re.search(r'\bif\s*\(.*?(?:1_000_000_000|1000000000|1[eE]9)', line) and re.search(r'(?:"[^"]*[Bb]"|\'[Bb]\')', line) and line.rstrip().endswith(';'):
+                              out.append(to_trillion_text(line))
+                              out.append(re.sub(r'^(\s*)if\s*\(', r'\1else if (', line) if not re.match(r'^\s*else\s+if\s*\(', line) else line)
+                              i += 1; continue
+                          if re.search(r'\bif\s*\(.*?(?:1_000_000_000|1000000000|1[eE]9)', line) and '{' in line and not line.rstrip().endswith(';'):
+                              depth, block, j = line.count('{') - line.count('}'), [line], i + 1
+                              while j < len(lines) and depth > 0:
+                                  block.append(lines[j]); depth += lines[j].count('{') - lines[j].count('}'); j += 1
+                              block_str = ''.join(block)
+                              if depth == 0 and re.search(r'(?:"[^"]*[Bb]"|\'[Bb]\')', block_str):
+                                  out.append(to_trillion_text(block_str))
+                                  b0 = re.sub(r'^(\s*)if\s*\(', r'\1else if (', block[0]) if not re.match(r'^\s*else\s+if\s*\(', block[0]) else block[0]
+                                  out.append(b0 + ''.join(block[1:]))
+                                  i = j; continue
+                          if re.search(r'\bif\s*\(.*?(?:endsWith|equals|equalsIgnoreCase)\s*\(\s*"[Bb]"\s*\)', line) and re.search(r'(?:1_000_000_000|1000000000|1[eE]9)', line) and (line.rstrip().endswith(';') or ('{' in line and '}' in line)):
+                              out.append(to_trillion_text(line))
+                              out.append(re.sub(r'^(\s*)if\s*\(', r'\1else if (', line) if not re.match(r'^\s*else\s+if\s*\(', line) else line)
+                              i += 1; continue
+                          if re.search(r'\bcase\s+(?:\'[Bb]\'|"[Bb]")', line) and re.search(r'(?:1_000_000_000|1000000000|1[eE]9)', line):
+                              out.append(to_trillion_text(line)); out.append(line); i += 1; continue
+                          out.append(line); i += 1
+                      src = ''.join(out)
+                  if 'getSins' in src and 'formatShortNumber' not in src and re.search(r'\b(?:long|int)\s+sins\b', src):
+                      src = re.sub(r'((?:"[^"]*Sins[^"]*"\s*\+\s*))sins\b(?!\s*[.(=\[])', rf'\1{fq_helper}.formatShortNumber(sins)', src, flags=re.IGNORECASE)
+                  if src != orig:
+                      with open(path, 'w', encoding='utf-8') as f:
+                          f.write(src)
+          PYEOF
 
           sed -i 's/public void onEnable() {/public void onEnable() { getServer().getPluginManager().registerEvents(new StrudPurchaseSoundListener(this), this); getServer().getPluginManager().registerEvents(new StrudOrdersAndAhRevamp(this), this);/' "$MAIN_FILE"
 
