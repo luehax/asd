@@ -3087,7 +3087,12 @@ jobs:
           fq_helper = sys.argv[1]
 
           def to_trillion_text(text):
-              t = text.replace('1_000_000_000', '1_000_000_000_000').replace('1000000000', '1000000000000')
+              t = re.sub(r'1_000_000_000\.0', '1_000_000_000_000.0', text)
+              t = re.sub(r'1_000_000_000([Ll])', r'1_000_000_000_000\1', t)
+              t = re.sub(r'1_000_000_000(?![\d._Ll])', '1_000_000_000_000.0', t)
+              t = re.sub(r'1000000000\.0', '1000000000000.0', t)
+              t = re.sub(r'1000000000([Ll])', r'1000000000000\1', t)
+              t = re.sub(r'1000000000(?![\d._Ll])', '1000000000000.0', t)
               t = re.sub(r'1([eE])9\b', r'1\g<1>12', t)
               t = re.sub(r'"([^"]*?)B"', r'"\1T"', t)
               t = re.sub(r'"([^"]*?)b"', r'"\1t"', t)
@@ -3168,6 +3173,8 @@ jobs:
                           src
                       )
 
+                  # Safety sweep: ensure large trillion literals aren't bare int literals
+                  src = re.sub(r'(=\s*)(1_000_000_000_000|1000000000000)(\s*;)', r'\1\2.0\3', src)
                   if src != orig:
                       print(f"[StrudPatch] Patched {path}")
                       with open(path, 'w', encoding='utf-8') as f:
