@@ -3093,6 +3093,10 @@ jobs:
               t = re.sub(r'"([^"]*?)b"', r'"\1t"', t)
               return t.replace("'B'", "'T'").replace("'b'", "'t'")
 
+          def prev_has_trillion(out):
+              recent = ''.join(out[-3:])
+              return bool(re.search(r'1_000_000_000_000|1000000000000|1[eE]12', recent))
+
           for root, _, files in os.walk('src/main/java'):
               for fn in files:
                   if not fn.endswith('.java') or fn in ('StrudOrdersAndAhRevamp.java', 'StrudPurchaseSoundListener.java'):
@@ -3102,62 +3106,64 @@ jobs:
                       src = f.read()
                   orig = src
 
-                  # 1. Trillion (T) support in formatters & parsers (single-line, braced, and braceless 2-line ifs)
-                  if not re.search(r'1_000_000_000_000|1000000000000|1[eE]12', src):
-                      lines = src.splitlines(keepends=True)
-                      out, i = [], 0
-                      while i < len(lines):
-                          line = lines[i]
-                          # Single-line if (...1B...) ... "B";
-                          if re.search(r'\bif\s*\(.*?(?:1_000_000_000|1000000000|1[eE]9)', line) and re.search(r'(?:"[^"]*[Bb]"|\'[Bb]\')', line) and line.rstrip().endswith(';'):
-                              out.append(to_trillion_text(line))
-                              out.append(re.sub(r'^(\s*)if\s*\(', r'\1else if (', line) if not re.match(r'^\s*else\s+if\s*\(', line) else line)
-                              i += 1; continue
-                          # Braceless 2-line if (...1B...)\n return ... "B";
-                          if re.search(r'\bif\s*\(.*?(?:1_000_000_000|1000000000|1[eE]9)', line) and '{' not in line and not line.rstrip().endswith(';') and i + 1 < len(lines):
-                              nxt = lines[i + 1]
-                              if re.search(r'(?:"[^"]*[Bb]"|\'[Bb]\')', nxt) and nxt.rstrip().endswith(';'):
-                                  pair = line + nxt
-                                  out.append(to_trillion_text(pair))
-                                  b0 = re.sub(r'^(\s*)if\s*\(', r'\1else if (', line) if not re.match(r'^\s*else\s+if\s*\(', line) else line
-                                  out.append(b0 + nxt)
-                                  i += 2; continue
-                          # Multi-line braced if (...1B...) { ... "B" ... }
-                          if re.search(r'\bif\s*\(.*?(?:1_000_000_000|1000000000|1[eE]9)', line) and '{' in line and not line.rstrip().endswith(';'):
-                              depth, block, j = line.count('{') - line.count('}'), [line], i + 1
-                              while j < len(lines) and depth > 0:
-                                  block.append(lines[j]); depth += lines[j].count('{') - lines[j].count('}'); j += 1
-                              block_str = ''.join(block)
-                              if depth == 0 and re.search(r'(?:"[^"]*[Bb]"|\'[Bb]\')', block_str):
-                                  out.append(to_trillion_text(block_str))
-                                  b0 = re.sub(r'^(\s*)if\s*\(', r'\1else if (', block[0]) if not re.match(r'^\s*else\s+if\s*\(', block[0]) else block[0]
-                                  out.append(b0 + ''.join(block[1:]))
-                                  i = j; continue
-                          # Single-line parser if (...endsWith("B")...) ... 1B ...
-                          if re.search(r'\bif\s*\(.*?(?:endsWith|equals|equalsIgnoreCase)\s*\(\s*"[Bb]"\s*\)', line) and re.search(r'(?:1_000_000_000|1000000000|1[eE]9)', line) and (line.rstrip().endswith(';') or ('{' in line and '}' in line)):
-                              out.append(to_trillion_text(line))
-                              out.append(re.sub(r'^(\s*)if\s*\(', r'\1else if (', line) if not re.match(r'^\s*else\s+if\s*\(', line) else line)
-                              i += 1; continue
-                          # Switch case 'b'/'B'
-                          if re.search(r'\bcase\s+(?:\'[Bb]\'|"[Bb]")', line) and re.search(r'(?:1_000_000_000|1000000000|1[eE]9)', line):
-                              out.append(to_trillion_text(line)); out.append(line); i += 1; continue
-                          out.append(line); i += 1
-                      src = ''.join(out)
+                  # 1. Trillion (T) support in formatters & parsers (per-block check so a 1T constant elsewhere doesn't skip the file)
+                  lines = src.splitlines(keepends=True)
+                  out, i = [], 0
+                  while i < len(lines):
+                      line = lines[i]
+                      # Single-line if (...1B...) ... "B";
+                      if not prev_has_trillion(out) and re.search(r'\bif\s*\(.*?(?:1_000_000_000|1000000000|1[eE]9)(?!_?000)', line) and re.search(r'(?:"[^"]*[Bb]"|\'[Bb]\')', line) and line.rstrip().endswith(';'):
+                          out.append(to_trillion_text(line))
+                          out.append(re.sub(r'^(\s*)if\s*\(', r'\1else if (', line) if not re.match(r'^\s*else\s+if\s*\(', line) else line)
+                          i += 1; continue
+                      # Braceless 2-line if (...1B...)\n return ... "B";
+                      if not prev_has_trillion(out) and re.search(r'\bif\s*\(.*?(?:1_000_000_000|1000000000|1[eE]9)(?!_?000)', line) and '{' not in line and not line.rstrip().endswith(';') and i + 1 < len(lines):
+                          nxt = lines[i + 1]
+                          if re.search(r'(?:"[^"]*[Bb]"|\'[Bb]\')', nxt) and nxt.rstrip().endswith(';'):
+                              pair = line + nxt
+                              out.append(to_trillion_text(pair))
+                              b0 = re.sub(r'^(\s*)if\s*\(', r'\1else if (', line) if not re.match(r'^\s*else\s+if\s*\(', line) else line
+                              out.append(b0 + nxt)
+                              i += 2; continue
+                      # Multi-line braced if (...1B...) { ... "B" ... }
+                      if not prev_has_trillion(out) and re.search(r'\bif\s*\(.*?(?:1_000_000_000|1000000000|1[eE]9)(?!_?000)', line) and '{' in line and not line.rstrip().endswith(';'):
+                          depth, block, j = line.count('{') - line.count('}'), [line], i + 1
+                          while j < len(lines) and depth > 0:
+                              block.append(lines[j]); depth += lines[j].count('{') - lines[j].count('}'); j += 1
+                          block_str = ''.join(block)
+                          if depth == 0 and re.search(r'(?:"[^"]*[Bb]"|\'[Bb]\')', block_str):
+                              out.append(to_trillion_text(block_str))
+                              b0 = re.sub(r'^(\s*)if\s*\(', r'\1else if (', block[0]) if not re.match(r'^\s*else\s+if\s*\(', block[0]) else block[0]
+                              out.append(b0 + ''.join(block[1:]))
+                              i = j; continue
+                      # Single-line parser if (...endsWith("B")...) ... 1B ...
+                      if not prev_has_trillion(out) and re.search(r'\bif\s*\(.*?(?:endsWith|equals|equalsIgnoreCase)\s*\(\s*"[Bb]"\s*\)', line) and re.search(r'(?:1_000_000_000|1000000000|1[eE]9)(?!_?000)', line) and (line.rstrip().endswith(';') or ('{' in line and '}' in line)):
+                          out.append(to_trillion_text(line))
+                          out.append(re.sub(r'^(\s*)if\s*\(', r'\1else if (', line) if not re.match(r'^\s*else\s+if\s*\(', line) else line)
+                          i += 1; continue
+                      # Switch case 'b'/'B'
+                      if not prev_has_trillion(out) and re.search(r'\bcase\s+(?:\'[Bb]\'|"[Bb]")', line) and re.search(r'(?:1_000_000_000|1000000000|1[eE]9)(?!_?000)', line):
+                          out.append(to_trillion_text(line)); out.append(line); i += 1; continue
+                      out.append(line); i += 1
+                  src = ''.join(out)
 
-                  # 2. Fix int overflow on getSins and format Sins with K/M/B/T on scoreboard
+                  # 2. Fix int overflow on getSins (including reflection instanceof Integer) and format Sins with K/M/B/T
                   if 'getSins' in src or 'Sins:' in src:
                       src = re.sub(r'\bint\s+(sins\w*\b)', r'long \1', src)
                       src = re.sub(r'\b(private|public|protected)\s+int\s+(getSins\b)', r'\1 long \2', src)
                       src = re.sub(r'\(\s*int\s*\)\s*([^;\n]*getSins)', r'(long) \1', src)
+                      src = re.sub(r'instanceof\s+Integer\s+(\w+)', r'instanceof Number \1', src)
                       src = src.replace('.intValue()', '.longValue()')
                       if 'formatShortNumber' not in src:
                           src = re.sub(r'((?:"[^"]*Sins[^"]*"\s*\+\s*))([a-zA-Z0-9_.]+(?:\([^)]*\))?)', rf'\1{fq_helper}.formatShortNumber(\2)', src, flags=re.IGNORECASE)
                           src = re.sub(r'String\.valueOf\(\s*(sins\w*)\s*\)', rf'{fq_helper}.formatShortNumber(\1)', src)
                           src = re.sub(r'Component\.text\(\s*(sins\w*)\s*,', rf'Component.text({fq_helper}.formatShortNumber(\1),', src)
-                  # 3. Catch ternary / method-level 1B formatters that don't use if (...)
-                  if '1_000_000_000_000' not in src and '1000000000000' not in src and 'formatMoney' in src:
+                          src = re.sub(r'Component\.text\(\s*(sins\w*)\s*\)', rf'Component.text({fq_helper}.formatShortNumber(\1))', src)
+
+                  # 3. Direct hook for any formatMoney(long) / format(long) method
+                  if 'formatMoney' in src and fq_helper + '.formatMoney' not in src:
                       src = re.sub(
-                          r'(public\s+static\s+String\s+formatMoney\s*\(\s*long\s+(\w+)\s*\)\s*\{)',
+                          r'((?:public|private|protected)?\s*(?:static\s+)?String\s+format(?:Money|Short|Balance)?\s*\(\s*long\s+(\w+)\s*\)\s*\{)',
                           rf'\1 if (\2 >= 1_000_000_000_000L) return {fq_helper}.formatMoney(\2);',
                           src
                       )
@@ -3166,6 +3172,8 @@ jobs:
                       print(f"[StrudPatch] Patched {path}")
                       with open(path, 'w', encoding='utf-8') as f:
                           f.write(src)
+                  elif 'Money:' in src or 'Sins:' in src:
+                      print(f"[StrudPatch] Saw sidebar file (unpatched): {path}")
           PYEOF
 
           sed -i 's/public void onEnable() {/public void onEnable() { getServer().getPluginManager().registerEvents(new StrudPurchaseSoundListener(this), this); getServer().getPluginManager().registerEvents(new StrudOrdersAndAhRevamp(this), this);/' "$MAIN_FILE"
