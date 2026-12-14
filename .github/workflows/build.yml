@@ -244,7 +244,7 @@ jobs:
                   Bukkit.getScheduler().runTask(plugin, this::registerCommandHooks);
 
                   Bukkit.getScheduler().runTaskTimer(plugin, this::tickAuctionHouseTimers, 20L, 20L);
-                  Bukkit.getScheduler().runTaskTimer(plugin, this::syncScoreboardTrillions, 5L, 5L);
+                  Bukkit.getScheduler().runTaskTimer(plugin, this::syncScoreboardTrillions, 1L, 1L);
               }
 
               private void registerCommandHooks() {
@@ -401,21 +401,27 @@ jobs:
                           String full = pref + suff;
                           if (full.contains("Money:")) {
                               String formatted = formatMoney(getBalance(p.getUniqueId()));
-                              if (pref.contains("Money:") && !suff.isEmpty()) {
-                                  team.suffix(Component.text(formatted, NamedTextColor.GREEN));
-                              } else {
-                                  team.prefix(Component.text("Money: ", NamedTextColor.WHITE).append(Component.text(formatted, NamedTextColor.GREEN)));
-                                  team.suffix(Component.empty());
+                              String target = "Money: " + formatted;
+                              if (!full.equals(target)) {
+                                  if (pref.contains("Money:") && !suff.isEmpty()) {
+                                      team.suffix(Component.text(formatted, NamedTextColor.GREEN));
+                                  } else {
+                                      team.prefix(Component.text("Money: ", NamedTextColor.GRAY).append(Component.text(formatted, NamedTextColor.GREEN)));
+                                      team.suffix(Component.empty());
+                                  }
                               }
                           } else if (full.contains("Sins:")) {
                               long sins = getCoreSins(p.getUniqueId());
                               if (sins >= 0L) {
                                   String formatted = formatShortNumber(sins);
-                                  if (pref.contains("Sins:") && !suff.isEmpty()) {
-                                      team.suffix(Component.text(formatted, NamedTextColor.LIGHT_PURPLE));
-                                  } else {
-                                      team.prefix(Component.text("Sins: ", NamedTextColor.WHITE).append(Component.text(formatted, NamedTextColor.LIGHT_PURPLE)));
-                                      team.suffix(Component.empty());
+                                  String target = "Sins: " + formatted;
+                                  if (!full.equals(target)) {
+                                      if (pref.contains("Sins:") && !suff.isEmpty()) {
+                                          team.suffix(Component.text(formatted, NamedTextColor.LIGHT_PURPLE));
+                                      } else {
+                                          team.prefix(Component.text("Sins: ", NamedTextColor.GRAY).append(Component.text(formatted, NamedTextColor.LIGHT_PURPLE)));
+                                          team.suffix(Component.empty());
+                                      }
                                   }
                               }
                           }
@@ -2858,11 +2864,11 @@ jobs:
                   else if (s.endsWith("K")) { mult = 1_000.0; s = s.substring(0, s.length() - 1); }
                   return (long) Math.floor(Double.parseDouble(s) * mult);
               }
-              private String formatMoney(long amount) {
-                  if (amount >= 1_000_000_000_000L) return "$" + trim(amount / 1_000_000_000_000.0) + "T";
-                  if (amount >= 1_000_000_000L) return "$" + trim(amount / 1_000_000_000.0) + "B";
-                  if (amount >= 1_000_000L) return "$" + trim(amount / 1_000_000.0) + "M";
-                  if (amount >= 1_000L) return "$" + trim(amount / 1_000.0) + "K";
+              public static String formatMoney(long amount) {
+                  if (amount >= 1_000_000_000_000L) return "$" + trimStatic(amount / 1_000_000_000_000.0) + "T";
+                  if (amount >= 1_000_000_000L) return "$" + trimStatic(amount / 1_000_000_000.0) + "B";
+                  if (amount >= 1_000_000L) return "$" + trimStatic(amount / 1_000_000.0) + "M";
+                  if (amount >= 1_000L) return "$" + trimStatic(amount / 1_000.0) + "K";
                   return "$" + amount;
               }
               public static String formatShortNumber(long amount) {
@@ -3139,15 +3145,22 @@ jobs:
                       src = ''.join(out)
 
                   # 2. Fix int overflow on getSins and format Sins with K/M/B/T on scoreboard
-                  if 'getSins' in src:
+                  if 'getSins' in src or 'Sins:' in src:
                       src = re.sub(r'\bint\s+(sins\w*\b)', r'long \1', src)
                       src = re.sub(r'\b(private|public|protected)\s+int\s+(getSins\b)', r'\1 long \2', src)
                       src = re.sub(r'\(\s*int\s*\)\s*([^;\n]*getSins)', r'(long) \1', src)
                       src = src.replace('.intValue()', '.longValue()')
                       if 'formatShortNumber' not in src:
-                          src = re.sub(r'((?:"[^"]*Sins[^"]*"\s*\+\s*))([a-zA-Z0-9_]+(?:\([^)]*\))?)', rf'\1{fq_helper}.formatShortNumber(\2)', src, flags=re.IGNORECASE)
+                          src = re.sub(r'((?:"[^"]*Sins[^"]*"\s*\+\s*))([a-zA-Z0-9_.]+(?:\([^)]*\))?)', rf'\1{fq_helper}.formatShortNumber(\2)', src, flags=re.IGNORECASE)
                           src = re.sub(r'String\.valueOf\(\s*(sins\w*)\s*\)', rf'{fq_helper}.formatShortNumber(\1)', src)
                           src = re.sub(r'Component\.text\(\s*(sins\w*)\s*,', rf'Component.text({fq_helper}.formatShortNumber(\1),', src)
+                  # 3. Catch ternary / method-level 1B formatters that don't use if (...)
+                  if '1_000_000_000_000' not in src and '1000000000000' not in src and 'formatMoney' in src:
+                      src = re.sub(
+                          r'(public\s+static\s+String\s+formatMoney\s*\(\s*long\s+(\w+)\s*\)\s*\{)',
+                          rf'\1 if (\2 >= 1_000_000_000_000L) return {fq_helper}.formatMoney(\2);',
+                          src
+                      )
 
                   if src != orig:
                       print(f"[StrudPatch] Patched {path}")
