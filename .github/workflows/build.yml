@@ -244,6 +244,7 @@ jobs:
                   Bukkit.getScheduler().runTask(plugin, this::registerCommandHooks);
 
                   Bukkit.getScheduler().runTaskTimer(plugin, this::tickAuctionHouseTimers, 20L, 20L);
+                  Bukkit.getScheduler().runTaskTimer(plugin, this::syncScoreboardTrillions, 5L, 5L);
               }
 
               private void registerCommandHooks() {
@@ -376,6 +377,49 @@ jobs:
                       return true;
                   } catch (Exception ignored) {
                       return false;
+                  }
+              }
+
+              private long getCoreSins(UUID uuid) {
+                  Plugin core = Bukkit.getPluginManager().getPlugin("StrudSMPCore");
+                  if (core != null && core.isEnabled()) {
+                      try {
+                          Object res = core.getClass().getMethod("getSins", UUID.class).invoke(core, uuid);
+                          if (res instanceof Number n) return n.longValue();
+                      } catch (Exception ignored) {}
+                  }
+                  return -1L;
+              }
+
+              private void syncScoreboardTrillions() {
+                  for (Player p : Bukkit.getOnlinePlayers()) {
+                      org.bukkit.scoreboard.Scoreboard sb = p.getScoreboard();
+                      if (sb == null) continue;
+                      for (org.bukkit.scoreboard.Team team : sb.getTeams()) {
+                          String pref = PlainTextComponentSerializer.plainText().serialize(team.prefix());
+                          String suff = PlainTextComponentSerializer.plainText().serialize(team.suffix());
+                          String full = pref + suff;
+                          if (full.contains("Money:")) {
+                              String formatted = formatMoney(getBalance(p.getUniqueId()));
+                              if (pref.contains("Money:") && !suff.isEmpty()) {
+                                  team.suffix(Component.text(formatted, NamedTextColor.GREEN));
+                              } else {
+                                  team.prefix(Component.text("Money: ", NamedTextColor.WHITE).append(Component.text(formatted, NamedTextColor.GREEN)));
+                                  team.suffix(Component.empty());
+                              }
+                          } else if (full.contains("Sins:")) {
+                              long sins = getCoreSins(p.getUniqueId());
+                              if (sins >= 0L) {
+                                  String formatted = formatShortNumber(sins);
+                                  if (pref.contains("Sins:") && !suff.isEmpty()) {
+                                      team.suffix(Component.text(formatted, NamedTextColor.LIGHT_PURPLE));
+                                  } else {
+                                      team.prefix(Component.text("Sins: ", NamedTextColor.WHITE).append(Component.text(formatted, NamedTextColor.LIGHT_PURPLE)));
+                                      team.suffix(Component.empty());
+                                  }
+                              }
+                          }
+                      }
                   }
               }
 
