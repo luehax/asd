@@ -214,6 +214,13 @@ jobs:
                   boolean listed = false;
                   @Override public Inventory getInventory() { return inv; }
               }
+              private static class ShulkerPreviewHolder implements InventoryHolder {
+                  final ItemStack shulkerItem; final String returnTitle; final int returnPage; final AhSortMode returnMode; Inventory inv;
+                  ShulkerPreviewHolder(ItemStack item, String title, int page, AhSortMode mode) {
+                      this.shulkerItem = item; this.returnTitle = title; this.returnPage = page; this.returnMode = mode;
+                  }
+                  @Override public Inventory getInventory() { return inv; }
+              }
               private static class AdminAhManageHolder implements InventoryHolder {
                   final int page;
                   final Map<Integer, AhListingRef> slotListings = new HashMap<>();
@@ -433,7 +440,7 @@ jobs:
               public void onLegacyGuiRedirect(InventoryOpenEvent event) {
                   if (!(event.getPlayer() instanceof Player player)) return;
                   InventoryHolder h = event.getInventory().getHolder();
-                  if (h instanceof SellHolder || h instanceof OrdersHolder || h instanceof QuickShopHolder
+                  if (h instanceof SellHolder || h instanceof OrdersHolder || h instanceof QuickShopHolder || h instanceof ShulkerPreviewHolder
                           || h instanceof QuickShopPickerHolder || h instanceof WorthListHolder
                           || h instanceof SortedAhHolder || h instanceof AdminAhGuiHolder || h instanceof AdminAhManageHolder) return;
                   String title = PlainTextComponentSerializer.plainText().serialize(event.getView().title());
@@ -672,7 +679,13 @@ jobs:
                   return true;
               }
 
-              private boolean itemMatchesQuickShopEntry(ItemStack ahItem, QuickShopEntry entry) { return itemMatchesEnchants(ahItem, entry.material, entry.enchants); }
+              private boolean itemMatchesQuickShopEntry(ItemStack ahItem, QuickShopEntry entry) {
+                  if (ahItem == null || entry == null) return false;
+                  if (isShulkerMaterial(entry.material)) {
+                      return isShulkerMaterial(ahItem.getType()) && isEmptyShulker(ahItem);
+                  }
+                  return itemMatchesEnchants(ahItem, entry.material, entry.enchants);
+              }
               private boolean itemMatchesOrder(ItemStack stack, BuyOrder order) { return itemMatchesEnchants(stack, order.material, order.enchants); }
               private ItemStack buildConfiguredPreviewStack(QuickShopEntry entry) { return buildConfiguredItem(entry.material, entry.amount, entry.enchants); }
               private ItemStack buildOrderIcon(BuyOrder order) { return buildConfiguredItem(order.material, 1, order.enchants); }
@@ -896,9 +909,45 @@ jobs:
                   return enchBonus + trimBonus;
               }
 
+              private boolean isShulkerMaterial(Material mat) {
+                  return mat != null && mat.name().endsWith("SHULKER_BOX");
+              }
+
+              private List<ItemStack> getShulkerInnerItems(ItemStack stack) {
+                  if (stack == null || !isShulkerMaterial(stack.getType()) || !stack.hasItemMeta()) return List.of();
+                  if (stack.getItemMeta() instanceof BlockStateMeta bsm && bsm.getBlockState() instanceof ShulkerBox shulker) {
+                      List<ItemStack> items = new ArrayList<>();
+                      for (ItemStack inner : shulker.getInventory().getContents()) {
+                          if (inner != null && !inner.getType().isAir() && inner.getAmount() > 0) {
+                              items.add(stripHoverWorthLore(inner.clone()));
+                          }
+                      }
+                      return items;
+                  }
+                  return List.of();
+              }
+
+              private boolean isEmptyShulker(ItemStack stack) {
+                  return stack != null && isShulkerMaterial(stack.getType()) && getShulkerInnerItems(stack).isEmpty();
+              }
+
+              private long getShulkerContentsWorth(ItemStack stack) {
+                  List<ItemStack> innerItems = getShulkerInnerItems(stack);
+                  if (innerItems.isEmpty()) return 0L;
+                  long total = 0L;
+                  for (ItemStack inner : innerItems) {
+                      total += getUnitItemWorth(inner) * Math.max(1, inner.getAmount());
+                  }
+                  return total;
+              }
+
               private long getUnitItemWorth(ItemStack stack) {
                   if (stack == null || stack.getType().isAir()) return 0L;
                   Material mat = stack.getType();
+                  if (isShulkerMaterial(mat)) {
+                      long contentsWorth = getShulkerContentsWorth(stack);
+                      if (contentsWorth > 0L) return contentsWorth;
+                  }
                   long marketUnit = getLiveMarketUnitWorth(mat);
                   double rawUnit = readRawEconomyItemSellValue(stack) / Math.max(1, stack.getAmount());
                   double rawPlain = readBaseEconomySellPrice(mat);
@@ -984,6 +1033,7 @@ jobs:
                           em.addItemFlags(ItemFlag.HIDE_ATTRIBUTES); emptySlot.setItemMeta(em); inv.setItem(i, emptySlot); continue;
                       }
 
+                      boolean shulkerEntry = isShulkerMaterial(entry.material);
                       List<AhListingRef> matchingAh = new ArrayList<>();
                       for (AhListingRef ref : allAh) {
                           if (ref.sellerUuid() != null && ref.sellerUuid().equals(player.getUniqueId())) continue;
@@ -992,8 +1042,11 @@ jobs:
                       matchingAh.sort(Comparator.comparingDouble(AhListingRef::unitPrice));
 
                       ItemStack icon = buildConfiguredPreviewStack(entry);
-                      long unitWorth = getUnitItemWorth(icon);
+                      long unitWorth = shulkerEntry ? 0L : getUnitItemWorth(icon);
                       ItemMeta meta = icon.getItemMeta();
+                      if (shulkerEntry) {
+                          meta.displayName(Component.text("Empty Shulker Box", NamedTextColor.YELLOW, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                      }
                       List<Component> lore = new ArrayList<>();
                       if (matchingAh.isEmpty()) {
                           lore.add(Component.text("~", NamedTextColor.GRAY).append(Component.text("$ ", NamedTextColor.RED, TextDecoration.BOLD)).append(Component.text("Out of Stock", NamedTextColor.RED)).decoration(TextDecoration.ITALIC, false));
@@ -1330,7 +1383,8 @@ jobs:
                   }
                   if (matching.isEmpty()) {
                       player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
-                      player.sendMessage(Component.text("[Shop] No matching /ah listings for " + formatMat(entry.material) + " with those enchantments right now!", NamedTextColor.RED));
+                      String label = isShulkerMaterial(entry.material) ? "Empty Shulker Box" : formatMat(entry.material);
+                      player.sendMessage(Component.text("[Shop] No matching /ah listings for " + label + " right now!", NamedTextColor.RED));
                       return;
                   }
                   matching.sort(Comparator.comparingDouble(AhListingRef::unitPrice));
@@ -1864,6 +1918,49 @@ jobs:
 
               @EventHandler public void onSortedAhDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof SortedAhHolder) event.setCancelled(true); }
 
+              public void openShulkerPreviewGui(Player player, ItemStack shulkerStack, String returnTitle, int returnPage, AhSortMode returnMode) {
+                  if (player == null || !player.isOnline() || shulkerStack == null || !isShulkerMaterial(shulkerStack.getType())) return;
+                  List<ItemStack> innerItems = getShulkerInnerItems(shulkerStack);
+                  String shulkerName = shulkerStack.hasItemMeta() && shulkerStack.getItemMeta().hasDisplayName()
+                          ? PlainTextComponentSerializer.plainText().serialize(shulkerStack.getItemMeta().displayName())
+                          : formatMat(shulkerStack.getType());
+                  ShulkerPreviewHolder holder = new ShulkerPreviewHolder(shulkerStack.clone(), returnTitle, returnPage, returnMode);
+                  Inventory inv = Bukkit.createInventory(holder, 36, Component.text("Contents: " + shulkerName, NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
+                  holder.inv = inv;
+
+                  for (int i = 0; i < Math.min(27, innerItems.size()); i++) {
+                      inv.setItem(i, innerItems.get(i).clone());
+                  }
+                  ItemStack pane = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
+                  for (int i = 27; i < 36; i++) inv.setItem(i, pane);
+                  if (innerItems.isEmpty()) {
+                      inv.setItem(13, menuBtn(Material.BARRIER, "Empty Shulker Box", List.of("No items stored inside this shulker"), null));
+                  }
+                  inv.setItem(31, menuBtn(Material.ARROW, "Back", List.of("Return to previous menu"), "SHULKER_PREV_BACK"));
+                  player.openInventory(inv);
+              }
+
+              @EventHandler public void onShulkerPreviewDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof ShulkerPreviewHolder) event.setCancelled(true); }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onShulkerPreviewClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player player) || !(event.getInventory().getHolder() instanceof ShulkerPreviewHolder holder)) return;
+                  event.setCancelled(true);
+                  if (event.getClickedInventory() != event.getInventory()) return;
+                  ItemStack clicked = event.getCurrentItem();
+                  if (clicked == null || !clicked.hasItemMeta()) return;
+                  String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
+                  if ("SHULKER_PREV_BACK".equals(act)) {
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      if (holder.returnMode != null && holder.returnMode != AhSortMode.DEFAULT) {
+                          openSortedAhView(player, holder.returnPage, holder.returnMode);
+                      } else {
+                          player.closeInventory();
+                          Bukkit.getScheduler().runTask(plugin, () -> player.performCommand("ah"));
+                      }
+                  }
+              }
+
               @EventHandler
               public void onSortedAhClick(InventoryClickEvent event) {
                   if (!(event.getWhoClicked() instanceof Player player) || !(event.getInventory().getHolder() instanceof SortedAhHolder holder)) return;
@@ -1892,6 +1989,11 @@ jobs:
                   }
                   AhListingRef chosen = holder.slotListings.get(slot);
                   if (chosen == null) return;
+                  if (event.isRightClick() && isShulkerMaterial(chosen.item().getType())) {
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      openShulkerPreviewGui(player, chosen.item(), null, holder.page, holder.mode);
+                      return;
+                  }
                   if (executeDirectAhPurchase(player, chosen, "[AH] ")) openSortedAhView(player, holder.page, holder.mode);
               }
 
@@ -2069,6 +2171,12 @@ jobs:
                       return;
                   }
                   if (isUiControlItem(clicked)) return;
+                  if (event.isRightClick() && isShulkerMaterial(clicked.getType())) {
+                      event.setCancelled(true);
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      openShulkerPreviewGui(player, clicked, PlainTextComponentSerializer.plainText().serialize(event.getView().title()), 0, AhSortMode.DEFAULT);
+                      return;
+                  }
 
                   long clickedTotalPrice = parsePriceFromLore(clicked);
                   if (clickedTotalPrice <= 0L) return;
