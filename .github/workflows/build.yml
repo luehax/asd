@@ -400,6 +400,73 @@ jobs:
                   return -1L;
               }
 
+              private boolean hasAhConfirmEnabled(UUID uuid) {
+                  Plugin core = Bukkit.getPluginManager().getPlugin("StrudSMPCore");
+                  if (core != null && core.isEnabled()) {
+                      try {
+                          Object res = core.getClass().getMethod("hasAhConfirm", UUID.class).invoke(core, uuid);
+                          if (res instanceof Boolean b) return b;
+                      } catch (Exception ignored) {}
+                  }
+                  return true;
+              }
+
+              private void openAhConfirmDialog(Player player, AhListingRef ref, int returnPage, AhSortMode returnMode) {
+                  if (player == null || !player.isOnline() || ref == null) return;
+                  player.closeInventory();
+                  Bukkit.getScheduler().runTask(plugin, () -> {
+                      if (!player.isOnline()) return;
+                      ItemStack preview = stripHoverWorthLore(ref.item().clone());
+                      String priceNum = formatMoney(ref.totalPrice()).substring(1);
+
+                      ActionButton noBtn = ActionButton.create(
+                              Component.text("No", NamedTextColor.RED),
+                              null,
+                              150,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p) {
+                                      p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 0.9f);
+                                      Bukkit.getScheduler().runTask(plugin, () -> {
+                                          if (returnMode != null && returnMode != AhSortMode.DEFAULT) {
+                                              openSortedAhView(p, returnPage, returnMode);
+                                          } else {
+                                              p.performCommand("ah");
+                                          }
+                                      });
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build())
+                      );
+
+                      ActionButton yesBtn = ActionButton.create(
+                              Component.text("Yes", NamedTextColor.GREEN),
+                              null,
+                              150,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p) {
+                                      Bukkit.getScheduler().runTask(plugin, () -> {
+                                          executeDirectAhPurchase(p, ref, "[AH] ");
+                                          if (returnMode != null && returnMode != AhSortMode.DEFAULT) {
+                                              openSortedAhView(p, returnPage, returnMode);
+                                          } else {
+                                              p.performCommand("ah");
+                                          }
+                                      });
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build())
+                      );
+
+                      Component priceBody = Component.text("$ ", NamedTextColor.GREEN, TextDecoration.BOLD)
+                              .append(Component.text(priceNum, NamedTextColor.WHITE).decoration(TextDecoration.BOLD, false));
+
+                      player.showDialog(Dialog.create(b -> b.empty()
+                              .base(DialogBase.builder(Component.text("Are you sure you want to buy this?", NamedTextColor.WHITE))
+                                      .body(List.of(
+                                              DialogBody.item(preview).description(DialogBody.plainMessage(priceBody)).build()
+                                      )).build())
+                              .type(DialogType.confirmation(yesBtn, noBtn))));
+                  });
+              }
+
               private void syncScoreboardTrillions() {
                   for (Player p : Bukkit.getOnlinePlayers()) {
                       org.bukkit.scoreboard.Scoreboard sb = p.getScoreboard();
@@ -1999,6 +2066,11 @@ jobs:
                       Bukkit.getScheduler().runTask(plugin, () -> openShulkerPreviewGui(player, shulkerCopy, null, retPage, retMode));
                       return;
                   }
+                  if (hasAhConfirmEnabled(player.getUniqueId())) {
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      openAhConfirmDialog(player, chosen, holder.page, holder.mode);
+                      return;
+                  }
                   if (executeDirectAhPurchase(player, chosen, "[AH] ")) openSortedAhView(player, holder.page, holder.mode);
               }
 
@@ -2189,12 +2261,22 @@ jobs:
                   if (clickedTotalPrice <= 0L) return;
                   Material mat = clicked.getType(); long now = System.currentTimeMillis();
 
+                  AhListingRef matchedRef = null;
                   String matchedSellerId = null;
                   for (AhListingRef ref : collectAhListingsForMaterial(mat, now)) {
-                      if (ref.totalPrice() == clickedTotalPrice && ref.sellerUuid() != null) {
-                          matchedSellerId = ref.sellerUuid().toString();
-                          break;
+                      if (ref.totalPrice() == clickedTotalPrice) {
+                          if (matchedRef == null || ref.item().getAmount() == clicked.getAmount()) {
+                              matchedRef = ref;
+                              if (ref.sellerUuid() != null) matchedSellerId = ref.sellerUuid().toString();
+                              if (ref.item().getAmount() == clicked.getAmount()) break;
+                          }
                       }
+                  }
+                  if (matchedRef != null && hasAhConfirmEnabled(uuid)) {
+                      event.setCancelled(true);
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      openAhConfirmDialog(player, matchedRef, 0, AhSortMode.DEFAULT);
+                      return;
                   }
                   pendingAhBuys.put(uuid, new PendingAhBuy(mat, clicked.getAmount(), clickedTotalPrice, countMaterial(player, mat), matchedSellerId, now));
                   long balBefore = getBalance(uuid);
