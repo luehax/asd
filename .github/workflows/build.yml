@@ -249,6 +249,7 @@ jobs:
                   if (plugin instanceof JavaPlugin jp) {
                       PluginCommand ahCmd = jp.getCommand("ah");
                       if (ahCmd != null) ahCmd.setTabCompleter(this);
+
                       PluginCommand marketCmd = jp.getCommand("market");
                       if (marketCmd != null) {
                           marketCmd.setExecutor((sender, cmd, label, args) -> {
@@ -261,6 +262,65 @@ jobs:
                               return true;
                           });
                           marketCmd.setTabCompleter(this);
+                      }
+
+                      // Directly override legacy DonutEconomy executors so CAPS or performCommand never opens old GUIs
+                      PluginCommand sellCmd = jp.getCommand("sell");
+                      if (sellCmd != null) {
+                          sellCmd.setExecutor((sender, cmd, label, args) -> {
+                              if (sender instanceof Player p) {
+                                  if (args.length >= 1 && args[0].equalsIgnoreCase("hand")) sellHand(p);
+                                  else if (args.length >= 1 && args[0].equalsIgnoreCase("all")) sellAllInventory(p);
+                                  else openSellGui(p);
+                              }
+                              return true;
+                          });
+                      }
+
+                      for (String orderName : List.of("orders", "order")) {
+                          PluginCommand orderCmd = jp.getCommand(orderName);
+                          if (orderCmd != null) {
+                              orderCmd.setExecutor((sender, cmd, label, args) -> {
+                                  if (sender instanceof Player p) openOrdersMain(p);
+                                  return true;
+                              });
+                          }
+                      }
+
+                      PluginCommand shopCmd = jp.getCommand("shop");
+                      if (shopCmd != null) {
+                          shopCmd.setExecutor((sender, cmd, label, args) -> {
+                              if (sender instanceof Player p) openQuickShop(p);
+                              return true;
+                          });
+                      }
+
+                      for (String balName : List.of("bal", "balance")) {
+                          PluginCommand balCmd = jp.getCommand(balName);
+                          if (balCmd != null) {
+                              balCmd.setExecutor((sender, cmd, label, args) -> {
+                                  if (sender instanceof Player p) {
+                                      String[] parts = new String[args.length + 1];
+                                      parts[0] = "/bal";
+                                      System.arraycopy(args, 0, parts, 1, args.length);
+                                      handleExactBalanceCommand(p, parts);
+                                  }
+                                  return true;
+                              });
+                          }
+                      }
+
+                      PluginCommand worthCmd = jp.getCommand("worth");
+                      if (worthCmd != null) {
+                          worthCmd.setExecutor((sender, cmd, label, args) -> {
+                              if (sender instanceof Player p) {
+                                  String[] parts = new String[args.length + 1];
+                                  parts[0] = "/worth";
+                                  System.arraycopy(args, 0, parts, 1, args.length);
+                                  handleWorthCommand(p, parts);
+                              }
+                              return true;
+                          });
                       }
                   }
               }
@@ -1202,7 +1262,6 @@ jobs:
                       admin.sendMessage(Component.text("[AH] Only admins/OP can use /ah add or /ah admin.", NamedTextColor.RED));
                       return;
                   }
-                  // No extra args (or /ah admin) -> open the Admin AH Listing Chest GUI!
                   if (parts.length < 3 || parts[1].equalsIgnoreCase("admin")) {
                       openAdminAhGui(admin);
                       return;
@@ -1248,7 +1307,6 @@ jobs:
                   Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Admin AH Adder • Drop Items Above", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
                   holder.inv = inv;
 
-                  // Restore any staged items if returning from a dialog
                   for (int i = 0; i < Math.min(45, st.stagedItems.size()); i++) {
                       ItemStack item = st.stagedItems.get(i);
                       if (item != null && !item.getType().isAir()) inv.setItem(i, item.clone());
