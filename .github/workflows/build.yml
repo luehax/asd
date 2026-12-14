@@ -107,6 +107,7 @@ jobs:
 
           public class StrudOrdersAndAhRevamp implements Listener, TabCompleter {
 
+              private static volatile StrudOrdersAndAhRevamp INSTANCE;
               private final Plugin plugin;
               private final File ordersFile, settingsFile, salesLogFile, quickShopFile;
               private YamlConfiguration ordersConfig, settingsConfig, salesLogConfig, quickShopConfig;
@@ -230,6 +231,7 @@ jobs:
               }
 
               public StrudOrdersAndAhRevamp(Plugin plugin) {
+                  INSTANCE = this;
                   this.plugin = plugin;
                   this.ordersFile = new File(plugin.getDataFolder(), "revamped_orders.yml");
                   this.settingsFile = new File(plugin.getDataFolder(), "market_settings.yml");
@@ -1989,9 +1991,12 @@ jobs:
                   }
                   AhListingRef chosen = holder.slotListings.get(slot);
                   if (chosen == null) return;
-                  if (event.isRightClick() && isShulkerMaterial(chosen.item().getType())) {
+                  if ((event.isRightClick() || event.getClick() == ClickType.RIGHT || event.getClick() == ClickType.SHIFT_RIGHT) && isShulkerMaterial(chosen.item().getType())) {
                       player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
-                      openShulkerPreviewGui(player, chosen.item(), null, holder.page, holder.mode);
+                      ItemStack shulkerCopy = chosen.item().clone();
+                      int retPage = holder.page;
+                      AhSortMode retMode = holder.mode;
+                      Bukkit.getScheduler().runTask(plugin, () -> openShulkerPreviewGui(player, shulkerCopy, null, retPage, retMode));
                       return;
                   }
                   if (executeDirectAhPurchase(player, chosen, "[AH] ")) openSortedAhView(player, holder.page, holder.mode);
@@ -2171,10 +2176,12 @@ jobs:
                       return;
                   }
                   if (isUiControlItem(clicked)) return;
-                  if (event.isRightClick() && isShulkerMaterial(clicked.getType())) {
+                  if ((event.isRightClick() || event.getClick() == ClickType.RIGHT || event.getClick() == ClickType.SHIFT_RIGHT) && isShulkerMaterial(clicked.getType())) {
                       event.setCancelled(true);
                       player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
-                      openShulkerPreviewGui(player, clicked, PlainTextComponentSerializer.plainText().serialize(event.getView().title()), 0, AhSortMode.DEFAULT);
+                      ItemStack shulkerCopy = clicked.clone();
+                      String viewTitle = PlainTextComponentSerializer.plainText().serialize(event.getView().title());
+                      Bukkit.getScheduler().runTask(plugin, () -> openShulkerPreviewGui(player, shulkerCopy, viewTitle, 0, AhSortMode.DEFAULT));
                       return;
                   }
 
@@ -2593,6 +2600,20 @@ jobs:
                   Inventory pInv = player.getInventory();
                   for (int i = 0; i < 36; i++) { ItemStack s = pInv.getItem(i); if (s != null && !s.getType().isAir()) pInv.setItem(i, processSingleStackForSell(player, s, totals)); }
                   finishSellSummary(player, totals);
+              }
+
+              public static boolean sellContainerForPlayer(Player seller, Inventory targetInv) {
+                  StrudOrdersAndAhRevamp inst = INSTANCE;
+                  if (inst == null || seller == null || targetInv == null) return false;
+                  SellTotals totals = new SellTotals();
+                  for (int i = 0; i < targetInv.getSize(); i++) {
+                      ItemStack s = targetInv.getItem(i);
+                      if (s != null && !s.getType().isAir()) {
+                          targetInv.setItem(i, inst.processSingleStackForSell(seller, s, totals));
+                      }
+                  }
+                  inst.finishSellSummary(seller, totals);
+                  return true;
               }
               @EventHandler(priority = EventPriority.HIGHEST)
               public void onUnifiedSellGuiClose(InventoryCloseEvent event) {
@@ -3278,6 +3299,14 @@ jobs:
                       src = re.sub(
                           r'((?:public|private|protected)?\s*(?:static\s+)?String\s+format(?:Money|Short|Balance)?\s*\(\s*long\s+(\w+)\s*\)\s*\{)',
                           rf'\1 if (\2 >= 1_000_000_000_000L) return {fq_helper}.formatMoney(\2);',
+                          src
+                      )
+
+                  # 4. Respect cancelled InventoryClickEvent in base plugin (prevents base AH from auto-buying on right-click shulker preview)
+                  if 'InventoryClickEvent' in src:
+                      src = re.sub(
+                          r'(public\s+void\s+\w+\s*\(\s*InventoryClickEvent\s+(\w+)\s*\)\s*\{)(?!\s*if\s*\(\s*\2\.isCancelled\(\))',
+                          r'\1 if (\2.isCancelled()) return;',
                           src
                       )
 
