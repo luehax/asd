@@ -2548,18 +2548,12 @@ jobs:
                   BlockStateMeta bsm = (BlockStateMeta) shulkerItem.getItemMeta();
                   bsm.displayName(Component.text("✦ Regear Shulker #" + kitIndex, NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
                   bsm.lore(List.of(Component.text("Custom PvP Regear Kit (Sins)", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false)));
-                  bsm.getPersistentDataContainer().set(regearNoSellKey, PersistentDataType.BYTE, (byte) 1);
-
                   ShulkerBox box = (ShulkerBox) bsm.getBlockState();
                   Inventory boxInv = box.getInventory();
                   for (Map.Entry<Integer, ItemStack> e : kit.entrySet()) {
                       int s = e.getKey();
                       if (s < 0 || s >= 27 || e.getValue() == null || e.getValue().getType().isAir()) continue;
-                      ItemStack copy = e.getValue().clone();
-                      ItemMeta cm = copy.getItemMeta();
-                      cm.getPersistentDataContainer().set(regearNoSellKey, PersistentDataType.BYTE, (byte) 1);
-                      copy.setItemMeta(cm);
-                      boxInv.setItem(s, copy);
+                      boxInv.setItem(s, e.getValue().clone());
                   }
                   bsm.setBlockState(box);
                   shulkerItem.setItemMeta(bsm);
@@ -3819,12 +3813,8 @@ jobs:
                   if (event.getPlayer() instanceof Player seller && event.getInventory().getHolder() instanceof SellHolder holder) executeSellGui(seller, holder);
               }
               private static class SellTotals { long orderPayout, floorPayout; int orderItems, floorItems; boolean ordersModified; }
-              private boolean isRegearNoSell(ItemStack stack) {
-                  return stack != null && stack.hasItemMeta() && stack.getItemMeta().getPersistentDataContainer().has(regearNoSellKey, PersistentDataType.BYTE);
-              }
               private ItemStack processSingleStackForSell(Player seller, ItemStack stack, SellTotals totals) {
                   if (stack == null || stack.getType().isAir() || isItemExpired(stack, System.currentTimeMillis())) return null;
-                  if (isRegearNoSell(stack)) return stack;
                   if (isNonEmptyShulker(stack)) {
                       ItemStack ret = stack.clone();
                       BlockStateMeta bsm = (BlockStateMeta) ret.getItemMeta();
