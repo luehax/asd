@@ -31,36 +31,18 @@ jobs:
           with open(p, 'r', encoding='utf-8') as f:
               txt = f.read()
           adds = []
-          if '
-  market:' not in txt:
-              adds.append('  market:
-    description: View and manage dynamic market prices
-    usage: /market <item>
-')
-          if '
-  shop:' not in txt:
-              adds.append('  shop:
-    description: Open Personal Quick Shop
-    usage: /shop
-')
-          if '
-  itemshop:' not in txt:
-              adds.append('  itemshop:
-    description: Open Item Shop
-    usage: /itemshop [increase|markup|enchantmarkup|setitem|resetitem|reset|info]
-    aliases: [serveritemshop, ishop]
-')
+          if '\n  market:' not in txt:
+              adds.append('  market:\n    description: View and manage dynamic market prices\n    usage: /market <item>\n')
+          if '\n  shop:' not in txt:
+              adds.append('  shop:\n    description: Open Personal Quick Shop\n    usage: /shop\n')
+          if '\n  itemshop:' not in txt:
+              adds.append('  itemshop:\n    description: Open Item Shop\n    usage: /itemshop [increase|markup|enchantmarkup|setitem|resetitem|reset|info]\n    aliases: [serveritemshop, ishop]\n')
           if adds:
               block = ''.join(adds)
-              if 'commands:
-' in txt:
-                  txt = txt.replace('commands:
-', 'commands:
-' + block, 1)
+              if 'commands:\n' in txt:
+                  txt = txt.replace('commands:\n', 'commands:\n' + block, 1)
               else:
-                  txt = txt.rstrip() + '
-commands:
-' + block
+                  txt = txt.rstrip() + '\ncommands:\n' + block
               with open(p, 'w', encoding='utf-8') as f:
                   f.write(txt)
           PYEOF_YML
