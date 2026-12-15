@@ -143,6 +143,12 @@ jobs:
               private boolean itemShopCatalogCustomized = false;
               private final Map<UUID, Map<Integer, Map<Integer, ItemStack>>> playerRegearKits = new HashMap<>();
               private final Map<UUID, Boolean> regearEditMode = new HashMap<>();
+              private final Map<Integer, Material> regearSupplyCatalog = new LinkedHashMap<>();
+              private boolean regearSupplyCatalogCustomized = false;
+              private final Map<Material, Long> regearSinOverrides = new EnumMap<>(Material.class);
+              private final Map<UUID, RegearPickerMode> regearPickerModes = new HashMap<>();
+              private final Map<UUID, RegearEditorMode> regearEditorModes = new HashMap<>();
+              private final Map<UUID, AdminRegearMode> adminRegearModes = new HashMap<>();
               private final List<Material> alphabeticalItems = new ArrayList<>();
 
               private static final long ANNUAL_WINDOW_MS = 365L * 24L * 60L * 60L * 1000L;
@@ -189,6 +195,24 @@ jobs:
                   BUY("Buy"), CUSTOMIZE("Customize"), RESET("Reset Item");
                   final String label; ItemShopMode(String l) { this.label = l; }
                   ItemShopMode next() { return values()[(ordinal() + 1) % values().length]; }
+              }
+
+              private enum RegearPickerMode {
+                  FULL_STACK("Full Stack"), CUSTOM_AMOUNT("Custom Amount");
+                  final String label; RegearPickerMode(String l) { this.label = l; }
+                  RegearPickerMode next() { return values()[(ordinal() + 1) % values().length]; }
+              }
+
+              private enum RegearEditorMode {
+                  CHANGE_AMOUNT("Custom Amount"), SWAP_ITEM("Change Item"), REMOVE_SLOT("Remove Slot");
+                  final String label; RegearEditorMode(String l) { this.label = l; }
+                  RegearEditorMode next() { return values()[(ordinal() + 1) % values().length]; }
+              }
+
+              private enum AdminRegearMode {
+                  REMOVE("Remove Item"), REPLACE("Change / Replace Item"), SET_PRICE("Set Sin Price");
+                  final String label; AdminRegearMode(String l) { this.label = l; }
+                  AdminRegearMode next() { return values()[(ordinal() + 1) % values().length]; }
               }
 
               private enum FilterMode {
@@ -249,10 +273,35 @@ jobs:
                   RegearSupplyPickerHolder(int k, int s) { this.kitIndex = k; this.targetSlot = s; }
                   @Override public Inventory getInventory() { return inv; }
               }
+              private static class RegearAmountHolder implements InventoryHolder {
+                  final int kitIndex, targetSlot;
+                  final Material material;
+                  int amount;
+                  final boolean returnToPicker;
+                  Inventory inv;
+                  RegearAmountHolder(int k, int s, Material m, int a, boolean rtp) {
+                      this.kitIndex = k; this.targetSlot = s; this.material = m; this.amount = a; this.returnToPicker = rtp;
+                  }
+                  @Override public Inventory getInventory() { return inv; }
+              }
+              private static class AdminRegearSupplyHolder implements InventoryHolder {
+                  final int returnKitIndex, returnSlot;
+                  Inventory inv;
+                  AdminRegearSupplyHolder(int k, int s) { this.returnKitIndex = k; this.returnSlot = s; }
+                  @Override public Inventory getInventory() { return inv; }
+              }
               private static class QuickShopPickerHolder implements InventoryHolder {
-                  final int targetShopSlot, page; final String searchQuery; final boolean forOrder; final boolean forAdminItemShop; Inventory inv;
-                  QuickShopPickerHolder(int s, int p, String q, boolean f) { this(s, p, q, f, false); }
-                  QuickShopPickerHolder(int s, int p, String q, boolean f, boolean a) { this.targetShopSlot = s; this.page = p; this.searchQuery = q == null ? "" : q; this.forOrder = f; this.forAdminItemShop = a; }
+                  final int targetShopSlot, page; final String searchQuery;
+                  final boolean forOrder, forAdminItemShop, forAdminRegear;
+                  final int regearRetKit, regearRetSlot;
+                  Inventory inv;
+                  QuickShopPickerHolder(int s, int p, String q, boolean f) { this(s, p, q, f, false, false, -1, -1); }
+                  QuickShopPickerHolder(int s, int p, String q, boolean f, boolean a) { this(s, p, q, f, a, false, -1, -1); }
+                  QuickShopPickerHolder(int s, int p, String q, boolean f, boolean a, boolean ar, int rk, int rs) {
+                      this.targetShopSlot = s; this.page = p; this.searchQuery = q == null ? "" : q;
+                      this.forOrder = f; this.forAdminItemShop = a; this.forAdminRegear = ar;
+                      this.regearRetKit = rk; this.regearRetSlot = rs;
+                  }
                   @Override public Inventory getInventory() { return inv; }
               }
               private static class SortedAhHolder implements InventoryHolder {
@@ -609,7 +658,7 @@ jobs:
               public void onLegacyGuiRedirect(InventoryOpenEvent event) {
                   if (!(event.getPlayer() instanceof Player player)) return;
                   InventoryHolder h = event.getInventory().getHolder();
-                  if (h instanceof SellHolder || h instanceof OrdersHolder || h instanceof QuickShopHolder || h instanceof ServerShopHolder || h instanceof AdminItemShopHolder || h instanceof RegearHubHolder || h instanceof RegearEditorHolder || h instanceof RegearSupplyPickerHolder || h instanceof RegearHubHolder || h instanceof RegearEditorHolder || h instanceof RegearSupplyPickerHolder || h instanceof ShulkerPreviewHolder
+                  if (h instanceof SellHolder || h instanceof OrdersHolder || h instanceof QuickShopHolder || h instanceof ServerShopHolder || h instanceof AdminItemShopHolder || h instanceof RegearHubHolder || h instanceof RegearEditorHolder || h instanceof RegearSupplyPickerHolder || h instanceof RegearAmountHolder || h instanceof AdminRegearSupplyHolder || h instanceof ShulkerPreviewHolder
                           || h instanceof QuickShopPickerHolder || h instanceof WorthListHolder
                           || h instanceof SortedAhHolder || h instanceof AdminAhGuiHolder || h instanceof AdminAhManageHolder) return;
                   String title = PlainTextComponentSerializer.plainText().serialize(event.getView().title());
@@ -1404,22 +1453,27 @@ jobs:
               }
 
               public void openQuickShopItemPicker(Player player, int targetShopSlot, int page, String searchQuery, boolean forOrder) {
-                  openQuickShopItemPicker(player, targetShopSlot, page, searchQuery, forOrder, false);
+                  openQuickShopItemPicker(player, targetShopSlot, page, searchQuery, forOrder, false, false, -1, -1);
               }
 
               public void openQuickShopItemPicker(Player player, int targetShopSlot, int page, String searchQuery, boolean forOrder, boolean forAdminItemShop) {
+                  openQuickShopItemPicker(player, targetShopSlot, page, searchQuery, forOrder, forAdminItemShop, false, -1, -1);
+              }
+
+              public void openQuickShopItemPicker(Player player, int targetShopSlot, int page, String searchQuery, boolean forOrder, boolean forAdminItemShop, boolean forAdminRegear, int regearRetKit, int regearRetSlot) {
                   String q = (searchQuery == null) ? "" : searchQuery.trim();
                   String qLower = q.toLowerCase(Locale.ROOT);
                   List<Material> filtered = new ArrayList<>();
                   for (Material m : alphabeticalItems) {
+                      if (forAdminRegear && isShulkerMaterial(m)) continue; // Prevent nesting shulkers inside shulkers
                       if (qLower.isEmpty() || formatMat(m).toLowerCase(Locale.ROOT).contains(qLower) || m.name().toLowerCase(Locale.ROOT).contains(qLower.replace(" ", "_"))) filtered.add(m);
                   }
                   int perPage = 45, maxPages = Math.max(1, (int) Math.ceil((double) filtered.size() / perPage));
                   int safePage = Math.max(0, Math.min(page, maxPages - 1));
-                  String prefix = forAdminItemShop ? "Add to ItemShop" : (forOrder ? "Order Item" : "Select Item");
+                  String prefix = forAdminRegear ? "Add Regear Supply" : (forAdminItemShop ? "Add to ItemShop" : (forOrder ? "Order Item" : "Select Item"));
                   String titleStr = q.isEmpty() ? (prefix + " A-Z (Page " + (safePage + 1) + "/" + maxPages + ")") : ("Search: " + q + " (" + filtered.size() + " found)");
 
-                  QuickShopPickerHolder holder = new QuickShopPickerHolder(targetShopSlot, safePage, q, forOrder, forAdminItemShop);
+                  QuickShopPickerHolder holder = new QuickShopPickerHolder(targetShopSlot, safePage, q, forOrder, forAdminItemShop, forAdminRegear, regearRetKit, regearRetSlot);
                   Inventory inv = Bukkit.createInventory(holder, 54, Component.text(titleStr, NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
                   holder.inv = inv;
 
@@ -1429,7 +1483,10 @@ jobs:
                       ItemStack icon = new ItemStack(mat);
                       ItemMeta meta = icon.getItemMeta();
                       meta.displayName(Component.text(formatMat(mat), NamedTextColor.YELLOW, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
-                      meta.lore(List.of(Component.text(forAdminItemShop ? "Click to add to global /itemshop" : (forOrder ? "Click to order & choose enchants" : "Click to select & configure"), NamedTextColor.GREEN).decoration(TextDecoration.ITALIC, false)));
+                      String clickLore = forAdminRegear ? "Click to set in global Regear Supplies"
+                              : (forAdminItemShop ? "Click to add to global /itemshop"
+                              : (forOrder ? "Click to order & choose enchants" : "Click to select & configure"));
+                      meta.lore(List.of(Component.text(clickLore, NamedTextColor.GREEN).decoration(TextDecoration.ITALIC, false)));
                       meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
                       meta.getPersistentDataContainer().set(pickerMatKey, PersistentDataType.STRING, mat.name());
                       icon.setItemMeta(meta);
@@ -1439,14 +1496,16 @@ jobs:
                   ItemStack filler = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
                   for (int i = 45; i < 54; i++) inv.setItem(i, filler);
                   if (safePage > 0) inv.setItem(45, menuBtn(Material.ARROW, "Previous Page", List.of("Go to Page " + safePage), "QPICK_PREV"));
-                  inv.setItem(48, menuBtn(Material.RED_BED, forAdminItemShop ? "Back to OP Editor" : (forOrder ? "Back to Orders" : "Back to Quick Shop"), List.of(forAdminItemShop ? "Return to OP Item Shop Editor" : (forOrder ? "Return to /orders" : "Return to your Quick Shop")), "QPICK_BACK"));
+                  String backLabel = forAdminRegear ? "Back to OP Regear Editor" : (forAdminItemShop ? "Back to OP Editor" : (forOrder ? "Back to Orders" : "Back to Quick Shop"));
+                  String backDesc = forAdminRegear ? "Return to OP Regear Supply Editor" : (forAdminItemShop ? "Return to OP Item Shop Editor" : (forOrder ? "Return to /orders" : "Return to your Quick Shop"));
+                  inv.setItem(48, menuBtn(Material.RED_BED, backLabel, List.of(backDesc), "QPICK_BACK"));
                   inv.setItem(49, menuBtn(Material.OAK_SIGN, "Search Items", q.isEmpty() ? List.of("Click to search items by name (A-Z)") : List.of("Current Search: " + q, "Click to type a new search"), "QPICK_SEARCH"));
                   if (!q.isEmpty()) inv.setItem(50, menuBtn(Material.BARRIER, "Clear Search", List.of("Show all items A-Z"), "QPICK_CLEAR"));
                   if (safePage < maxPages - 1) inv.setItem(53, menuBtn(Material.ARROW, "Next Page", List.of("Go to Page " + (safePage + 2)), "QPICK_NEXT"));
                   player.openInventory(inv);
               }
 
-              public void openQuickShopPickerSearchDialog(Player player, int targetShopSlot, boolean forOrder, boolean forAdminItemShop) {
+              public void openQuickShopPickerSearchDialog(Player player, int targetShopSlot, boolean forOrder, boolean forAdminItemShop, boolean forAdminRegear, int regearRetKit, int regearRetSlot) {
                   player.closeInventory();
                   Bukkit.getScheduler().runTask(plugin, () -> {
                       if (!player.isOnline()) return;
@@ -1454,15 +1513,15 @@ jobs:
                               DialogAction.customClick((response, audience) -> {
                                   if (audience instanceof Player p) {
                                       String q = response.getText("qpick_query");
-                                      Bukkit.getScheduler().runTask(plugin, () -> openQuickShopItemPicker(p, targetShopSlot, 0, q == null ? "" : q.trim(), forOrder, forAdminItemShop));
+                                      Bukkit.getScheduler().runTask(plugin, () -> openQuickShopItemPicker(p, targetShopSlot, 0, q == null ? "" : q.trim(), forOrder, forAdminItemShop, forAdminRegear, regearRetKit, regearRetSlot));
                                   }
                               }, ClickCallback.Options.builder().uses(1).build()));
                       ActionButton cancelBtn = ActionButton.create(Component.text("Cancel", NamedTextColor.RED), null, 130,
-                              DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openQuickShopItemPicker(p, targetShopSlot, 0, "", forOrder, forAdminItemShop)); }, ClickCallback.Options.builder().uses(1).build()));
-                      String dlgTitle = forAdminItemShop ? "Search Items to Add" : (forOrder ? "Search Order Items" : "Search Quick Shop Items");
+                              DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openQuickShopItemPicker(p, targetShopSlot, 0, "", forOrder, forAdminItemShop, forAdminRegear, regearRetKit, regearRetSlot)); }, ClickCallback.Options.builder().uses(1).build()));
+                      String dlgTitle = forAdminRegear ? "Search Regear Supplies" : (forAdminItemShop ? "Search Items to Add" : (forOrder ? "Search Order Items" : "Search Quick Shop Items"));
                       player.showDialog(Dialog.create(b -> b.empty()
                               .base(DialogBase.builder(Component.text(dlgTitle, NamedTextColor.WHITE))
-                                      .body(List.of(DialogBody.plainMessage(Component.text("Type part of any item name to filter A-Z (e.g. elytra, chestplate, netherite):", NamedTextColor.GRAY))))
+                                      .body(List.of(DialogBody.plainMessage(Component.text("Type part of any item name to filter A-Z (e.g. pearl, cobweb, chorus, crystal):", NamedTextColor.GRAY))))
                                       .inputs(List.of(DialogInput.text("qpick_query", Component.text("Item Name")).build())).build())
                               .type(DialogType.confirmation(searchBtn, cancelBtn))));
                   });
@@ -1486,15 +1545,16 @@ jobs:
                       if (act != null) {
                           player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
                           switch (act) {
-                              case "QPICK_PREV" -> openQuickShopItemPicker(player, holder.targetShopSlot, holder.page - 1, holder.searchQuery, holder.forOrder, holder.forAdminItemShop);
-                              case "QPICK_NEXT" -> openQuickShopItemPicker(player, holder.targetShopSlot, holder.page + 1, holder.searchQuery, holder.forOrder, holder.forAdminItemShop);
+                              case "QPICK_PREV" -> openQuickShopItemPicker(player, holder.targetShopSlot, holder.page - 1, holder.searchQuery, holder.forOrder, holder.forAdminItemShop, holder.forAdminRegear, holder.regearRetKit, holder.regearRetSlot);
+                              case "QPICK_NEXT" -> openQuickShopItemPicker(player, holder.targetShopSlot, holder.page + 1, holder.searchQuery, holder.forOrder, holder.forAdminItemShop, holder.forAdminRegear, holder.regearRetKit, holder.regearRetSlot);
                               case "QPICK_BACK" -> {
-                                  if (holder.forAdminItemShop) openAdminItemShopGui(player);
+                                  if (holder.forAdminRegear) openAdminRegearSupplyGui(player, holder.regearRetKit, holder.regearRetSlot);
+                                  else if (holder.forAdminItemShop) openAdminItemShopGui(player);
                                   else if (holder.forOrder) openOrdersMain(player);
                                   else openQuickShop(player);
                               }
-                              case "QPICK_CLEAR" -> openQuickShopItemPicker(player, holder.targetShopSlot, 0, "", holder.forOrder, holder.forAdminItemShop);
-                              case "QPICK_SEARCH" -> openQuickShopPickerSearchDialog(player, holder.targetShopSlot, holder.forOrder, holder.forAdminItemShop);
+                              case "QPICK_CLEAR" -> openQuickShopItemPicker(player, holder.targetShopSlot, 0, "", holder.forOrder, holder.forAdminItemShop, holder.forAdminRegear, holder.regearRetKit, holder.regearRetSlot);
+                              case "QPICK_SEARCH" -> openQuickShopPickerSearchDialog(player, holder.targetShopSlot, holder.forOrder, holder.forAdminItemShop, holder.forAdminRegear, holder.regearRetKit, holder.regearRetSlot);
                           }
                           return;
                       }
@@ -1502,7 +1562,9 @@ jobs:
                       if (matName != null) {
                           Material chosen = Material.matchMaterial(matName);
                           if (chosen != null && chosen.isItem() && !chosen.isAir()) {
-                              if (holder.forAdminItemShop) {
+                              if (holder.forAdminRegear) {
+                                  setGlobalRegearSupplyEntry(player, holder.targetShopSlot, chosen, holder.regearRetKit, holder.regearRetSlot);
+                              } else if (holder.forAdminItemShop) {
                                   addGlobalItemShopEntry(player, holder.targetShopSlot, chosen);
                               } else {
                                   player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.3f);
@@ -1514,7 +1576,9 @@ jobs:
                   }
                   Material fallback = clicked.getType();
                   if (fallback.isItem() && !fallback.isAir() && !fallback.name().endsWith("_STAINED_GLASS_PANE")) {
-                      if (holder.forAdminItemShop) {
+                      if (holder.forAdminRegear) {
+                          setGlobalRegearSupplyEntry(player, holder.targetShopSlot, fallback, holder.regearRetKit, holder.regearRetSlot);
+                      } else if (holder.forAdminItemShop) {
                           addGlobalItemShopEntry(player, holder.targetShopSlot, fallback);
                       } else {
                           player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.3f);
@@ -2234,7 +2298,7 @@ jobs:
               private boolean isAllowedRegearSupply(Material mat) {
                   if (mat == null || !mat.isItem() || mat.isAir()) return false;
                   String n = mat.name();
-                  // Strictly no armor, no elytra, no shulkers inside shulkers
+                  // Strictly no armor, no elytra, no shulkers inside shulkers by default
                   if (n.endsWith("_HELMET") || n.endsWith("_CHESTPLATE") || n.endsWith("_LEGGINGS") || n.endsWith("_BOOTS")
                           || n.endsWith("SHULKER_BOX") || mat == Material.ELYTRA || mat == Material.TURTLE_HELMET) {
                       return false;
@@ -2242,14 +2306,14 @@ jobs:
                   return true;
               }
 
-              private List<Material> getApprovedRegearSupplies() {
+              private void initDefaultRegearSupplyCatalog() {
+                  regearSupplyCatalog.clear();
                   LinkedHashSet<Material> allowed = new LinkedHashSet<>();
                   for (Material m : itemShopCatalog.values()) {
                       if (isAllowedRegearSupply(m) && getApplicableEnchantments(m).isEmpty()) {
                           allowed.add(m);
                       }
                   }
-                  // Ensure core PvP consumables are always available even if OP tweaked catalog
                   for (Material core : List.of(
                           Material.TOTEM_OF_UNDYING, Material.GOLDEN_APPLE, Material.ENDER_PEARL,
                           Material.END_CRYSTAL, Material.RESPAWN_ANCHOR, Material.OBSIDIAN, Material.GLOWSTONE,
@@ -2258,10 +2322,32 @@ jobs:
                   )) {
                       if (isAllowedRegearSupply(core)) allowed.add(core);
                   }
-                  return new ArrayList<>(allowed);
+                  int slot = 0;
+                  for (Material m : allowed) {
+                      if (slot >= 45) break;
+                      regearSupplyCatalog.put(slot++, m);
+                  }
+              }
+
+              private void setGlobalRegearSupplyEntry(Player admin, int slot, Material mat, int retKit, int retSlot) {
+                  if (!admin.isOp() || slot < 0 || slot >= 45 || mat == null || !mat.isItem() || mat.isAir() || isShulkerMaterial(mat)) return;
+                  regearSupplyCatalog.put(slot, mat);
+                  regearSupplyCatalogCustomized = true;
+                  saveAdminSettings();
+                  admin.playSound(admin.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.4f);
+                  admin.sendMessage(Component.text("[Regear OP] ", NamedTextColor.GOLD)
+                          .append(Component.text("Set slot #" + (slot + 1) + " to " + formatMat(mat) + " in Regear Supplies for all players!", NamedTextColor.GREEN)));
+                  openAdminRegearSupplyGui(admin, retKit, retSlot);
               }
 
               private long getRegearItemSinCost(Material mat, int amount) {
+                  if (mat == null || mat.isAir()) return 0L;
+                  int safeAmt = Math.max(1, amount);
+                  Long stackOverride = regearSinOverrides.get(mat);
+                  if (stackOverride != null && stackOverride > 0L) {
+                      double perUnit = (double) stackOverride / Math.max(1, mat.getMaxStackSize());
+                      return Math.max(1L, Math.round(perUnit * safeAmt));
+                  }
                   double perUnit = switch (mat) {
                       case TOTEM_OF_UNDYING -> 15.0;
                       case RESPAWN_ANCHOR, END_CRYSTAL -> 150.0 / 64.0;
@@ -2273,7 +2359,7 @@ jobs:
                       case ENDER_CHEST -> 10.0;
                       default -> 0.5;
                   };
-                  return Math.max(1L, Math.round(perUnit * Math.max(1, amount)));
+                  return Math.max(1L, Math.round(perUnit * safeAmt));
               }
 
               private Map<Integer, ItemStack> getPlayerRegearKit(UUID uuid, int kitIndex) {
@@ -2308,7 +2394,7 @@ jobs:
                   long sins = Math.max(0L, getCoreSins(player.getUniqueId()));
                   inv.setItem(13, menuBtn(Material.NETHER_STAR, "Your Sins: " + formatShortNumber(sins),
                           List.of("Exact: " + String.format(Locale.US, "%,d", sins) + " Sins",
-                                  "Customize 2 supply shulkers (no armor)",
+                                  "Customize 2 supply shulkers",
                                   "Buy a pre-organized copy anytime!"), null));
 
                   inv.setItem(20, menuBtn(Material.ANVIL, "Mode: " + (editMode ? "Edit Layout" : "Buy Copy"),
@@ -2316,6 +2402,11 @@ jobs:
                                   editMode ? "• Edit Layout (click shulker to customize)" : "• Buy Copy (click shulker to buy)"),
                           "REGEAR_TOGGLE_MODE"));
                   inv.setItem(22, menuBtn(Material.ARROW, "⬅ Back to Item Shop", List.of("Return to /itemshop"), "REGEAR_BACK_IS"));
+                  if (player.isOp()) {
+                      inv.setItem(26, menuBtn(Material.STICK, "OP Editor (Edit Regear Supplies)",
+                              List.of("OP Only: Add, change, remove, or reprice", "Regear Shulker supply items for ALL players"),
+                              "REGEAR_OP_EDIT"));
+                  }
                   player.openInventory(inv);
               }
 
@@ -2351,6 +2442,7 @@ jobs:
                   player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
 
                   if ("REGEAR_BACK_IS".equals(act)) { openServerItemShop(player); return; }
+                  if ("REGEAR_OP_EDIT".equals(act) && player.isOp()) { openAdminRegearSupplyGui(player, -1, -1); return; }
                   if ("REGEAR_TOGGLE_MODE".equals(act)) {
                       regearEditMode.put(player.getUniqueId(), !regearEditMode.getOrDefault(player.getUniqueId(), false));
                       openRegearHub(player);
@@ -2373,6 +2465,7 @@ jobs:
                   Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Edit Regear Shulker #" + kitIndex, NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
                   holder.inv = inv;
 
+                  RegearEditorMode edMode = regearEditorModes.getOrDefault(player.getUniqueId(), RegearEditorMode.CHANGE_AMOUNT);
                   Map<Integer, ItemStack> kit = getPlayerRegearKit(player.getUniqueId(), kitIndex);
                   for (int i = 0; i < 27; i++) {
                       ItemStack saved = kit.get(i);
@@ -2387,11 +2480,16 @@ jobs:
                           ItemStack icon = saved.clone();
                           ItemMeta meta = icon.getItemMeta();
                           long itemSins = getRegearItemSinCost(icon.getType(), icon.getAmount());
-                          meta.lore(List.of(
-                                  Component.text("Cost: ", NamedTextColor.GRAY).append(Component.text(itemSins + " Sins", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false),
-                                  Component.text("Left-Click: Change stack amount", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false),
-                                  Component.text("Right-Click: Remove slot", NamedTextColor.RED).decoration(TextDecoration.ITALIC, false)
-                          ));
+                          List<Component> lore = new ArrayList<>();
+                          lore.add(Component.text("Amount: ", NamedTextColor.GRAY).append(Component.text(icon.getAmount() + "x", NamedTextColor.AQUA, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false));
+                          lore.add(Component.text("Cost: ", NamedTextColor.GRAY).append(Component.text(itemSins + " Sins", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false));
+                          lore.add(Component.empty());
+                          lore.add(Component.text("Left-Click: ", NamedTextColor.YELLOW).append(Component.text(edMode.label, NamedTextColor.WHITE)).decoration(TextDecoration.ITALIC, false));
+                          if (icon.getType().getMaxStackSize() > 1) {
+                              lore.add(Component.text("Right-Click: ", NamedTextColor.GREEN).append(Component.text("Customize amount", NamedTextColor.WHITE)).decoration(TextDecoration.ITALIC, false));
+                          }
+                          lore.add(Component.text("Shift + Right-Click: ", NamedTextColor.RED).append(Component.text("Remove slot", NamedTextColor.WHITE)).decoration(TextDecoration.ITALIC, false));
+                          meta.lore(lore);
                           icon.setItemMeta(meta);
                           inv.setItem(i, icon);
                       }
@@ -2403,8 +2501,20 @@ jobs:
                   long totalSins = calculateRegearKitSinCost(kit);
                   inv.setItem(45, menuBtn(Material.ARROW, "⬅ Back to Regear Kits", List.of("Return to Regear Hub"), "REDIT_BACK"));
                   inv.setItem(47, menuBtn(Material.TNT, "Clear All Slots", List.of("Wipes all 27 slots of this kit"), "REDIT_CLEAR"));
+
+                  List<String> modeLore = new ArrayList<>();
+                  modeLore.add("Click to switch (Bedrock friendly!)");
+                  for (RegearEditorMode m : RegearEditorMode.values()) modeLore.add((m == edMode ? "• " : "  ") + m.label);
+                  inv.setItem(48, menuBtn(Material.ANVIL, "Mode: " + edMode.label, modeLore, "REDIT_MODE"));
+
                   inv.setItem(49, menuBtn(Material.EMERALD, "Buy Copy (" + (kit.isEmpty() ? "Empty" : formatShortNumber(totalSins) + " Sins") + ")",
                           List.of("Purchases a pre-organized shulker box", "matching the exact 27 slots above!"), "REDIT_BUY"));
+
+                  if (player.isOp()) {
+                      inv.setItem(53, menuBtn(Material.STICK, "OP Editor (Edit Regear Supplies)",
+                              List.of("OP Only: Add, change, remove, or reprice", "Regear Shulker supply items for ALL players"),
+                              "REDIT_OP_EDIT"));
+                  }
                   player.openInventory(inv);
               }
 
@@ -2433,7 +2543,12 @@ jobs:
                               saveRegearKits();
                               openRegearEditor(player, holder.kitIndex);
                           }
+                          case "REDIT_MODE" -> {
+                              regearEditorModes.put(player.getUniqueId(), regearEditorModes.getOrDefault(player.getUniqueId(), RegearEditorMode.CHANGE_AMOUNT).next());
+                              openRegearEditor(player, holder.kitIndex);
+                          }
                           case "REDIT_BUY" -> executeRegearKitPurchase(player, holder.kitIndex);
+                          case "REDIT_OP_EDIT" -> { if (player.isOp()) openAdminRegearSupplyGui(player, holder.kitIndex, -1); }
                       }
                       return;
                   }
@@ -2445,12 +2560,20 @@ jobs:
 
                   if (existing == null) {
                       openRegearSupplyPicker(player, holder.kitIndex, slot);
-                  } else if (event.isRightClick()) {
+                      return;
+                  }
+
+                  RegearEditorMode edMode = regearEditorModes.getOrDefault(player.getUniqueId(), RegearEditorMode.CHANGE_AMOUNT);
+                  if (event.getClick() == ClickType.SHIFT_RIGHT || (edMode == RegearEditorMode.REMOVE_SLOT && !event.isRightClick())) {
                       kit.remove(slot);
                       saveRegearKits();
                       openRegearEditor(player, holder.kitIndex);
-                  } else if (existing.getType().getMaxStackSize() > 1) {
-                      openRegearAmountDialog(player, holder.kitIndex, slot, existing.getType(), existing.getAmount());
+                  } else if (event.isRightClick() || edMode == RegearEditorMode.CHANGE_AMOUNT) {
+                      if (existing.getType().getMaxStackSize() > 1) {
+                          openRegearAmountGui(player, holder.kitIndex, slot, existing.getType(), existing.getAmount(), false);
+                      } else {
+                          openRegearSupplyPicker(player, holder.kitIndex, slot);
+                      }
                   } else {
                       openRegearSupplyPicker(player, holder.kitIndex, slot);
                   }
@@ -2461,18 +2584,40 @@ jobs:
                   Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Pick Supply Item (Slot #" + (targetSlot + 1) + ")", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
                   holder.inv = inv;
 
-                  List<Material> supplies = getApprovedRegearSupplies();
-                  for (int i = 0; i < Math.min(45, supplies.size()); i++) {
-                      Material mat = supplies.get(i);
+                  RegearPickerMode pickMode = regearPickerModes.getOrDefault(player.getUniqueId(), RegearPickerMode.FULL_STACK);
+
+                  for (Map.Entry<Integer, Material> entry : regearSupplyCatalog.entrySet()) {
+                      int i = entry.getKey();
+                      Material mat = entry.getValue();
+                      if (i < 0 || i >= 45 || mat == null || !mat.isItem() || mat.isAir() || isShulkerMaterial(mat)) continue;
                       int fullAmt = mat.getMaxStackSize();
                       long fullCost = getRegearItemSinCost(mat, fullAmt);
                       ItemStack icon = new ItemStack(mat, fullAmt);
                       ItemMeta meta = icon.getItemMeta();
                       meta.displayName(Component.text(formatMat(mat), NamedTextColor.AQUA, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
-                      meta.lore(List.of(
-                              Component.text("Full Stack (" + fullAmt + "x): ", NamedTextColor.GRAY).append(Component.text(fullCost + " Sins", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false),
-                              Component.text("Click to place in slot #" + (targetSlot + 1), NamedTextColor.GREEN).decoration(TextDecoration.ITALIC, false)
-                      ));
+                      List<Component> lore = new ArrayList<>();
+                      lore.add(Component.text(fullAmt > 1 ? ("Full Stack (" + fullAmt + "x): ") : "Price (1x): ", NamedTextColor.GRAY)
+                              .append(Component.text(fullCost + " Sins", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false));
+                      if (fullAmt > 1) {
+                          long oneCost = getRegearItemSinCost(mat, 1);
+                          lore.add(Component.text("1x Cost: ", NamedTextColor.GRAY).append(Component.text(oneCost + " Sins", NamedTextColor.LIGHT_PURPLE)).decoration(TextDecoration.ITALIC, false));
+                      }
+                      lore.add(Component.empty());
+                      if (fullAmt > 1) {
+                          if (pickMode == RegearPickerMode.CUSTOM_AMOUNT) {
+                              lore.add(Component.text("Click: ", NamedTextColor.GREEN, TextDecoration.BOLD)
+                                      .append(Component.text("Choose custom amount (1–" + fullAmt + ")", NamedTextColor.WHITE).decoration(TextDecoration.BOLD, false)).decoration(TextDecoration.ITALIC, false));
+                          } else {
+                              lore.add(Component.text("Left-Click: ", NamedTextColor.GREEN, TextDecoration.BOLD)
+                                      .append(Component.text("Place full stack (" + fullAmt + "x)", NamedTextColor.WHITE).decoration(TextDecoration.BOLD, false)).decoration(TextDecoration.ITALIC, false));
+                              lore.add(Component.text("Right-Click: ", NamedTextColor.YELLOW, TextDecoration.BOLD)
+                                      .append(Component.text("Choose custom amount (1–" + fullAmt + ")", NamedTextColor.WHITE).decoration(TextDecoration.BOLD, false)).decoration(TextDecoration.ITALIC, false));
+                          }
+                      } else {
+                          lore.add(Component.text("Click to place in slot #" + (targetSlot + 1), NamedTextColor.GREEN).decoration(TextDecoration.ITALIC, false));
+                      }
+                      meta.lore(lore);
+                      meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
                       icon.setItemMeta(meta);
                       inv.setItem(i, icon);
                       holder.slotMats.put(i, mat);
@@ -2480,7 +2625,20 @@ jobs:
 
                   ItemStack border = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
                   for (int i = 45; i < 54; i++) inv.setItem(i, border);
+
+                  List<String> modeLore = new ArrayList<>();
+                  modeLore.add("Click to switch (Bedrock friendly!)");
+                  for (RegearPickerMode m : RegearPickerMode.values()) modeLore.add((m == pickMode ? "• " : "  ") + m.label);
+                  inv.setItem(47, menuBtn(Material.ANVIL, "Mode: " + pickMode.label, modeLore, "RPICK_MODE"));
                   inv.setItem(49, menuBtn(Material.ARROW, "⬅ Back to Editor", List.of("Return to Regear Shulker Editor"), "RPICK_BACK"));
+
+                  if (player.isOp()) {
+                      inv.setItem(53, menuBtn(Material.STICK, "OP Editor (Edit Regear Supplies)",
+                              List.of("OP Only: Edit Regear Supplies for ALL players",
+                                      "• Click empty slot to add any item",
+                                      "• Click item to remove, replace, or set Sin price"),
+                              "RPICK_OP_EDIT"));
+                  }
                   player.openInventory(inv);
               }
 
@@ -2494,17 +2652,135 @@ jobs:
                   if (event.getClickedInventory() != event.getView().getTopInventory()) return;
 
                   int slot = event.getRawSlot();
-                  if (slot == 49) {
+                  ItemStack clicked = event.getCurrentItem();
+                  if (clicked == null || clicked.getType().isAir()) return;
+
+                  if (slot >= 45) {
+                      if (!clicked.hasItemMeta()) return;
+                      String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
+                      if (act == null) return;
                       player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
-                      openRegearEditor(player, holder.kitIndex);
+                      switch (act) {
+                          case "RPICK_BACK" -> openRegearEditor(player, holder.kitIndex);
+                          case "RPICK_MODE" -> {
+                              regearPickerModes.put(player.getUniqueId(), regearPickerModes.getOrDefault(player.getUniqueId(), RegearPickerMode.FULL_STACK).next());
+                              openRegearSupplyPicker(player, holder.kitIndex, holder.targetSlot);
+                          }
+                          case "RPICK_OP_EDIT" -> {
+                              if (player.isOp()) openAdminRegearSupplyGui(player, holder.kitIndex, holder.targetSlot);
+                          }
+                      }
                       return;
                   }
+
                   Material mat = holder.slotMats.get(slot);
                   if (mat == null) return;
+
+                  RegearPickerMode pickMode = regearPickerModes.getOrDefault(player.getUniqueId(), RegearPickerMode.FULL_STACK);
+                  boolean wantsCustom = (mat.getMaxStackSize() > 1) && (event.isRightClick() || pickMode == RegearPickerMode.CUSTOM_AMOUNT);
+                  if (wantsCustom) {
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.3f);
+                      int startAmt = Math.min(16, mat.getMaxStackSize());
+                      ItemStack prev = getPlayerRegearKit(player.getUniqueId(), holder.kitIndex).get(holder.targetSlot);
+                      if (prev != null && prev.getType() == mat) startAmt = prev.getAmount();
+                      openRegearAmountGui(player, holder.kitIndex, holder.targetSlot, mat, startAmt, true);
+                      return;
+                  }
+
                   player.playSound(player.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.4f);
                   getPlayerRegearKit(player.getUniqueId(), holder.kitIndex).put(holder.targetSlot, new ItemStack(mat, mat.getMaxStackSize()));
                   saveRegearKits();
                   openRegearEditor(player, holder.kitIndex);
+              }
+
+              // ==================== BEDROCK-FRIENDLY REGEAR AMOUNT SELECTOR GUI ====================
+
+              public void openRegearAmountGui(Player player, int kitIndex, int targetSlot, Material mat, int currentAmt, boolean returnToPicker) {
+                  int max = Math.max(1, mat.getMaxStackSize());
+                  int safeAmt = Math.max(1, Math.min(max, currentAmt));
+                  RegearAmountHolder holder = new RegearAmountHolder(kitIndex, targetSlot, mat, safeAmt, returnToPicker);
+                  Inventory inv = Bukkit.createInventory(holder, 27, Component.text("Set Amount: " + formatMat(mat), NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
+                  holder.inv = inv;
+
+                  ItemStack filler = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
+                  for (int i = 0; i < 27; i++) inv.setItem(i, filler);
+
+                  // Row 1: Quick Presets (100% single-tap Bedrock friendly)
+                  inv.setItem(1, menuBtn(Material.PAPER, "Set 1x", List.of("Cost: " + getRegearItemSinCost(mat, 1) + " Sins"), "RAMT_SET_1"));
+                  if (max >= 4) inv.setItem(2, menuBtn(Material.PAPER, "Set 4x", List.of("Cost: " + getRegearItemSinCost(mat, 4) + " Sins"), "RAMT_SET_4"));
+                  if (max >= 8) inv.setItem(3, menuBtn(Material.PAPER, "Set 8x", List.of("Cost: " + getRegearItemSinCost(mat, 8) + " Sins"), "RAMT_SET_8"));
+                  if (max >= 16) inv.setItem(5, menuBtn(Material.PAPER, "Set 16x", List.of("Cost: " + getRegearItemSinCost(mat, 16) + " Sins"), "RAMT_SET_16"));
+                  if (max >= 32) inv.setItem(6, menuBtn(Material.PAPER, "Set 32x", List.of("Cost: " + getRegearItemSinCost(mat, 32) + " Sins"), "RAMT_SET_32"));
+                  inv.setItem(7, menuBtn(Material.GOLD_INGOT, "Set Max (" + max + "x)", List.of("Cost: " + getRegearItemSinCost(mat, max) + " Sins"), "RAMT_SET_" + max));
+
+                  // Row 2: Fine Adjusters & Live Item Preview
+                  inv.setItem(10, menuBtn(Material.RED_CONCRETE, "-16", List.of("Subtract 16"), "RAMT_ADD_-16"));
+                  inv.setItem(11, menuBtn(Material.ORANGE_CONCRETE, "-8", List.of("Subtract 8"), "RAMT_ADD_-8"));
+                  inv.setItem(12, menuBtn(Material.YELLOW_CONCRETE, "-1", List.of("Subtract 1"), "RAMT_ADD_-1"));
+
+                  long cost = getRegearItemSinCost(mat, safeAmt);
+                  ItemStack preview = new ItemStack(mat, safeAmt);
+                  ItemMeta pm = preview.getItemMeta();
+                  pm.displayName(Component.text(formatMat(mat) + " (" + safeAmt + "x)", NamedTextColor.AQUA, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                  pm.lore(List.of(
+                          Component.text("Selected Amount: ", NamedTextColor.GRAY).append(Component.text(safeAmt + " / " + max, NamedTextColor.YELLOW, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false),
+                          Component.text("Sin Cost: ", NamedTextColor.GRAY).append(Component.text(cost + " Sins", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false),
+                          Component.empty(),
+                          Component.text("Click Confirm below to save!", NamedTextColor.GREEN).decoration(TextDecoration.ITALIC, false)
+                  ));
+                  pm.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
+                  preview.setItemMeta(pm);
+                  inv.setItem(13, preview);
+
+                  inv.setItem(14, menuBtn(Material.LIME_CONCRETE, "+1", List.of("Add 1"), "RAMT_ADD_1"));
+                  inv.setItem(15, menuBtn(Material.GREEN_CONCRETE, "+8", List.of("Add 8"), "RAMT_ADD_8"));
+                  inv.setItem(16, menuBtn(Material.EMERALD_BLOCK, "+16", List.of("Add 16"), "RAMT_ADD_16"));
+
+                  // Row 3: Back, Type Exact Number (Java Dialog), & Confirm
+                  inv.setItem(18, menuBtn(Material.ARROW, "⬅ Back", List.of(returnToPicker ? "Return to Supply Picker" : "Return to Shulker Editor"), "RAMT_BACK"));
+                  inv.setItem(21, menuBtn(Material.OAK_SIGN, "Type Exact Number", List.of("Type any exact amount (1–" + max + ")"), "RAMT_TYPE"));
+                  inv.setItem(22, menuBtn(Material.LIME_WOOL, "Confirm (" + safeAmt + "x — " + cost + " Sins)",
+                          List.of("Place " + safeAmt + "x " + formatMat(mat) + " into slot #" + (targetSlot + 1)), "RAMT_CONFIRM"));
+                  player.openInventory(inv);
+              }
+
+              @EventHandler public void onRegearAmountDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof RegearAmountHolder) event.setCancelled(true); }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onRegearAmountClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player player)) return;
+                  if (!(event.getView().getTopInventory().getHolder() instanceof RegearAmountHolder holder)) return;
+                  event.setCancelled(true);
+                  if (event.getClickedInventory() != event.getView().getTopInventory()) return;
+
+                  ItemStack clicked = event.getCurrentItem();
+                  if (clicked == null || !clicked.hasItemMeta()) return;
+                  String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
+                  if (act == null) return;
+
+                  int max = Math.max(1, holder.material.getMaxStackSize());
+                  if ("RAMT_BACK".equals(act)) {
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.1f);
+                      if (holder.returnToPicker) openRegearSupplyPicker(player, holder.kitIndex, holder.targetSlot);
+                      else openRegearEditor(player, holder.kitIndex);
+                  } else if ("RAMT_TYPE".equals(act)) {
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      openRegearAmountDialog(player, holder.kitIndex, holder.targetSlot, holder.material, holder.amount);
+                  } else if ("RAMT_CONFIRM".equals(act)) {
+                      player.playSound(player.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.4f);
+                      getPlayerRegearKit(player.getUniqueId(), holder.kitIndex).put(holder.targetSlot, new ItemStack(holder.material, holder.amount));
+                      saveRegearKits();
+                      openRegearEditor(player, holder.kitIndex);
+                  } else if (act.startsWith("RAMT_SET_")) {
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.3f);
+                      int val = Math.max(1, Math.min(max, Integer.parseInt(act.substring("RAMT_SET_".length()))));
+                      openRegearAmountGui(player, holder.kitIndex, holder.targetSlot, holder.material, val, holder.returnToPicker);
+                  } else if (act.startsWith("RAMT_ADD_")) {
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.25f);
+                      int delta = Integer.parseInt(act.substring("RAMT_ADD_".length()));
+                      int val = Math.max(1, Math.min(max, holder.amount + delta));
+                      openRegearAmountGui(player, holder.kitIndex, holder.targetSlot, holder.material, val, holder.returnToPicker);
+                  }
               }
 
               public void openRegearAmountDialog(Player player, int kitIndex, int slot, Material mat, int currentAmt) {
@@ -2522,11 +2798,162 @@ jobs:
                                   }
                               }, ClickCallback.Options.builder().uses(1).build()));
                       ActionButton cancelBtn = ActionButton.create(Component.text("Back", NamedTextColor.RED), null, 130,
-                              DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openRegearEditor(p, kitIndex)); }, ClickCallback.Options.builder().uses(1).build()));
+                              DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openRegearAmountGui(p, kitIndex, slot, mat, currentAmt, false)); }, ClickCallback.Options.builder().uses(1).build()));
                       player.showDialog(Dialog.create(b -> b.empty()
                               .base(DialogBase.builder(Component.text("Set Amount — " + formatMat(mat), NamedTextColor.WHITE))
                                       .body(List.of(DialogBody.plainMessage(Component.text("Enter stack size (1–" + mat.getMaxStackSize() + "):", NamedTextColor.GRAY))))
                                       .inputs(List.of(DialogInput.text("regear_amt", Component.text("Amount")).initial(String.valueOf(currentAmt)).build())).build())
+                              .type(DialogType.confirmation(saveBtn, cancelBtn))));
+                  });
+              }
+
+              // ==================== OP REGEAR SUPPLY EDITOR (STICK GUI) ====================
+
+              public void openAdminRegearSupplyGui(Player admin, int returnKitIndex, int returnSlot) {
+                  if (!admin.isOp()) { openRegearHub(admin); return; }
+                  AdminRegearSupplyHolder holder = new AdminRegearSupplyHolder(returnKitIndex, returnSlot);
+                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("OP Regear Supply Editor", NamedTextColor.RED, TextDecoration.BOLD));
+                  holder.inv = inv;
+
+                  AdminRegearMode opMode = adminRegearModes.getOrDefault(admin.getUniqueId(), AdminRegearMode.REMOVE);
+
+                  for (int i = 0; i < 45; i++) {
+                      Material mat = regearSupplyCatalog.get(i);
+                      if (mat == null) {
+                          ItemStack emptySlot = new ItemStack(Material.GRAY_STAINED_GLASS_PANE);
+                          ItemMeta em = emptySlot.getItemMeta();
+                          em.displayName(Component.text("+ Add Supply Item", NamedTextColor.GREEN, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                          em.lore(List.of(
+                                  Component.text("Click to add any item here", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                                  Component.text("for ALL players in Regear Shulkers", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false)
+                          ));
+                          em.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
+                          emptySlot.setItemMeta(em);
+                          inv.setItem(i, emptySlot);
+                      } else {
+                          int max = Math.max(1, mat.getMaxStackSize());
+                          long stackSins = getRegearItemSinCost(mat, max);
+                          ItemStack icon = new ItemStack(mat, max);
+                          ItemMeta meta = icon.getItemMeta();
+                          meta.displayName(Component.text(formatMat(mat), NamedTextColor.AQUA, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                          meta.lore(List.of(
+                                  Component.text((max > 1 ? "Full Stack (" + max + "x): " : "Price (1x): "), NamedTextColor.GRAY)
+                                          .append(Component.text(stackSins + " Sins", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false),
+                                  Component.empty(),
+                                  Component.text("Left-Click: ", NamedTextColor.RED, TextDecoration.BOLD).append(Component.text(opMode.label, NamedTextColor.WHITE).decoration(TextDecoration.BOLD, false)).decoration(TextDecoration.ITALIC, false),
+                                  Component.text("Right-Click: ", NamedTextColor.YELLOW, TextDecoration.BOLD).append(Component.text("Change / Replace item", NamedTextColor.WHITE).decoration(TextDecoration.BOLD, false)).decoration(TextDecoration.ITALIC, false),
+                                  Component.text("Shift + Right-Click: ", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD).append(Component.text("Set Sin price", NamedTextColor.WHITE).decoration(TextDecoration.BOLD, false)).decoration(TextDecoration.ITALIC, false)
+                          ));
+                          meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
+                          icon.setItemMeta(meta);
+                          inv.setItem(i, icon);
+                      }
+                  }
+
+                  ItemStack filler = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
+                  for (int i = 45; i < 54; i++) inv.setItem(i, filler);
+                  inv.setItem(45, menuBtn(Material.ARROW, "⬅ Back", List.of("Return to Regear menu"), "AREGEAR_BACK"));
+
+                  List<String> modeLore = new ArrayList<>();
+                  modeLore.add("Click to switch (Bedrock friendly!)");
+                  for (AdminRegearMode m : AdminRegearMode.values()) modeLore.add((m == opMode ? "• " : "  ") + m.label);
+                  inv.setItem(47, menuBtn(Material.ANVIL, "Mode: " + opMode.label, modeLore, "AREGEAR_MODE"));
+
+                  inv.setItem(49, menuBtn(Material.TNT, "Reset Default Supplies", List.of("Restores default Regear supply items", "and default Sin prices for all players"), "AREGEAR_RESET"));
+                  admin.openInventory(inv);
+              }
+
+              @EventHandler public void onAdminRegearSupplyDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof AdminRegearSupplyHolder) event.setCancelled(true); }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onAdminRegearSupplyClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player admin)) return;
+                  if (!(event.getView().getTopInventory().getHolder() instanceof AdminRegearSupplyHolder holder)) return;
+                  event.setCancelled(true);
+                  if (!admin.isOp()) { admin.closeInventory(); return; }
+                  if (event.getClickedInventory() == null || event.getClickedInventory() != event.getView().getTopInventory()) return;
+
+                  int slot = event.getRawSlot();
+                  ItemStack clicked = event.getCurrentItem();
+                  if (clicked == null || clicked.getType().isAir()) return;
+
+                  if (slot >= 45) {
+                      if (!clicked.hasItemMeta()) return;
+                      String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
+                      if ("AREGEAR_BACK".equals(act)) {
+                          admin.playSound(admin.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                          if (holder.returnKitIndex > 0 && holder.returnSlot >= 0) openRegearSupplyPicker(admin, holder.returnKitIndex, holder.returnSlot);
+                          else if (holder.returnKitIndex > 0) openRegearEditor(admin, holder.returnKitIndex);
+                          else openRegearHub(admin);
+                      } else if ("AREGEAR_MODE".equals(act)) {
+                          admin.playSound(admin.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                          adminRegearModes.put(admin.getUniqueId(), adminRegearModes.getOrDefault(admin.getUniqueId(), AdminRegearMode.REMOVE).next());
+                          openAdminRegearSupplyGui(admin, holder.returnKitIndex, holder.returnSlot);
+                      } else if ("AREGEAR_RESET".equals(act)) {
+                          initDefaultRegearSupplyCatalog();
+                          regearSupplyCatalogCustomized = false;
+                          regearSinOverrides.clear();
+                          saveAdminSettings();
+                          admin.playSound(admin.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.3f);
+                          admin.sendMessage(Component.text("[Regear OP] Restored the default Regear supply list & Sin prices for all players.", NamedTextColor.YELLOW));
+                          openAdminRegearSupplyGui(admin, holder.returnKitIndex, holder.returnSlot);
+                      }
+                      return;
+                  }
+
+                  Material existing = regearSupplyCatalog.get(slot);
+                  if (existing == null) {
+                      admin.playSound(admin.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.25f);
+                      openQuickShopItemPicker(admin, slot, 0, "", false, false, true, holder.returnKitIndex, holder.returnSlot);
+                      return;
+                  }
+
+                  AdminRegearMode opMode = adminRegearModes.getOrDefault(admin.getUniqueId(), AdminRegearMode.REMOVE);
+                  if (event.getClick() == ClickType.SHIFT_RIGHT || (opMode == AdminRegearMode.SET_PRICE && !event.isRightClick())) {
+                      admin.playSound(admin.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.25f);
+                      openAdminRegearPriceDialog(admin, existing, holder.returnKitIndex, holder.returnSlot);
+                  } else if (event.isRightClick() || opMode == AdminRegearMode.REPLACE) {
+                      admin.playSound(admin.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.25f);
+                      openQuickShopItemPicker(admin, slot, 0, "", false, false, true, holder.returnKitIndex, holder.returnSlot);
+                  } else {
+                      regearSupplyCatalog.remove(slot);
+                      regearSupplyCatalogCustomized = true;
+                      saveAdminSettings();
+                      admin.playSound(admin.getLocation(), Sound.ENTITY_ITEM_BREAK, 0.8f, 1.1f);
+                      admin.sendMessage(Component.text("[Regear OP] ", NamedTextColor.GOLD)
+                              .append(Component.text("Removed " + formatMat(existing) + " from Regear Supplies for all players!", NamedTextColor.RED)));
+                      openAdminRegearSupplyGui(admin, holder.returnKitIndex, holder.returnSlot);
+                  }
+              }
+
+              public void openAdminRegearPriceDialog(Player admin, Material mat, int returnKitIndex, int returnSlot) {
+                  admin.closeInventory();
+                  Bukkit.getScheduler().runTask(plugin, () -> {
+                      if (!admin.isOnline()) return;
+                      int max = Math.max(1, mat.getMaxStackSize());
+                      long curPrice = getRegearItemSinCost(mat, max);
+                      ActionButton saveBtn = ActionButton.create(Component.text("Save Sin Price", NamedTextColor.GREEN), null, 155,
+                              DialogAction.customClick((response, audience) -> {
+                                  if (audience instanceof Player p && p.isOp()) {
+                                      try {
+                                          long val = parseMoneyInput(response.getText("regear_sin_price").trim());
+                                          if (val > 0L) {
+                                              regearSinOverrides.put(mat, val);
+                                              saveAdminSettings();
+                                              p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.4f);
+                                              p.sendMessage(Component.text("[Regear OP] ", NamedTextColor.GOLD)
+                                                      .append(Component.text("Set " + formatMat(mat) + " (" + max + "x) price to " + val + " Sins!", NamedTextColor.GREEN)));
+                                          }
+                                      } catch (Exception ignored) {}
+                                      Bukkit.getScheduler().runTask(plugin, () -> openAdminRegearSupplyGui(p, returnKitIndex, returnSlot));
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build()));
+                      ActionButton cancelBtn = ActionButton.create(Component.text("Back", NamedTextColor.RED), null, 130,
+                              DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openAdminRegearSupplyGui(p, returnKitIndex, returnSlot)); }, ClickCallback.Options.builder().uses(1).build()));
+                      admin.showDialog(Dialog.create(b -> b.empty()
+                              .base(DialogBase.builder(Component.text("Sin Price — " + formatMat(mat), NamedTextColor.WHITE))
+                                      .body(List.of(DialogBody.plainMessage(Component.text("Enter Sins price for " + (max > 1 ? ("a full stack (" + max + "x)") : "1x") + " (partial stacks scale automatically):", NamedTextColor.GRAY))))
+                                      .inputs(List.of(DialogInput.text("regear_sin_price", Component.text("Sins")).initial(String.valueOf(curPrice)).build())).build())
                               .type(DialogType.confirmation(saveBtn, cancelBtn))));
                   });
               }
@@ -3329,7 +3756,7 @@ jobs:
               public void onAhClickHandler(InventoryClickEvent event) {
                   if (!(event.getWhoClicked() instanceof Player player)) return;
                   InventoryHolder h = event.getInventory().getHolder();
-                  if (h instanceof OrdersHolder || h instanceof SellHolder || h instanceof WorthListHolder || h instanceof QuickShopHolder || h instanceof ServerShopHolder || h instanceof AdminItemShopHolder
+                  if (h instanceof OrdersHolder || h instanceof SellHolder || h instanceof WorthListHolder || h instanceof QuickShopHolder || h instanceof ServerShopHolder || h instanceof AdminItemShopHolder || h instanceof RegearHubHolder || h instanceof RegearEditorHolder || h instanceof RegearSupplyPickerHolder || h instanceof RegearAmountHolder || h instanceof AdminRegearSupplyHolder
                           || h instanceof QuickShopPickerHolder || h instanceof SortedAhHolder || h instanceof AdminAhGuiHolder || h instanceof AdminAhManageHolder) return;
                   if (event.getClickedInventory() != event.getView().getTopInventory()) return;
 
@@ -4359,7 +4786,7 @@ jobs:
                                       String[] parts = raw.split(":");
                                       Material m = Material.valueOf(parts[0]);
                                       int amt = Math.max(1, Math.min(m.getMaxStackSize(), Integer.parseInt(parts[1])));
-                                      if (s >= 0 && s < 27 && isAllowedRegearSupply(m)) slots.put(s, new ItemStack(m, amt));
+                                      if (s >= 0 && s < 27 && !isShulkerMaterial(m) && (isAllowedRegearSupply(m) || regearSupplyCatalog.containsValue(m))) slots.put(s, new ItemStack(m, amt));
                                   } catch (Exception ignored) {}
                               }
                               kits.put(kitIdx, slots);
@@ -4419,6 +4846,25 @@ jobs:
                   } else {
                       initDefaultItemShopCatalog();
                   }
+                  regearSinOverrides.clear();
+                  ConfigurationSection rSinSec = settingsConfig.getConfigurationSection("regearSinOverrides");
+                  if (rSinSec != null) for (String key : rSinSec.getKeys(false)) {
+                      try { Material m = Material.valueOf(key); long v = rSinSec.getLong(key, 0L); if (v > 0L) regearSinOverrides.put(m, v); } catch (Exception ignored) {}
+                  }
+                  regearSupplyCatalogCustomized = settingsConfig.getBoolean("regearSupplyCatalogCustomized", false);
+                  regearSupplyCatalog.clear();
+                  ConfigurationSection rCatSec = settingsConfig.getConfigurationSection("regearSupplyCatalog");
+                  if (regearSupplyCatalogCustomized) {
+                      if (rCatSec != null) for (String slotKey : rCatSec.getKeys(false)) {
+                          try {
+                              int s = Integer.parseInt(slotKey);
+                              Material m = Material.valueOf(rCatSec.getString(slotKey));
+                              if (s >= 0 && s < 45 && m.isItem() && !m.isAir() && !isShulkerMaterial(m)) regearSupplyCatalog.put(s, m);
+                          } catch (Exception ignored) {}
+                      }
+                  } else {
+                      initDefaultRegearSupplyCatalog();
+                  }
               }
               private void saveAdminSettings() {
                   settingsConfig = new YamlConfiguration();
@@ -4433,6 +4879,9 @@ jobs:
                   for (Map.Entry<Material, Long> e : itemShopItemOverrides.entrySet()) settingsConfig.set("itemShopOverrides." + e.getKey().name(), e.getValue());
                   settingsConfig.set("itemShopCatalogCustomized", itemShopCatalogCustomized);
                   for (Map.Entry<Integer, Material> e : itemShopCatalog.entrySet()) settingsConfig.set("itemShopCatalog." + e.getKey(), e.getValue().name());
+                  for (Map.Entry<Material, Long> e : regearSinOverrides.entrySet()) settingsConfig.set("regearSinOverrides." + e.getKey().name(), e.getValue());
+                  settingsConfig.set("regearSupplyCatalogCustomized", regearSupplyCatalogCustomized);
+                  for (Map.Entry<Integer, Material> e : regearSupplyCatalog.entrySet()) settingsConfig.set("regearSupplyCatalog." + e.getKey(), e.getValue().name());
                   try { settingsConfig.save(settingsFile); } catch (IOException ignored) {}
               }
               private void loadOrders() {
