@@ -32,7 +32,7 @@ jobs:
               printf "\n  shop:\n    description: Open Personal Quick Shop\n    usage: /shop\n" >> "$PLUGIN_YML"
             fi
             if ! grep -q "^  itemshop:" "$PLUGIN_YML"; then
-              printf "\n  itemshop:\n    description: Open Server Item Shop (Money Sink)\n    usage: /itemshop\n    aliases: [serveritemshop, ishop]\n" >> "$PLUGIN_YML"
+              printf "\n  itemshop:\n    description: Open Item Shop\n    usage: /itemshop [increase|markup|enchantmarkup|reset|info]\n    aliases: [serveritemshop, ishop]\n" >> "$PLUGIN_YML"
             fi
           fi
 
@@ -112,8 +112,8 @@ jobs:
 
               private static volatile StrudOrdersAndAhRevamp INSTANCE;
               private final Plugin plugin;
-              private final File ordersFile, settingsFile, salesLogFile, quickShopFile;
-              private YamlConfiguration ordersConfig, settingsConfig, salesLogConfig, quickShopConfig;
+              private final File ordersFile, settingsFile, salesLogFile, quickShopFile, itemShopPresetsFile;
+              private YamlConfiguration ordersConfig, settingsConfig, salesLogConfig, quickShopConfig, itemShopPresetsConfig;
 
               private final Map<Material, Double> manualBaseOverrides = new EnumMap<>(Material.class);
               private final Map<Material, Double> staticFloorCache = new EnumMap<>(Material.class);
@@ -122,6 +122,8 @@ jobs:
               private final Set<Material> rareMarketItems = EnumSet.noneOf(Material.class);
               private final Map<UUID, Map<Integer, QuickShopEntry>> playerQuickShops = new HashMap<>();
               private final Map<UUID, QuickShopMode> quickShopModes = new HashMap<>();
+              private final Map<UUID, Map<Material, QuickShopEntry>> playerItemShopPresets = new HashMap<>();
+              private final Map<UUID, ItemShopMode> itemShopModes = new HashMap<>();
               private final List<Material> alphabeticalItems = new ArrayList<>();
 
               private static final long ANNUAL_WINDOW_MS = 365L * 24L * 60L * 60L * 1000L;
@@ -162,6 +164,12 @@ jobs:
                   BUY("Buy"), EDIT("Edit Enchants"), REMOVE("Remove");
                   final String label; QuickShopMode(String l) { this.label = l; }
                   QuickShopMode next() { return values()[(ordinal() + 1) % values().length]; }
+              }
+
+              private enum ItemShopMode {
+                  BUY("Buy"), CUSTOMIZE("Customize"), RESET("Reset Item");
+                  final String label; ItemShopMode(String l) { this.label = l; }
+                  ItemShopMode next() { return values()[(ordinal() + 1) % values().length]; }
               }
 
               private enum FilterMode {
@@ -245,6 +253,7 @@ jobs:
                   this.settingsFile = new File(plugin.getDataFolder(), "market_settings.yml");
                   this.salesLogFile = new File(plugin.getDataFolder(), "sales_log.yml");
                   this.quickShopFile = new File(plugin.getDataFolder(), "quick_shop.yml");
+                  this.itemShopPresetsFile = new File(plugin.getDataFolder(), "item_shop_presets.yml");
                   this.orderIdKey = new NamespacedKey(plugin, "revamped_order_id");
                   this.actionKey = new NamespacedKey(plugin, "revamped_order_action");
                   this.sinExpiresKey = new NamespacedKey("strudssinshop", "sin_expires_at");
@@ -257,6 +266,7 @@ jobs:
                   loadAdminSettings();
                   loadSalesLog();
                   loadQuickShops();
+                  loadItemShopPresets();
                   registerCommandHooks();
                   Bukkit.getScheduler().runTask(plugin, this::registerCommandHooks);
 
@@ -318,9 +328,10 @@ jobs:
                       PluginCommand itemShopCmd = jp.getCommand("itemshop");
                       if (itemShopCmd != null) {
                           itemShopCmd.setExecutor((sender, cmd, label, args) -> {
-                              if (sender instanceof Player p) openServerItemShop(p);
+                              if (sender instanceof Player p) handleItemShopCommand(p, args);
                               return true;
                           });
+                          itemShopCmd.setTabCompleter(this);
                       }
                       for (String balName : List.of("bal", "balance")) {
                           PluginCommand balCmd = jp.getCommand(balName);
@@ -561,6 +572,19 @@ jobs:
                       for (String sub : List.of("log", "cap", "lock", "unlock", "rare", "tax", "setprice", "resetprice", "resetall")) if (sub.startsWith(p)) out.add(sub);
                       for (Material m : alphabeticalItems) {
                           if (m.name().toLowerCase(Locale.ROOT).startsWith(p)) { out.add(m.name().toLowerCase(Locale.ROOT)); if (out.size() >= 30) break; }
+                      }
+                  }
+                  if (cmdName.equals("itemshop") || cmdName.equals("serveritemshop") || cmdName.equals("ishop")) {
+                      if (sender.isOp()) {
+                          if (args.length == 1) {
+                              String p = args[0].toLowerCase(Locale.ROOT);
+                              for (String sub : List.of("increase", "markup", "enchantmarkup", "reset", "info")) {
+                                  if (sub.startsWith(p)) out.add(sub);
+                              }
+                          } else if (args.length == 2) {
+                              if (args[0].equalsIgnoreCase("increase")) out.addAll(List.of("10%", "25%", "50%", "100%"));
+                              else if (args[0].equalsIgnoreCase("markup") || args[0].equalsIgnoreCase("enchantmarkup")) out.addAll(List.of("1.25", "1.5", "2.0", "3.0", "5.0"));
+                          }
                       }
                   }
                   return out;
@@ -1154,7 +1178,7 @@ jobs:
                   inv.setItem(48, menuBtn(Material.BOOK, "Refresh Prices", List.of("Reload live /ah stock & prices"), "QSHOP_REFRESH"));
                   inv.setItem(49, menuBtn(Material.CHEST, "Open Auction House", List.of("Browse all /ah listings"), "QSHOP_OPEN_AH"));
                   inv.setItem(50, menuBtn(Material.EMERALD, "Open /orders", List.of("Place or fill bulk buy orders"), "QSHOP_OPEN_ORDERS"));
-                  inv.setItem(53, menuBtn(Material.ARROW, "Server Item Shop ➔", List.of("Buy custom-enchanted Diamond Gear & PvP supplies", "Live market prices (1.25x worth • Money Sink)", "Shortcut: /itemshop"), "QSHOP_OPEN_ITEMSHOP"));
+                  inv.setItem(53, menuBtn(Material.ARROW, "Item Shop ➔", List.of("Buy custom-enchanted Diamond Gear & PvP supplies", "Left-Click to buy • Right-Click to customize!", "Shortcut: /itemshop"), "QSHOP_OPEN_ITEMSHOP"));
                   player.openInventory(inv);
               }
 
@@ -1479,10 +1503,108 @@ jobs:
 
 
 
-              // ==================== SERVER ITEM SHOP (/itemshop — MONEY SINK) ====================
+              // ==================== ITEM SHOP (/itemshop — PER-PLAYER CUSTOMIZABLE) ====================
 
-              private static final double SERVER_SHOP_ITEM_MARKUP = 1.25;
-              private static final double SERVER_SHOP_ENCHANT_MARKUP = 1.50;
+              private double serverShopItemMarkup = 1.25;
+              private double serverShopEnchantMarkup = 1.50;
+
+              private void handleItemShopCommand(Player p, String[] args) {
+                  if (args == null || args.length == 0 || !p.isOp()) {
+                      openServerItemShop(p);
+                      return;
+                  }
+                  String sub = args[0].toLowerCase(Locale.ROOT);
+                  switch (sub) {
+                      case "info" -> p.sendMessage(Component.text("[ItemShop] ", NamedTextColor.DARK_PURPLE)
+                              .append(Component.text("Item Markup: ", NamedTextColor.GRAY))
+                              .append(Component.text(trim(serverShopItemMarkup) + "x worth", NamedTextColor.GREEN, TextDecoration.BOLD))
+                              .append(Component.text(" | Enchant Markup: ", NamedTextColor.GRAY))
+                              .append(Component.text(trim(serverShopEnchantMarkup) + "x", NamedTextColor.AQUA, TextDecoration.BOLD)));
+                      case "reset" -> {
+                          serverShopItemMarkup = 1.25;
+                          serverShopEnchantMarkup = 1.50;
+                          saveAdminSettings();
+                          p.sendMessage(Component.text("[ItemShop] Reset all prices to default (1.25x items, 1.50x enchants).", NamedTextColor.GREEN));
+                      }
+                      case "increase", "add", "boost" -> {
+                          if (args.length < 2) {
+                              p.sendMessage(Component.text("[ItemShop] Usage: /itemshop increase <percent> (e.g. /itemshop increase 25%)", NamedTextColor.YELLOW));
+                              return;
+                          }
+                          try {
+                              double pct = Double.parseDouble(args[1].replace("%", "").trim());
+                              if (pct <= -90.0 || pct > 1000.0) throw new NumberFormatException();
+                              double factor = 1.0 + (pct / 100.0);
+                              serverShopItemMarkup = Math.max(0.1, Math.min(100.0, serverShopItemMarkup * factor));
+                              serverShopEnchantMarkup = Math.max(0.1, Math.min(100.0, serverShopEnchantMarkup * factor));
+                              saveAdminSettings();
+                              p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.35f);
+                              p.sendMessage(Component.text("[ItemShop] ", NamedTextColor.DARK_PURPLE)
+                                      .append(Component.text("Adjusted all /itemshop prices by " + (pct >= 0 ? "+" : "") + trim(pct) + "%! ", NamedTextColor.GREEN))
+                                      .append(Component.text("(Now " + trim(serverShopItemMarkup) + "x items, " + trim(serverShopEnchantMarkup) + "x enchants)", NamedTextColor.GOLD)));
+                          } catch (Exception ex) {
+                              p.sendMessage(Component.text("[ItemShop] Invalid percent. Example: /itemshop increase 25%", NamedTextColor.RED));
+                          }
+                      }
+                      case "markup", "set", "mult" -> {
+                          if (args.length < 2) {
+                              p.sendMessage(Component.text("[ItemShop] Usage: /itemshop markup <multiplier> (e.g. /itemshop markup 2.0)", NamedTextColor.YELLOW));
+                              return;
+                          }
+                          try {
+                              double mult = Double.parseDouble(args[1].replace("x", "").replace("X", "").trim());
+                              if (mult < 0.1 || mult > 100.0) throw new NumberFormatException();
+                              serverShopItemMarkup = mult;
+                              saveAdminSettings();
+                              p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.35f);
+                              p.sendMessage(Component.text("[ItemShop] Set all /itemshop item prices to ", NamedTextColor.GREEN)
+                                      .append(Component.text(trim(serverShopItemMarkup) + "x live /worth", NamedTextColor.GOLD, TextDecoration.BOLD))
+                                      .append(Component.text("!", NamedTextColor.GREEN)));
+                          } catch (Exception ex) {
+                              p.sendMessage(Component.text("[ItemShop] Invalid multiplier (0.1–100.0). Example: /itemshop markup 2.0", NamedTextColor.RED));
+                          }
+                      }
+                      case "enchantmarkup", "enchants" -> {
+                          if (args.length < 2) {
+                              p.sendMessage(Component.text("[ItemShop] Usage: /itemshop enchantmarkup <multiplier> (e.g. /itemshop enchantmarkup 2.5)", NamedTextColor.YELLOW));
+                              return;
+                          }
+                          try {
+                              double mult = Double.parseDouble(args[1].replace("x", "").replace("X", "").trim());
+                              if (mult < 0.1 || mult > 100.0) throw new NumberFormatException();
+                              serverShopEnchantMarkup = mult;
+                              saveAdminSettings();
+                              p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.35f);
+                              p.sendMessage(Component.text("[ItemShop] Set /itemshop enchantment prices to ", NamedTextColor.GREEN)
+                                      .append(Component.text(trim(serverShopEnchantMarkup) + "x", NamedTextColor.GOLD, TextDecoration.BOLD))
+                                      .append(Component.text("!", NamedTextColor.GREEN)));
+                          } catch (Exception ex) {
+                              p.sendMessage(Component.text("[ItemShop] Invalid multiplier (0.1–100.0).", NamedTextColor.RED));
+                          }
+                      }
+                      default -> p.sendMessage(Component.text("[ItemShop] OP Usage: /itemshop increase <percent> | /itemshop markup <mult> | /itemshop enchantmarkup <mult> | /itemshop info | /itemshop reset", NamedTextColor.YELLOW));
+                  }
+              }
+
+              private QuickShopEntry getPlayerItemShopPreset(UUID uuid, Material mat) {
+                  Map<Material, QuickShopEntry> map = playerItemShopPresets.get(uuid);
+                  if (map != null && map.containsKey(mat)) {
+                      QuickShopEntry saved = map.get(mat);
+                      QuickShopEntry copy = new QuickShopEntry(mat);
+                      copy.amount = Math.max(1, Math.min(mat.getMaxStackSize(), saved.amount));
+                      copy.enchants.putAll(saved.enchants);
+                      return copy;
+                  }
+                  return new QuickShopEntry(mat);
+              }
+
+              private void savePlayerItemShopPreset(UUID uuid, QuickShopEntry entry) {
+                  QuickShopEntry copy = new QuickShopEntry(entry.material);
+                  copy.amount = Math.max(1, Math.min(entry.material.getMaxStackSize(), entry.amount));
+                  copy.enchants.putAll(entry.enchants);
+                  playerItemShopPresets.computeIfAbsent(uuid, k -> new EnumMap<>(Material.class)).put(entry.material, copy);
+                  saveItemShopPresets();
+              }
 
               private long getServerShopUnitBasePrice(Material mat) {
                   long worth = getLiveMarketUnitWorth(mat);
@@ -1501,7 +1623,7 @@ jobs:
                           default -> 100L;
                       };
                   }
-                  return Math.max(10L, Math.round(worth * SERVER_SHOP_ITEM_MARKUP));
+                  return Math.max(10L, Math.round(worth * serverShopItemMarkup));
               }
 
               private long getServerShopTotalPrice(QuickShopEntry draft) {
@@ -1509,13 +1631,13 @@ jobs:
                   ItemStack preview = buildConfiguredPreviewStack(draft);
                   long enchCost = (draft.enchants == null || draft.enchants.isEmpty())
                           ? 0L
-                          : Math.round(calculateGearEnchantAndTrimBonus(preview) * SERVER_SHOP_ENCHANT_MARKUP);
+                          : Math.round(calculateGearEnchantAndTrimBonus(preview) * serverShopEnchantMarkup);
                   return (unitBase + enchCost) * Math.max(1, draft.amount);
               }
 
               public void openServerItemShop(Player player) {
                   ServerShopHolder holder = new ServerShopHolder();
-                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Server Item Shop (Money Sink)", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
+                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Item Shop", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
                   holder.inv = inv;
 
                   ItemStack filler = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
@@ -1526,52 +1648,61 @@ jobs:
                           Material.DIAMOND_HELMET, Material.DIAMOND_CHESTPLATE, Material.DIAMOND_LEGGINGS,
                           Material.DIAMOND_BOOTS, Material.DIAMOND_SWORD, Material.DIAMOND_AXE, Material.DIAMOND_PICKAXE
                   };
-                  for (int i = 0; i < row1.length; i++) placeServerShopItem(inv, holder, 10 + i, row1[i], true);
+                  for (int i = 0; i < row1.length; i++) placeServerShopItem(player, inv, holder, 10 + i, row1[i], true);
 
                   // Row 2: Ranged & Combat Gear (Slots 19-23)
                   Material[] row2 = {
                           Material.BOW, Material.CROSSBOW, Material.SHIELD, Material.TRIDENT, Material.MACE
                   };
-                  for (int i = 0; i < row2.length; i++) placeServerShopItem(inv, holder, 19 + i, row2[i], true);
+                  for (int i = 0; i < row2.length; i++) placeServerShopItem(player, inv, holder, 19 + i, row2[i], true);
 
                   // Row 3: PvP Consumables & Crystal Supplies (Slots 28-34)
                   Material[] row3 = {
                           Material.GOLDEN_APPLE, Material.ENDER_PEARL, Material.EXPERIENCE_BOTTLE,
                           Material.FIREWORK_ROCKET, Material.OBSIDIAN, Material.END_CRYSTAL, Material.RESPAWN_ANCHOR
                   };
-                  for (int i = 0; i < row3.length; i++) placeServerShopItem(inv, holder, 28 + i, row3[i], false);
+                  for (int i = 0; i < row3.length; i++) placeServerShopItem(player, inv, holder, 28 + i, row3[i], false);
 
                   // Row 4: Utility & Base Supplies (Slots 37-43)
                   Material[] row4 = {
                           Material.GLOWSTONE, Material.TOTEM_OF_UNDYING, Material.SHULKER_BOX,
                           Material.COBWEB, Material.WATER_BUCKET, Material.LAVA_BUCKET, Material.COOKED_BEEF
                   };
-                  for (int i = 0; i < row4.length; i++) placeServerShopItem(inv, holder, 37 + i, row4[i], false);
+                  for (int i = 0; i < row4.length; i++) placeServerShopItem(player, inv, holder, 37 + i, row4[i], false);
 
-                  // Row 6: Navigation & Balance
+                  // Row 6: Navigation, Mode Toggle (Bedrock-friendly), & Balance
                   inv.setItem(45, menuBtn(Material.ARROW, "⬅ Back to Quick Shop", List.of("Return to Quick Shop (/ah)"), "SSHOP_BACK"));
+                  ItemShopMode mode = itemShopModes.getOrDefault(player.getUniqueId(), ItemShopMode.BUY);
+                  List<String> modeLore = new ArrayList<>();
+                  modeLore.add("Click to switch (Bedrock friendly!)");
+                  for (ItemShopMode m : ItemShopMode.values()) modeLore.add((m == mode ? "• " : "  ") + m.label);
+                  inv.setItem(47, menuBtn(Material.ANVIL, "Mode: " + mode.label, modeLore, "SSHOP_MODE"));
+
                   long bal = getBalance(player.getUniqueId());
                   inv.setItem(49, menuBtn(Material.EMERALD, "Your Balance: " + formatMoney(bal),
-                          List.of("Exact: $" + String.format(Locale.US, "%,d", bal), "Server Shop prices are 1.25x live /worth"), null));
+                          List.of("Exact: $" + String.format(Locale.US, "%,d", bal), "Left-Click item to Buy • Right-Click to Customize"), null));
 
                   player.openInventory(inv);
               }
 
-              private void placeServerShopItem(Inventory inv, ServerShopHolder holder, int slot, Material mat, boolean enchantable) {
-                  long price = getServerShopUnitBasePrice(mat);
-                  ItemStack icon = new ItemStack(mat);
+              private void placeServerShopItem(Player player, Inventory inv, ServerShopHolder holder, int slot, Material mat, boolean enchantable) {
+                  QuickShopEntry preset = getPlayerItemShopPreset(player.getUniqueId(), mat);
+                  long totalCost = getServerShopTotalPrice(preset);
+                  ItemStack icon = buildConfiguredPreviewStack(preset);
                   ItemMeta meta = icon.getItemMeta();
                   meta.displayName(Component.text(formatMat(mat), NamedTextColor.AQUA, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
                   List<Component> lore = new ArrayList<>();
-                  lore.add(Component.text("Base Price: ", NamedTextColor.GRAY)
-                          .append(Component.text(formatMoney(price), NamedTextColor.GREEN, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false));
-                  if (enchantable) {
-                      lore.add(Component.text("Click to customize enchantments!", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false));
-                  } else if (mat.getMaxStackSize() > 1) {
-                      lore.add(Component.text("Click to choose amount (1–" + mat.getMaxStackSize() + ")", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false));
-                  } else {
-                      lore.add(Component.text("Click to purchase", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false));
+                  lore.add(Component.text("Price: ", NamedTextColor.GRAY)
+                          .append(Component.text(formatMoney(totalCost), NamedTextColor.GREEN, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false));
+                  if (mat.getMaxStackSize() > 1) {
+                      lore.add(Component.text("Amount: ", NamedTextColor.GRAY)
+                              .append(Component.text(preset.amount + "x", NamedTextColor.YELLOW)).decoration(TextDecoration.ITALIC, false));
                   }
+                  lore.add(Component.empty());
+                  lore.add(Component.text("Left-Click: ", NamedTextColor.GREEN, TextDecoration.BOLD)
+                          .append(Component.text("Buy now", NamedTextColor.WHITE).decoration(TextDecoration.BOLD, false)).decoration(TextDecoration.ITALIC, false));
+                  lore.add(Component.text("Right-Click: ", NamedTextColor.YELLOW, TextDecoration.BOLD)
+                          .append(Component.text(enchantable ? "Customize enchants" : (mat.getMaxStackSize() > 1 ? "Set stack amount" : "Reset"), NamedTextColor.WHITE).decoration(TextDecoration.BOLD, false)).decoration(TextDecoration.ITALIC, false));
                   meta.lore(lore);
                   meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
                   icon.setItemMeta(meta);
@@ -1598,6 +1729,10 @@ jobs:
                           if ("SSHOP_BACK".equals(act)) {
                               player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
                               openQuickShop(player);
+                          } else if ("SSHOP_MODE".equals(act)) {
+                              player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                              itemShopModes.put(player.getUniqueId(), itemShopModes.getOrDefault(player.getUniqueId(), ItemShopMode.BUY).next());
+                              openServerItemShop(player);
                           }
                       }
                       return;
@@ -1606,22 +1741,43 @@ jobs:
                   Material mat = holder.slotMaterials.get(slot);
                   if (mat == null) return;
                   player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.25f);
-                  QuickShopEntry draft = new QuickShopEntry(mat);
 
-                  List<Enchantment> applicable = getApplicableEnchantments(mat);
-                  if (!applicable.isEmpty()) {
-                      openServerShopEnchantDialog(player, draft);
-                  } else if (mat.getMaxStackSize() > 1) {
-                      openServerShopAmountDialog(player, draft);
-                  } else {
-                      openServerShopConfirmDialog(player, draft);
+                  ItemShopMode mode = itemShopModes.getOrDefault(player.getUniqueId(), ItemShopMode.BUY);
+
+                  // Reset preset
+                  if (mode == ItemShopMode.RESET || event.getClick() == ClickType.SHIFT_RIGHT) {
+                      Map<Material, QuickShopEntry> map = playerItemShopPresets.get(player.getUniqueId());
+                      if (map != null && map.remove(mat) != null) {
+                          saveItemShopPresets();
+                          player.sendMessage(Component.text("[ItemShop] Reset your " + formatMat(mat) + " preset to default.", NamedTextColor.YELLOW));
+                      }
+                      openServerItemShop(player);
+                      return;
                   }
+
+                  QuickShopEntry preset = getPlayerItemShopPreset(player.getUniqueId(), mat);
+
+                  // Right-Click (or Customize mode) -> Customize & Save player's personal preset
+                  if (mode == ItemShopMode.CUSTOMIZE || event.isRightClick()) {
+                      List<Enchantment> applicable = getApplicableEnchantments(mat);
+                      if (!applicable.isEmpty()) {
+                          openServerShopEnchantDialog(player, preset);
+                      } else if (mat.getMaxStackSize() > 1) {
+                          openServerShopAmountDialog(player, preset);
+                      } else {
+                          player.sendMessage(Component.text("[ItemShop] " + formatMat(mat) + " has no enchantments or stack size to customize.", NamedTextColor.GRAY));
+                      }
+                      return;
+                  }
+
+                  // Left-Click (Buy mode) -> Buy using their saved custom preset
+                  openServerShopConfirmDialog(player, preset);
               }
 
               public void openServerShopEnchantDialog(Player player, QuickShopEntry draft) {
                   List<Enchantment> applicable = getApplicableEnchantments(draft.material);
                   if (applicable.isEmpty()) {
-                      openServerShopConfirmDialog(player, draft);
+                      openServerItemShop(player);
                       return;
                   }
                   player.closeInventory();
@@ -1679,37 +1835,40 @@ jobs:
                           }
                       }
 
-                      ActionButton backBtn = ActionButton.create(Component.text("Back to Shop", NamedTextColor.WHITE), null, 155,
+                      ActionButton clearBtn = ActionButton.create(Component.text("Clear Enchants", NamedTextColor.RED), null, 155,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p) {
+                                      draft.enchants.clear();
+                                      Bukkit.getScheduler().runTask(plugin, () -> openServerShopEnchantDialog(p, draft));
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build()));
+
+                      ActionButton cancelBtn = ActionButton.create(Component.text("Cancel", NamedTextColor.WHITE), null, 155,
                               DialogAction.customClick((r, a) -> {
                                   if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openServerItemShop(p));
                               }, ClickCallback.Options.builder().uses(1).build()));
 
-                      ActionButton skipBtn = ActionButton.create(Component.text("Skip Enchantments", NamedTextColor.YELLOW), null, 155,
-                              DialogAction.customClick((r, a) -> {
-                                  if (a instanceof Player p) {
-                                      draft.enchants.clear();
-                                      Bukkit.getScheduler().runTask(plugin, () -> openServerShopConfirmDialog(p, draft));
-                                  }
-                              }, ClickCallback.Options.builder().uses(1).build()));
-
                       long totalCost = getServerShopTotalPrice(draft);
-                      ActionButton continueBtn = ActionButton.create(Component.text("Buy (" + formatMoney(totalCost) + ")", NamedTextColor.GREEN), null, 160,
+                      ActionButton saveBtn = ActionButton.create(Component.text("Save Preset (" + formatMoney(totalCost) + ")", NamedTextColor.GREEN), null, 175,
                               DialogAction.customClick((r, a) -> {
                                   if (a instanceof Player p) {
-                                      Bukkit.getScheduler().runTask(plugin, () -> openServerShopConfirmDialog(p, draft));
+                                      savePlayerItemShopPreset(p.getUniqueId(), draft);
+                                      p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.4f);
+                                      p.sendMessage(Component.text("[ItemShop] Saved your custom " + formatMat(draft.material) + " preset! Left-click it to buy.", NamedTextColor.GREEN));
+                                      Bukkit.getScheduler().runTask(plugin, () -> openServerItemShop(p));
                                   }
                               }, ClickCallback.Options.builder().uses(1).build()));
 
-                      gridButtons.add(backBtn);
-                      gridButtons.add(skipBtn);
+                      gridButtons.add(clearBtn);
+                      gridButtons.add(cancelBtn);
 
                       ItemStack preview = buildConfiguredPreviewStack(draft);
-                      Component costLine = Component.text("Total Cost: ", NamedTextColor.GRAY)
+                      Component costLine = Component.text("Preset Cost: ", NamedTextColor.GRAY)
                               .append(Component.text(formatMoney(totalCost), NamedTextColor.GREEN, TextDecoration.BOLD));
                       player.showDialog(Dialog.create(b -> b.empty()
-                              .base(DialogBase.builder(Component.text("Choose Enchantments", NamedTextColor.WHITE))
+                              .base(DialogBase.builder(Component.text("Customize " + formatMat(draft.material), NamedTextColor.WHITE))
                                       .body(List.of(DialogBody.item(preview).description(DialogBody.plainMessage(costLine)).build())).build())
-                              .type(DialogType.multiAction(gridButtons).exitAction(continueBtn).columns(6).build())));
+                              .type(DialogType.multiAction(gridButtons).exitAction(saveBtn).columns(6).build())));
                   });
               }
 
@@ -1718,22 +1877,25 @@ jobs:
                   Bukkit.getScheduler().runTask(plugin, () -> {
                       if (!player.isOnline()) return;
                       long unitPrice = getServerShopUnitBasePrice(draft.material);
-                      ActionButton confirmBtn = ActionButton.create(Component.text("Continue", NamedTextColor.GREEN), null, 150,
+                      ActionButton saveBtn = ActionButton.create(Component.text("Save Amount", NamedTextColor.GREEN), null, 150,
                               DialogAction.customClick((response, audience) -> {
                                   if (audience instanceof Player p) {
-                                      int amt = 1;
+                                      int amt = draft.amount;
                                       try { amt = Math.max(1, Math.min(draft.material.getMaxStackSize(), Integer.parseInt(response.getText("sshop_amount").trim()))); } catch (Exception ignored) {}
                                       draft.amount = amt;
-                                      Bukkit.getScheduler().runTask(plugin, () -> openServerShopConfirmDialog(p, draft));
+                                      savePlayerItemShopPreset(p.getUniqueId(), draft);
+                                      p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.4f);
+                                      p.sendMessage(Component.text("[ItemShop] Saved " + formatMat(draft.material) + " amount to " + amt + "x!", NamedTextColor.GREEN));
+                                      Bukkit.getScheduler().runTask(plugin, () -> openServerItemShop(p));
                                   }
                               }, ClickCallback.Options.builder().uses(1).build()));
                       ActionButton cancelBtn = ActionButton.create(Component.text("Back", NamedTextColor.RED), null, 130,
                               DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openServerItemShop(p)); }, ClickCallback.Options.builder().uses(1).build()));
                       player.showDialog(Dialog.create(b -> b.empty()
-                              .base(DialogBase.builder(Component.text("Buy " + formatMat(draft.material), NamedTextColor.WHITE))
-                                      .body(List.of(DialogBody.plainMessage(Component.text("Unit Price: " + formatMoney(unitPrice) + " • Enter amount (1–" + draft.material.getMaxStackSize() + "):", NamedTextColor.GRAY))))
-                                      .inputs(List.of(DialogInput.text("sshop_amount", Component.text("Amount")).initial(String.valueOf(draft.material.getMaxStackSize())).build())).build())
-                              .type(DialogType.confirmation(confirmBtn, cancelBtn))));
+                              .base(DialogBase.builder(Component.text("Customize " + formatMat(draft.material), NamedTextColor.WHITE))
+                                      .body(List.of(DialogBody.plainMessage(Component.text("Unit Price: " + formatMoney(unitPrice) + " • Enter stack size (1–" + draft.material.getMaxStackSize() + "):", NamedTextColor.GRAY))))
+                                      .inputs(List.of(DialogInput.text("sshop_amount", Component.text("Amount")).initial(String.valueOf(draft.amount)).build())).build())
+                              .type(DialogType.confirmation(saveBtn, cancelBtn))));
                   });
               }
 
@@ -2716,7 +2878,7 @@ jobs:
                   }
                   if (base.equals("/bal") || base.equals("/balance") || base.equals("/strudeconomy:bal") || base.equals("/strudeconomy:balance")) { event.setCancelled(true); handleExactBalanceCommand(p, parts); return; }
                   if (base.equals("/shop") || base.equals("/strudeconomy:shop")) { event.setCancelled(true); openQuickShop(p); return; }
-                  if (base.equals("/itemshop") || base.equals("/serveritemshop") || base.equals("/ishop") || base.equals("/strudeconomy:itemshop")) { event.setCancelled(true); openServerItemShop(p); return; }
+                  if (base.equals("/itemshop") || base.equals("/serveritemshop") || base.equals("/ishop") || base.equals("/strudeconomy:itemshop")) { event.setCancelled(true); handleItemShopCommand(p, Arrays.copyOfRange(parts, 1, parts.length)); return; }
                   if (base.equals("/orders") || base.equals("/order") || base.equals("/strudeconomy:orders") || base.equals("/strudeconomy:order")) { event.setCancelled(true); openOrdersMain(p); return; }
                   if (base.equals("/sell") || base.equals("/strudeconomy:sell")) {
                       event.setCancelled(true);
@@ -3511,6 +3673,46 @@ jobs:
                   }
                   try { quickShopConfig.save(quickShopFile); } catch (IOException ignored) {}
               }
+              private void loadItemShopPresets() {
+                  playerItemShopPresets.clear();
+                  if (!itemShopPresetsFile.exists()) { plugin.getDataFolder().mkdirs(); try { itemShopPresetsFile.createNewFile(); } catch (IOException ignored) {} }
+                  itemShopPresetsConfig = YamlConfiguration.loadConfiguration(itemShopPresetsFile);
+                  for (String uuidStr : itemShopPresetsConfig.getKeys(false)) {
+                      try {
+                          UUID uuid = UUID.fromString(uuidStr);
+                          ConfigurationSection sec = itemShopPresetsConfig.getConfigurationSection(uuidStr);
+                          if (sec == null) continue;
+                          Map<Material, QuickShopEntry> map = new EnumMap<>(Material.class);
+                          for (String matKey : sec.getKeys(false)) {
+                              try {
+                                  Material mat = Material.valueOf(matKey);
+                                  ConfigurationSection es = sec.getConfigurationSection(matKey);
+                                  if (es == null) continue;
+                                  QuickShopEntry entry = new QuickShopEntry(mat);
+                                  entry.amount = Math.max(1, Math.min(mat.getMaxStackSize(), es.getInt("amount", 1)));
+                                  ConfigurationSection enchSec = es.getConfigurationSection("enchants");
+                                  if (enchSec != null) for (String ek : enchSec.getKeys(false)) { int lvl = enchSec.getInt(ek, 0); if (lvl > 0) entry.enchants.put(ek, lvl); }
+                                  map.put(mat, entry);
+                              } catch (Exception ignored) {}
+                          }
+                          if (!map.isEmpty()) playerItemShopPresets.put(uuid, map);
+                      } catch (Exception ignored) {}
+                  }
+              }
+              private void saveItemShopPresets() {
+                  itemShopPresetsConfig = new YamlConfiguration();
+                  for (Map.Entry<UUID, Map<Material, QuickShopEntry>> e : playerItemShopPresets.entrySet()) {
+                      for (Map.Entry<Material, QuickShopEntry> me : e.getValue().entrySet()) {
+                          String base = e.getKey() + "." + me.getKey().name();
+                          QuickShopEntry q = me.getValue();
+                          itemShopPresetsConfig.set(base + ".amount", q.amount);
+                          for (Map.Entry<String, Integer> en : q.enchants.entrySet()) {
+                              itemShopPresetsConfig.set(base + ".enchants." + en.getKey(), en.getValue());
+                          }
+                      }
+                  }
+                  try { itemShopPresetsConfig.save(itemShopPresetsFile); } catch (IOException ignored) {}
+              }
               private void loadAdminSettings() {
                   manualBaseOverrides.clear();
                   if (!settingsFile.exists()) { plugin.getDataFolder().mkdirs(); try { settingsFile.createNewFile(); } catch (IOException ignored) {} }
@@ -3518,6 +3720,8 @@ jobs:
                   taxPercent = settingsConfig.getDouble("taxPercent", 0.0);
                   totalTaxSunk = settingsConfig.getLong("totalTaxSunk", 0L);
                   commonMaxMultiplier = settingsConfig.getDouble("commonMaxMultiplier", 3.0);
+                  serverShopItemMarkup = settingsConfig.getDouble("serverShopItemMarkup", 1.25);
+                  serverShopEnchantMarkup = settingsConfig.getDouble("serverShopEnchantMarkup", 1.50);
                   List<String> savedRare = settingsConfig.getStringList("rareItems");
                   if (!savedRare.isEmpty()) {
                       rareMarketItems.clear();
@@ -3533,6 +3737,8 @@ jobs:
                   settingsConfig.set("taxPercent", taxPercent);
                   settingsConfig.set("totalTaxSunk", totalTaxSunk);
                   settingsConfig.set("commonMaxMultiplier", commonMaxMultiplier);
+                  settingsConfig.set("serverShopItemMarkup", serverShopItemMarkup);
+                  settingsConfig.set("serverShopEnchantMarkup", serverShopEnchantMarkup);
                   List<String> rareNames = new ArrayList<>(); for (Material m : rareMarketItems) rareNames.add(m.name()); Collections.sort(rareNames);
                   settingsConfig.set("rareItems", rareNames);
                   for (Map.Entry<Material, Double> e : manualBaseOverrides.entrySet()) settingsConfig.set("overrides." + e.getKey().name(), e.getValue());
