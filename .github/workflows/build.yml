@@ -37,6 +37,8 @@ jobs:
               adds.append('  shop:\n    description: Open Personal Quick Shop\n    usage: /shop\n')
           if '\n  itemshop:' not in txt:
               adds.append('  itemshop:\n    description: Open Item Shop\n    usage: /itemshop [increase|markup|enchantmarkup|setitem|resetitem|reset|info]\n    aliases: [serveritemshop, ishop]\n')
+          if '\n  regear:' not in txt:
+              adds.append('  regear:\n    description: Open Custom Regear Shulkers (Sins)\n    usage: /regear\n    aliases: [regears, regearkit]\n')
           if adds:
               block = ''.join(adds)
               if 'commands:\n' in txt:
@@ -124,8 +126,8 @@ jobs:
 
               private static volatile StrudOrdersAndAhRevamp INSTANCE;
               private final Plugin plugin;
-              private final File ordersFile, settingsFile, salesLogFile, quickShopFile, itemShopPresetsFile;
-              private YamlConfiguration ordersConfig, settingsConfig, salesLogConfig, quickShopConfig, itemShopPresetsConfig;
+              private final File ordersFile, settingsFile, salesLogFile, quickShopFile, itemShopPresetsFile, regearKitsFile;
+              private YamlConfiguration ordersConfig, settingsConfig, salesLogConfig, quickShopConfig, itemShopPresetsConfig, regearKitsConfig;
 
               private final Map<Material, Double> manualBaseOverrides = new EnumMap<>(Material.class);
               private final Map<Material, Double> staticFloorCache = new EnumMap<>(Material.class);
@@ -139,6 +141,8 @@ jobs:
               private final Map<Material, Long> itemShopItemOverrides = new EnumMap<>(Material.class);
               private final Map<Integer, Material> itemShopCatalog = new LinkedHashMap<>();
               private boolean itemShopCatalogCustomized = false;
+              private final Map<UUID, Map<Integer, Map<Integer, ItemStack>>> playerRegearKits = new HashMap<>();
+              private final Map<UUID, Boolean> regearEditMode = new HashMap<>();
               private final List<Material> alphabeticalItems = new ArrayList<>();
 
               private static final long ANNUAL_WINDOW_MS = 365L * 24L * 60L * 60L * 1000L;
@@ -154,7 +158,7 @@ jobs:
               private double taxPercent = 0.0;
               private long totalTaxSunk = 0L;
 
-              private final NamespacedKey orderIdKey, actionKey, sinExpiresKey, pickerMatKey;
+              private final NamespacedKey orderIdKey, actionKey, sinExpiresKey, pickerMatKey, regearNoSellKey;
 
               private final Map<String, BuyOrder> orders = new LinkedHashMap<>();
               private final Map<UUID, ViewState> viewStates = new HashMap<>();
@@ -228,6 +232,23 @@ jobs:
                   Inventory inv;
                   @Override public Inventory getInventory() { return inv; }
               }
+              private static class RegearHubHolder implements InventoryHolder {
+                  Inventory inv;
+                  @Override public Inventory getInventory() { return inv; }
+              }
+              private static class RegearEditorHolder implements InventoryHolder {
+                  final int kitIndex;
+                  Inventory inv;
+                  RegearEditorHolder(int k) { this.kitIndex = k; }
+                  @Override public Inventory getInventory() { return inv; }
+              }
+              private static class RegearSupplyPickerHolder implements InventoryHolder {
+                  final int kitIndex, targetSlot;
+                  final Map<Integer, Material> slotMats = new HashMap<>();
+                  Inventory inv;
+                  RegearSupplyPickerHolder(int k, int s) { this.kitIndex = k; this.targetSlot = s; }
+                  @Override public Inventory getInventory() { return inv; }
+              }
               private static class QuickShopPickerHolder implements InventoryHolder {
                   final int targetShopSlot, page; final String searchQuery; final boolean forOrder; final boolean forAdminItemShop; Inventory inv;
                   QuickShopPickerHolder(int s, int p, String q, boolean f) { this(s, p, q, f, false); }
@@ -274,10 +295,12 @@ jobs:
                   this.salesLogFile = new File(plugin.getDataFolder(), "sales_log.yml");
                   this.quickShopFile = new File(plugin.getDataFolder(), "quick_shop.yml");
                   this.itemShopPresetsFile = new File(plugin.getDataFolder(), "item_shop_presets.yml");
+                  this.regearKitsFile = new File(plugin.getDataFolder(), "regear_kits.yml");
                   this.orderIdKey = new NamespacedKey(plugin, "revamped_order_id");
                   this.actionKey = new NamespacedKey(plugin, "revamped_order_action");
                   this.sinExpiresKey = new NamespacedKey("strudssinshop", "sin_expires_at");
                   this.pickerMatKey = new NamespacedKey(plugin, "qshop_picker_mat");
+                  this.regearNoSellKey = new NamespacedKey(plugin, "regear_nosell");
 
                   initAlphabeticalItems();
                   initDefaultRareItems();
@@ -287,6 +310,7 @@ jobs:
                   loadSalesLog();
                   loadQuickShops();
                   loadItemShopPresets();
+                  loadRegearKits();
                   registerCommandHooks();
                   Bukkit.getScheduler().runTask(plugin, this::registerCommandHooks);
 
@@ -352,6 +376,13 @@ jobs:
                               return true;
                           });
                           itemShopCmd.setTabCompleter(this);
+                      }
+                      PluginCommand regearCmd = jp.getCommand("regear");
+                      if (regearCmd != null) {
+                          regearCmd.setExecutor((sender, cmd, label, args) -> {
+                              if (sender instanceof Player p) openRegearHub(p);
+                              return true;
+                          });
                       }
                       for (String balName : List.of("bal", "balance")) {
                           PluginCommand balCmd = jp.getCommand(balName);
@@ -444,6 +475,18 @@ jobs:
                       } catch (Exception ignored) {}
                   }
                   return -1L;
+              }
+
+              private boolean takeCoreSins(UUID uuid, long amount) {
+                  if (amount <= 0L) return true;
+                  Plugin core = Bukkit.getPluginManager().getPlugin("StrudSMPCore");
+                  if (core != null && core.isEnabled()) {
+                      try {
+                          Object res = core.getClass().getMethod("takeSins", UUID.class, long.class).invoke(core, uuid, amount);
+                          if (res instanceof Boolean b) return b;
+                      } catch (Exception ignored) {}
+                  }
+                  return false;
               }
 
               private boolean hasAhConfirmEnabled(UUID uuid) {
@@ -566,7 +609,7 @@ jobs:
               public void onLegacyGuiRedirect(InventoryOpenEvent event) {
                   if (!(event.getPlayer() instanceof Player player)) return;
                   InventoryHolder h = event.getInventory().getHolder();
-                  if (h instanceof SellHolder || h instanceof OrdersHolder || h instanceof QuickShopHolder || h instanceof ServerShopHolder || h instanceof AdminItemShopHolder || h instanceof ShulkerPreviewHolder
+                  if (h instanceof SellHolder || h instanceof OrdersHolder || h instanceof QuickShopHolder || h instanceof ServerShopHolder || h instanceof AdminItemShopHolder || h instanceof RegearHubHolder || h instanceof RegearEditorHolder || h instanceof RegearSupplyPickerHolder || h instanceof RegearHubHolder || h instanceof RegearEditorHolder || h instanceof RegearSupplyPickerHolder || h instanceof ShulkerPreviewHolder
                           || h instanceof QuickShopPickerHolder || h instanceof WorthListHolder
                           || h instanceof SortedAhHolder || h instanceof AdminAhGuiHolder || h instanceof AdminAhManageHolder) return;
                   String title = PlainTextComponentSerializer.plainText().serialize(event.getView().title());
@@ -1887,6 +1930,14 @@ jobs:
                   inv.setItem(49, menuBtn(Material.EMERALD, "Your Balance: " + formatMoney(bal),
                           List.of("Exact: $" + String.format(Locale.US, "%,d", bal), "Left-Click item to Buy • Right-Click to Customize"), null));
 
+                  // Top-Right Corner (Slot 8): Advertise Custom Regear Shulkers (Sins)
+                  inv.setItem(8, menuBtn(Material.PURPLE_SHULKER_BOX, "✦ Regear Shulkers (Sins)",
+                          List.of(
+                                  "Build 2 custom supply shulkers (Hotbar & Inventory)",
+                                  "Buy a pre-organized copy anytime with Sins!",
+                                  "Click to open Regear Kits (/regear)"
+                          ), "SSHOP_OPEN_REGEAR"));
+
                   if (player.isOp()) {
                       inv.setItem(53, menuBtn(Material.STICK, "OP Editor (Add / Remove Items)",
                               List.of("OP Only: Click to edit /itemshop for ALL players", "• Click any item to remove it", "• Click any empty slot to add any item"),
@@ -1934,6 +1985,11 @@ jobs:
                   if (clicked == null || clicked.getType().isAir()) return;
 
                   int slot = event.getRawSlot();
+                  if (slot == 8 && clicked.hasItemMeta() && "SSHOP_OPEN_REGEAR".equals(clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING))) {
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.3f);
+                      openRegearHub(player);
+                      return;
+                  }
                   if (slot >= 45) {
                       if (clicked.hasItemMeta()) {
                           String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
@@ -2170,6 +2226,353 @@ jobs:
                                       .body(List.of(DialogBody.item(finalItem).description(DialogBody.plainMessage(priceBody)).build())).build())
                               .type(DialogType.confirmation(yesBtn, noBtn))));
                   });
+              }
+
+
+              // ==================== CUSTOM REGEAR SHULKERS (/regear — SINS ONLY) ====================
+
+              private boolean isAllowedRegearSupply(Material mat) {
+                  if (mat == null || !mat.isItem() || mat.isAir()) return false;
+                  String n = mat.name();
+                  // Strictly no armor, no elytra, no shulkers inside shulkers
+                  if (n.endsWith("_HELMET") || n.endsWith("_CHESTPLATE") || n.endsWith("_LEGGINGS") || n.endsWith("_BOOTS")
+                          || n.endsWith("SHULKER_BOX") || mat == Material.ELYTRA || mat == Material.TURTLE_HELMET) {
+                      return false;
+                  }
+                  return true;
+              }
+
+              private List<Material> getApprovedRegearSupplies() {
+                  LinkedHashSet<Material> allowed = new LinkedHashSet<>();
+                  for (Material m : itemShopCatalog.values()) {
+                      if (isAllowedRegearSupply(m) && getApplicableEnchantments(m).isEmpty()) {
+                          allowed.add(m);
+                      }
+                  }
+                  // Ensure core PvP consumables are always available even if OP tweaked catalog
+                  for (Material core : List.of(
+                          Material.TOTEM_OF_UNDYING, Material.GOLDEN_APPLE, Material.ENDER_PEARL,
+                          Material.END_CRYSTAL, Material.RESPAWN_ANCHOR, Material.OBSIDIAN, Material.GLOWSTONE,
+                          Material.EXPERIENCE_BOTTLE, Material.FIREWORK_ROCKET, Material.ARROW,
+                          Material.COOKED_BEEF, Material.WATER_BUCKET, Material.LAVA_BUCKET, Material.ENDER_CHEST
+                  )) {
+                      if (isAllowedRegearSupply(core)) allowed.add(core);
+                  }
+                  return new ArrayList<>(allowed);
+              }
+
+              private long getRegearItemSinCost(Material mat, int amount) {
+                  double perUnit = switch (mat) {
+                      case TOTEM_OF_UNDYING -> 15.0;
+                      case RESPAWN_ANCHOR -> 3.0;
+                      case END_CRYSTAL -> 2.0;
+                      case GOLDEN_APPLE, ENDER_PEARL -> 1.0;
+                      case OBSIDIAN, GLOWSTONE, EXPERIENCE_BOTTLE, FIREWORK_ROCKET -> 0.5;
+                      case ARROW, COOKED_BEEF -> 0.25;
+                      case WATER_BUCKET, LAVA_BUCKET -> 5.0;
+                      case ENDER_CHEST -> 10.0;
+                      default -> 0.5;
+                  };
+                  return Math.max(1L, Math.round(perUnit * Math.max(1, amount)));
+              }
+
+              private Map<Integer, ItemStack> getPlayerRegearKit(UUID uuid, int kitIndex) {
+                  return playerRegearKits
+                          .computeIfAbsent(uuid, k -> new HashMap<>())
+                          .computeIfAbsent(kitIndex, k -> new HashMap<>());
+              }
+
+              private long calculateRegearKitSinCost(Map<Integer, ItemStack> kit) {
+                  if (kit == null || kit.isEmpty()) return 0L;
+                  long total = 10L; // Base shulker box fee
+                  for (ItemStack item : kit.values()) {
+                      if (item != null && !item.getType().isAir()) {
+                          total += getRegearItemSinCost(item.getType(), item.getAmount());
+                      }
+                  }
+                  return total;
+              }
+
+              public void openRegearHub(Player player) {
+                  RegearHubHolder holder = new RegearHubHolder();
+                  Inventory inv = Bukkit.createInventory(holder, 27, Component.text("Regear Shulkers (Sins)", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
+                  holder.inv = inv;
+
+                  ItemStack filler = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
+                  for (int i = 0; i < 27; i++) inv.setItem(i, filler);
+
+                  boolean editMode = regearEditMode.getOrDefault(player.getUniqueId(), false);
+                  placeRegearKitButton(player, inv, 11, 1, Material.PURPLE_SHULKER_BOX, "Regear Shulker #1 (Hotbar)", editMode);
+                  placeRegearKitButton(player, inv, 15, 2, Material.MAGENTA_SHULKER_BOX, "Regear Shulker #2 (Inventory)", editMode);
+
+                  long sins = Math.max(0L, getCoreSins(player.getUniqueId()));
+                  inv.setItem(13, menuBtn(Material.NETHER_STAR, "Your Sins: " + formatShortNumber(sins),
+                          List.of("Exact: " + String.format(Locale.US, "%,d", sins) + " Sins",
+                                  "Customize 2 supply shulkers (no armor)",
+                                  "Buy a pre-organized copy anytime!"), null));
+
+                  inv.setItem(20, menuBtn(Material.ANVIL, "Mode: " + (editMode ? "Edit Layout" : "Buy Copy"),
+                          List.of("Click to switch (Bedrock friendly!)",
+                                  editMode ? "• Edit Layout (click shulker to customize)" : "• Buy Copy (click shulker to buy)"),
+                          "REGEAR_TOGGLE_MODE"));
+                  inv.setItem(22, menuBtn(Material.ARROW, "⬅ Back to Item Shop", List.of("Return to /itemshop"), "REGEAR_BACK_IS"));
+                  player.openInventory(inv);
+              }
+
+              private void placeRegearKitButton(Player player, Inventory inv, int slot, int kitIndex, Material boxMat, String title, boolean editMode) {
+                  Map<Integer, ItemStack> kit = getPlayerRegearKit(player.getUniqueId(), kitIndex);
+                  long cost = calculateRegearKitSinCost(kit);
+                  List<String> lore = new ArrayList<>();
+                  lore.add("Items Configured: " + kit.size() + " / 27 slots");
+                  lore.add(kit.isEmpty() ? "Cost: Empty (Right-Click to add items)" : ("Cost: " + formatShortNumber(cost) + " Sins"));
+                  lore.add("");
+                  if (editMode) {
+                      lore.add("Click to Edit Layout");
+                  } else {
+                      lore.add("Left-Click: Buy Copy (" + (kit.isEmpty() ? "Empty" : formatShortNumber(cost) + " Sins") + ")");
+                      lore.add("Right-Click: Edit Layout");
+                  }
+                  inv.setItem(slot, menuBtn(boxMat, title, lore, "REGEAR_KIT_" + kitIndex));
+              }
+
+              @EventHandler public void onRegearHubDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof RegearHubHolder) event.setCancelled(true); }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onRegearHubClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player player)) return;
+                  if (!(event.getView().getTopInventory().getHolder() instanceof RegearHubHolder)) return;
+                  event.setCancelled(true);
+                  if (event.getClickedInventory() != event.getView().getTopInventory()) return;
+
+                  ItemStack clicked = event.getCurrentItem();
+                  if (clicked == null || !clicked.hasItemMeta()) return;
+                  String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
+                  if (act == null) return;
+                  player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+
+                  if ("REGEAR_BACK_IS".equals(act)) { openServerItemShop(player); return; }
+                  if ("REGEAR_TOGGLE_MODE".equals(act)) {
+                      regearEditMode.put(player.getUniqueId(), !regearEditMode.getOrDefault(player.getUniqueId(), false));
+                      openRegearHub(player);
+                      return;
+                  }
+                  if (act.startsWith("REGEAR_KIT_")) {
+                      int kitIdx = Integer.parseInt(act.substring("REGEAR_KIT_".length()));
+                      boolean editMode = regearEditMode.getOrDefault(player.getUniqueId(), false);
+                      Map<Integer, ItemStack> kit = getPlayerRegearKit(player.getUniqueId(), kitIdx);
+                      if (editMode || event.isRightClick() || kit.isEmpty()) {
+                          openRegearEditor(player, kitIdx);
+                      } else {
+                          executeRegearKitPurchase(player, kitIdx);
+                      }
+                  }
+              }
+
+              public void openRegearEditor(Player player, int kitIndex) {
+                  RegearEditorHolder holder = new RegearEditorHolder(kitIndex);
+                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Edit Regear Shulker #" + kitIndex, NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
+                  holder.inv = inv;
+
+                  Map<Integer, ItemStack> kit = getPlayerRegearKit(player.getUniqueId(), kitIndex);
+                  for (int i = 0; i < 27; i++) {
+                      ItemStack saved = kit.get(i);
+                      if (saved == null || saved.getType().isAir()) {
+                          ItemStack empty = new ItemStack(Material.GRAY_STAINED_GLASS_PANE);
+                          ItemMeta em = empty.getItemMeta();
+                          em.displayName(Component.text("+ Add Supply", NamedTextColor.GREEN).decoration(TextDecoration.ITALIC, false));
+                          em.lore(List.of(Component.text("Click to pick a supply item", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false)));
+                          empty.setItemMeta(em);
+                          inv.setItem(i, empty);
+                      } else {
+                          ItemStack icon = saved.clone();
+                          ItemMeta meta = icon.getItemMeta();
+                          long itemSins = getRegearItemSinCost(icon.getType(), icon.getAmount());
+                          meta.lore(List.of(
+                                  Component.text("Cost: ", NamedTextColor.GRAY).append(Component.text(itemSins + " Sins", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false),
+                                  Component.text("Left-Click: Change stack amount", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false),
+                                  Component.text("Right-Click: Remove slot", NamedTextColor.RED).decoration(TextDecoration.ITALIC, false)
+                          ));
+                          icon.setItemMeta(meta);
+                          inv.setItem(i, icon);
+                      }
+                  }
+
+                  ItemStack border = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
+                  for (int i = 27; i < 54; i++) inv.setItem(i, border);
+
+                  long totalSins = calculateRegearKitSinCost(kit);
+                  inv.setItem(45, menuBtn(Material.ARROW, "⬅ Back to Regear Kits", List.of("Return to Regear Hub"), "REDIT_BACK"));
+                  inv.setItem(47, menuBtn(Material.TNT, "Clear All Slots", List.of("Wipes all 27 slots of this kit"), "REDIT_CLEAR"));
+                  inv.setItem(49, menuBtn(Material.EMERALD, "Buy Copy (" + (kit.isEmpty() ? "Empty" : formatShortNumber(totalSins) + " Sins") + ")",
+                          List.of("Purchases a pre-organized shulker box", "matching the exact 27 slots above!"), "REDIT_BUY"));
+                  player.openInventory(inv);
+              }
+
+              @EventHandler public void onRegearEditorDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof RegearEditorHolder) event.setCancelled(true); }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onRegearEditorClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player player)) return;
+                  if (!(event.getView().getTopInventory().getHolder() instanceof RegearEditorHolder holder)) return;
+                  event.setCancelled(true);
+                  if (event.getClickedInventory() != event.getView().getTopInventory()) return;
+
+                  int slot = event.getRawSlot();
+                  ItemStack clicked = event.getCurrentItem();
+                  if (clicked == null || clicked.getType().isAir()) return;
+
+                  if (slot >= 45) {
+                      if (!clicked.hasItemMeta()) return;
+                      String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
+                      if (act == null) return;
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      switch (act) {
+                          case "REDIT_BACK" -> openRegearHub(player);
+                          case "REDIT_CLEAR" -> {
+                              getPlayerRegearKit(player.getUniqueId(), holder.kitIndex).clear();
+                              saveRegearKits();
+                              openRegearEditor(player, holder.kitIndex);
+                          }
+                          case "REDIT_BUY" -> executeRegearKitPurchase(player, holder.kitIndex);
+                      }
+                      return;
+                  }
+
+                  if (slot < 0 || slot >= 27) return;
+                  Map<Integer, ItemStack> kit = getPlayerRegearKit(player.getUniqueId(), holder.kitIndex);
+                  ItemStack existing = kit.get(slot);
+                  player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.25f);
+
+                  if (existing == null) {
+                      openRegearSupplyPicker(player, holder.kitIndex, slot);
+                  } else if (event.isRightClick()) {
+                      kit.remove(slot);
+                      saveRegearKits();
+                      openRegearEditor(player, holder.kitIndex);
+                  } else if (existing.getType().getMaxStackSize() > 1) {
+                      openRegearAmountDialog(player, holder.kitIndex, slot, existing.getType(), existing.getAmount());
+                  } else {
+                      openRegearSupplyPicker(player, holder.kitIndex, slot);
+                  }
+              }
+
+              public void openRegearSupplyPicker(Player player, int kitIndex, int targetSlot) {
+                  RegearSupplyPickerHolder holder = new RegearSupplyPickerHolder(kitIndex, targetSlot);
+                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Pick Supply Item (Slot #" + (targetSlot + 1) + ")", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
+                  holder.inv = inv;
+
+                  List<Material> supplies = getApprovedRegearSupplies();
+                  for (int i = 0; i < Math.min(45, supplies.size()); i++) {
+                      Material mat = supplies.get(i);
+                      int fullAmt = mat.getMaxStackSize();
+                      long fullCost = getRegearItemSinCost(mat, fullAmt);
+                      ItemStack icon = new ItemStack(mat, fullAmt);
+                      ItemMeta meta = icon.getItemMeta();
+                      meta.displayName(Component.text(formatMat(mat), NamedTextColor.AQUA, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                      meta.lore(List.of(
+                              Component.text("Full Stack (" + fullAmt + "x): ", NamedTextColor.GRAY).append(Component.text(fullCost + " Sins", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false),
+                              Component.text("Click to place in slot #" + (targetSlot + 1), NamedTextColor.GREEN).decoration(TextDecoration.ITALIC, false)
+                      ));
+                      icon.setItemMeta(meta);
+                      inv.setItem(i, icon);
+                      holder.slotMats.put(i, mat);
+                  }
+
+                  ItemStack border = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
+                  for (int i = 45; i < 54; i++) inv.setItem(i, border);
+                  inv.setItem(49, menuBtn(Material.ARROW, "⬅ Back to Editor", List.of("Return to Regear Shulker Editor"), "RPICK_BACK"));
+                  player.openInventory(inv);
+              }
+
+              @EventHandler public void onRegearSupplyDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof RegearSupplyPickerHolder) event.setCancelled(true); }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onRegearSupplyClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player player)) return;
+                  if (!(event.getView().getTopInventory().getHolder() instanceof RegearSupplyPickerHolder holder)) return;
+                  event.setCancelled(true);
+                  if (event.getClickedInventory() != event.getView().getTopInventory()) return;
+
+                  int slot = event.getRawSlot();
+                  if (slot == 49) {
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      openRegearEditor(player, holder.kitIndex);
+                      return;
+                  }
+                  Material mat = holder.slotMats.get(slot);
+                  if (mat == null) return;
+                  player.playSound(player.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.4f);
+                  getPlayerRegearKit(player.getUniqueId(), holder.kitIndex).put(holder.targetSlot, new ItemStack(mat, mat.getMaxStackSize()));
+                  saveRegearKits();
+                  openRegearEditor(player, holder.kitIndex);
+              }
+
+              public void openRegearAmountDialog(Player player, int kitIndex, int slot, Material mat, int currentAmt) {
+                  player.closeInventory();
+                  Bukkit.getScheduler().runTask(plugin, () -> {
+                      if (!player.isOnline()) return;
+                      ActionButton saveBtn = ActionButton.create(Component.text("Save Amount", NamedTextColor.GREEN), null, 150,
+                              DialogAction.customClick((response, audience) -> {
+                                  if (audience instanceof Player p) {
+                                      int amt = currentAmt;
+                                      try { amt = Math.max(1, Math.min(mat.getMaxStackSize(), Integer.parseInt(response.getText("regear_amt").trim()))); } catch (Exception ignored) {}
+                                      getPlayerRegearKit(p.getUniqueId(), kitIndex).put(slot, new ItemStack(mat, amt));
+                                      saveRegearKits();
+                                      Bukkit.getScheduler().runTask(plugin, () -> openRegearEditor(p, kitIndex));
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build()));
+                      ActionButton cancelBtn = ActionButton.create(Component.text("Back", NamedTextColor.RED), null, 130,
+                              DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openRegearEditor(p, kitIndex)); }, ClickCallback.Options.builder().uses(1).build()));
+                      player.showDialog(Dialog.create(b -> b.empty()
+                              .base(DialogBase.builder(Component.text("Set Amount — " + formatMat(mat), NamedTextColor.WHITE))
+                                      .body(List.of(DialogBody.plainMessage(Component.text("Enter stack size (1–" + mat.getMaxStackSize() + "):", NamedTextColor.GRAY))))
+                                      .inputs(List.of(DialogInput.text("regear_amt", Component.text("Amount")).initial(String.valueOf(currentAmt)).build())).build())
+                              .type(DialogType.confirmation(saveBtn, cancelBtn))));
+                  });
+              }
+
+              private void executeRegearKitPurchase(Player player, int kitIndex) {
+                  Map<Integer, ItemStack> kit = getPlayerRegearKit(player.getUniqueId(), kitIndex);
+                  if (kit.isEmpty()) {
+                      player.sendMessage(Component.text("[Regear] This shulker kit is empty! Add items first.", NamedTextColor.RED));
+                      return;
+                  }
+                  long cost = calculateRegearKitSinCost(kit);
+                  if (!takeCoreSins(player.getUniqueId(), cost)) {
+                      player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                      player.sendMessage(Component.text("[Regear] You need " + formatShortNumber(cost) + " Sins to buy this Regear Shulker!", NamedTextColor.RED));
+                      return;
+                  }
+
+                  ItemStack shulkerItem = new ItemStack(kitIndex == 1 ? Material.PURPLE_SHULKER_BOX : Material.MAGENTA_SHULKER_BOX);
+                  BlockStateMeta bsm = (BlockStateMeta) shulkerItem.getItemMeta();
+                  bsm.displayName(Component.text("✦ Regear Shulker #" + kitIndex, NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                  bsm.lore(List.of(Component.text("Custom PvP Regear Kit (Sins)", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false)));
+                  bsm.getPersistentDataContainer().set(regearNoSellKey, PersistentDataType.BYTE, (byte) 1);
+
+                  ShulkerBox box = (ShulkerBox) bsm.getBlockState();
+                  Inventory boxInv = box.getInventory();
+                  for (Map.Entry<Integer, ItemStack> e : kit.entrySet()) {
+                      int s = e.getKey();
+                      if (s < 0 || s >= 27 || e.getValue() == null || e.getValue().getType().isAir()) continue;
+                      ItemStack copy = e.getValue().clone();
+                      ItemMeta cm = copy.getItemMeta();
+                      cm.getPersistentDataContainer().set(regearNoSellKey, PersistentDataType.BYTE, (byte) 1);
+                      copy.setItemMeta(cm);
+                      boxInv.setItem(s, copy);
+                  }
+                  bsm.setBlockState(box);
+                  shulkerItem.setItemMeta(bsm);
+
+                  for (ItemStack rem : player.getInventory().addItem(shulkerItem).values()) {
+                      player.getWorld().dropItemNaturally(player.getLocation(), rem);
+                  }
+                  player.playSound(player.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.9f, 1.45f);
+                  player.sendMessage(Component.text("[Regear] ", NamedTextColor.LIGHT_PURPLE)
+                          .append(Component.text("Purchased Regear Shulker #" + kitIndex + " for ", NamedTextColor.GREEN))
+                          .append(Component.text(formatShortNumber(cost) + " Sins", NamedTextColor.GOLD, TextDecoration.BOLD))
+                          .append(Component.text("!", NamedTextColor.GREEN)));
+                  openRegearHub(player);
               }
 
               private boolean executeDirectAhPurchase(Player buyer, AhListingRef ref, String prefix) {
@@ -3104,6 +3507,7 @@ jobs:
                   if (base.equals("/bal") || base.equals("/balance") || base.equals("/strudeconomy:bal") || base.equals("/strudeconomy:balance")) { event.setCancelled(true); handleExactBalanceCommand(p, parts); return; }
                   if (base.equals("/shop") || base.equals("/strudeconomy:shop")) { event.setCancelled(true); openQuickShop(p); return; }
                   if (base.equals("/itemshop") || base.equals("/serveritemshop") || base.equals("/ishop") || base.equals("/strudeconomy:itemshop")) { event.setCancelled(true); handleItemShopCommand(p, Arrays.copyOfRange(parts, 1, parts.length)); return; }
+                  if (base.equals("/regear") || base.equals("/regears") || base.equals("/regearkit") || base.equals("/strudeconomy:regear")) { event.setCancelled(true); openRegearHub(p); return; }
                   if (base.equals("/orders") || base.equals("/order") || base.equals("/strudeconomy:orders") || base.equals("/strudeconomy:order")) { event.setCancelled(true); openOrdersMain(p); return; }
                   if (base.equals("/sell") || base.equals("/strudeconomy:sell")) {
                       event.setCancelled(true);
@@ -3415,8 +3819,12 @@ jobs:
                   if (event.getPlayer() instanceof Player seller && event.getInventory().getHolder() instanceof SellHolder holder) executeSellGui(seller, holder);
               }
               private static class SellTotals { long orderPayout, floorPayout; int orderItems, floorItems; boolean ordersModified; }
+              private boolean isRegearNoSell(ItemStack stack) {
+                  return stack != null && stack.hasItemMeta() && stack.getItemMeta().getPersistentDataContainer().has(regearNoSellKey, PersistentDataType.BYTE);
+              }
               private ItemStack processSingleStackForSell(Player seller, ItemStack stack, SellTotals totals) {
                   if (stack == null || stack.getType().isAir() || isItemExpired(stack, System.currentTimeMillis())) return null;
+                  if (isRegearNoSell(stack)) return stack;
                   if (isNonEmptyShulker(stack)) {
                       ItemStack ret = stack.clone();
                       BlockStateMeta bsm = (BlockStateMeta) ret.getItemMeta();
@@ -3937,6 +4345,52 @@ jobs:
                       }
                   }
                   try { itemShopPresetsConfig.save(itemShopPresetsFile); } catch (IOException ignored) {}
+              }
+              private void loadRegearKits() {
+                  playerRegearKits.clear();
+                  if (!regearKitsFile.exists()) { plugin.getDataFolder().mkdirs(); try { regearKitsFile.createNewFile(); } catch (IOException ignored) {} }
+                  regearKitsConfig = YamlConfiguration.loadConfiguration(regearKitsFile);
+                  for (String uuidStr : regearKitsConfig.getKeys(false)) {
+                      try {
+                          UUID uuid = UUID.fromString(uuidStr);
+                          ConfigurationSection pSec = regearKitsConfig.getConfigurationSection(uuidStr);
+                          if (pSec == null) continue;
+                          Map<Integer, Map<Integer, ItemStack>> kits = new HashMap<>();
+                          for (String kitKey : pSec.getKeys(false)) {
+                              int kitIdx = Integer.parseInt(kitKey);
+                              ConfigurationSection kSec = pSec.getConfigurationSection(kitKey);
+                              if (kSec == null) continue;
+                              Map<Integer, ItemStack> slots = new HashMap<>();
+                              for (String slotKey : kSec.getKeys(false)) {
+                                  try {
+                                      int s = Integer.parseInt(slotKey);
+                                      String raw = kSec.getString(slotKey);
+                                      if (raw == null || !raw.contains(":")) continue;
+                                      String[] parts = raw.split(":");
+                                      Material m = Material.valueOf(parts[0]);
+                                      int amt = Math.max(1, Math.min(m.getMaxStackSize(), Integer.parseInt(parts[1])));
+                                      if (s >= 0 && s < 27 && isAllowedRegearSupply(m)) slots.put(s, new ItemStack(m, amt));
+                                  } catch (Exception ignored) {}
+                              }
+                              kits.put(kitIdx, slots);
+                          }
+                          playerRegearKits.put(uuid, kits);
+                      } catch (Exception ignored) {}
+                  }
+              }
+              private void saveRegearKits() {
+                  regearKitsConfig = new YamlConfiguration();
+                  for (Map.Entry<UUID, Map<Integer, Map<Integer, ItemStack>>> e : playerRegearKits.entrySet()) {
+                      for (Map.Entry<Integer, Map<Integer, ItemStack>> ke : e.getValue().entrySet()) {
+                          for (Map.Entry<Integer, ItemStack> se : ke.getValue().entrySet()) {
+                              ItemStack is = se.getValue();
+                              if (is != null && !is.getType().isAir()) {
+                                  regearKitsConfig.set(e.getKey() + "." + ke.getKey() + "." + se.getKey(), is.getType().name() + ":" + is.getAmount());
+                              }
+                          }
+                      }
+                  }
+                  try { regearKitsConfig.save(regearKitsFile); } catch (IOException ignored) {}
               }
               private void loadAdminSettings() {
                   manualBaseOverrides.clear();
