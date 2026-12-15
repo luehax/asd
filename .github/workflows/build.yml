@@ -137,6 +137,8 @@ jobs:
               private final Map<UUID, Map<Material, QuickShopEntry>> playerItemShopPresets = new HashMap<>();
               private final Map<UUID, ItemShopMode> itemShopModes = new HashMap<>();
               private final Map<Material, Long> itemShopItemOverrides = new EnumMap<>(Material.class);
+              private final Map<Integer, Material> itemShopCatalog = new LinkedHashMap<>();
+              private boolean itemShopCatalogCustomized = false;
               private final List<Material> alphabeticalItems = new ArrayList<>();
 
               private static final long ANNUAL_WINDOW_MS = 365L * 24L * 60L * 60L * 1000L;
@@ -222,9 +224,14 @@ jobs:
                   Inventory inv;
                   @Override public Inventory getInventory() { return inv; }
               }
+              private static class AdminItemShopHolder implements InventoryHolder {
+                  Inventory inv;
+                  @Override public Inventory getInventory() { return inv; }
+              }
               private static class QuickShopPickerHolder implements InventoryHolder {
-                  final int targetShopSlot, page; final String searchQuery; final boolean forOrder; Inventory inv;
-                  QuickShopPickerHolder(int s, int p, String q, boolean f) { this.targetShopSlot = s; this.page = p; this.searchQuery = q == null ? "" : q; this.forOrder = f; }
+                  final int targetShopSlot, page; final String searchQuery; final boolean forOrder; final boolean forAdminItemShop; Inventory inv;
+                  QuickShopPickerHolder(int s, int p, String q, boolean f) { this(s, p, q, f, false); }
+                  QuickShopPickerHolder(int s, int p, String q, boolean f, boolean a) { this.targetShopSlot = s; this.page = p; this.searchQuery = q == null ? "" : q; this.forOrder = f; this.forAdminItemShop = a; }
                   @Override public Inventory getInventory() { return inv; }
               }
               private static class SortedAhHolder implements InventoryHolder {
@@ -559,7 +566,7 @@ jobs:
               public void onLegacyGuiRedirect(InventoryOpenEvent event) {
                   if (!(event.getPlayer() instanceof Player player)) return;
                   InventoryHolder h = event.getInventory().getHolder();
-                  if (h instanceof SellHolder || h instanceof OrdersHolder || h instanceof QuickShopHolder || h instanceof ServerShopHolder || h instanceof ShulkerPreviewHolder
+                  if (h instanceof SellHolder || h instanceof OrdersHolder || h instanceof QuickShopHolder || h instanceof ServerShopHolder || h instanceof AdminItemShopHolder || h instanceof ShulkerPreviewHolder
                           || h instanceof QuickShopPickerHolder || h instanceof WorthListHolder
                           || h instanceof SortedAhHolder || h instanceof AdminAhGuiHolder || h instanceof AdminAhManageHolder) return;
                   String title = PlainTextComponentSerializer.plainText().serialize(event.getView().title());
@@ -611,15 +618,7 @@ jobs:
                               else if (sub.equals("markup") || sub.equals("enchantmarkup")) out.addAll(List.of("1.25", "1.5", "2.0", "3.0", "5.0"));
                               else if (sub.equals("setitem") || sub.equals("resetitem")) {
                                   String p = args[1].toLowerCase(Locale.ROOT);
-                                  for (Material m : List.of(
-                                          Material.DIAMOND_HELMET, Material.DIAMOND_CHESTPLATE, Material.DIAMOND_LEGGINGS, Material.DIAMOND_BOOTS,
-                                          Material.DIAMOND_SWORD, Material.DIAMOND_AXE, Material.DIAMOND_PICKAXE,
-                                          Material.BOW, Material.CROSSBOW, Material.SHIELD, Material.TRIDENT, Material.MACE, Material.ENDER_CHEST,
-                                          Material.GOLDEN_APPLE, Material.ENDER_PEARL, Material.EXPERIENCE_BOTTLE, Material.FIREWORK_ROCKET,
-                                          Material.OBSIDIAN, Material.END_CRYSTAL, Material.RESPAWN_ANCHOR,
-                                          Material.GLOWSTONE, Material.TOTEM_OF_UNDYING, Material.SHULKER_BOX, Material.ARROW,
-                                          Material.WATER_BUCKET, Material.LAVA_BUCKET, Material.COOKED_BEEF
-                                  )) {
+                                  for (Material m : new LinkedHashSet<>(itemShopCatalog.values())) {
                                       if (m.name().toLowerCase(Locale.ROOT).startsWith(p)) out.add(m.name().toLowerCase(Locale.ROOT));
                                   }
                               }
@@ -1362,6 +1361,10 @@ jobs:
               }
 
               public void openQuickShopItemPicker(Player player, int targetShopSlot, int page, String searchQuery, boolean forOrder) {
+                  openQuickShopItemPicker(player, targetShopSlot, page, searchQuery, forOrder, false);
+              }
+
+              public void openQuickShopItemPicker(Player player, int targetShopSlot, int page, String searchQuery, boolean forOrder, boolean forAdminItemShop) {
                   String q = (searchQuery == null) ? "" : searchQuery.trim();
                   String qLower = q.toLowerCase(Locale.ROOT);
                   List<Material> filtered = new ArrayList<>();
@@ -1370,10 +1373,10 @@ jobs:
                   }
                   int perPage = 45, maxPages = Math.max(1, (int) Math.ceil((double) filtered.size() / perPage));
                   int safePage = Math.max(0, Math.min(page, maxPages - 1));
-                  String prefix = forOrder ? "Order Item" : "Select Item";
+                  String prefix = forAdminItemShop ? "Add to ItemShop" : (forOrder ? "Order Item" : "Select Item");
                   String titleStr = q.isEmpty() ? (prefix + " A-Z (Page " + (safePage + 1) + "/" + maxPages + ")") : ("Search: " + q + " (" + filtered.size() + " found)");
 
-                  QuickShopPickerHolder holder = new QuickShopPickerHolder(targetShopSlot, safePage, q, forOrder);
+                  QuickShopPickerHolder holder = new QuickShopPickerHolder(targetShopSlot, safePage, q, forOrder, forAdminItemShop);
                   Inventory inv = Bukkit.createInventory(holder, 54, Component.text(titleStr, NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
                   holder.inv = inv;
 
@@ -1383,7 +1386,7 @@ jobs:
                       ItemStack icon = new ItemStack(mat);
                       ItemMeta meta = icon.getItemMeta();
                       meta.displayName(Component.text(formatMat(mat), NamedTextColor.YELLOW, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
-                      meta.lore(List.of(Component.text(forOrder ? "Click to order & choose enchants" : "Click to select & configure", NamedTextColor.GREEN).decoration(TextDecoration.ITALIC, false)));
+                      meta.lore(List.of(Component.text(forAdminItemShop ? "Click to add to global /itemshop" : (forOrder ? "Click to order & choose enchants" : "Click to select & configure"), NamedTextColor.GREEN).decoration(TextDecoration.ITALIC, false)));
                       meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
                       meta.getPersistentDataContainer().set(pickerMatKey, PersistentDataType.STRING, mat.name());
                       icon.setItemMeta(meta);
@@ -1393,14 +1396,14 @@ jobs:
                   ItemStack filler = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
                   for (int i = 45; i < 54; i++) inv.setItem(i, filler);
                   if (safePage > 0) inv.setItem(45, menuBtn(Material.ARROW, "Previous Page", List.of("Go to Page " + safePage), "QPICK_PREV"));
-                  inv.setItem(48, menuBtn(Material.RED_BED, forOrder ? "Back to Orders" : "Back to Quick Shop", List.of(forOrder ? "Return to /orders" : "Return to your Quick Shop"), "QPICK_BACK"));
+                  inv.setItem(48, menuBtn(Material.RED_BED, forAdminItemShop ? "Back to OP Editor" : (forOrder ? "Back to Orders" : "Back to Quick Shop"), List.of(forAdminItemShop ? "Return to OP Item Shop Editor" : (forOrder ? "Return to /orders" : "Return to your Quick Shop")), "QPICK_BACK"));
                   inv.setItem(49, menuBtn(Material.OAK_SIGN, "Search Items", q.isEmpty() ? List.of("Click to search items by name (A-Z)") : List.of("Current Search: " + q, "Click to type a new search"), "QPICK_SEARCH"));
                   if (!q.isEmpty()) inv.setItem(50, menuBtn(Material.BARRIER, "Clear Search", List.of("Show all items A-Z"), "QPICK_CLEAR"));
                   if (safePage < maxPages - 1) inv.setItem(53, menuBtn(Material.ARROW, "Next Page", List.of("Go to Page " + (safePage + 2)), "QPICK_NEXT"));
                   player.openInventory(inv);
               }
 
-              public void openQuickShopPickerSearchDialog(Player player, int targetShopSlot, boolean forOrder) {
+              public void openQuickShopPickerSearchDialog(Player player, int targetShopSlot, boolean forOrder, boolean forAdminItemShop) {
                   player.closeInventory();
                   Bukkit.getScheduler().runTask(plugin, () -> {
                       if (!player.isOnline()) return;
@@ -1408,13 +1411,14 @@ jobs:
                               DialogAction.customClick((response, audience) -> {
                                   if (audience instanceof Player p) {
                                       String q = response.getText("qpick_query");
-                                      Bukkit.getScheduler().runTask(plugin, () -> openQuickShopItemPicker(p, targetShopSlot, 0, q == null ? "" : q.trim(), forOrder));
+                                      Bukkit.getScheduler().runTask(plugin, () -> openQuickShopItemPicker(p, targetShopSlot, 0, q == null ? "" : q.trim(), forOrder, forAdminItemShop));
                                   }
                               }, ClickCallback.Options.builder().uses(1).build()));
                       ActionButton cancelBtn = ActionButton.create(Component.text("Cancel", NamedTextColor.RED), null, 130,
-                              DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openQuickShopItemPicker(p, targetShopSlot, 0, "", forOrder)); }, ClickCallback.Options.builder().uses(1).build()));
+                              DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openQuickShopItemPicker(p, targetShopSlot, 0, "", forOrder, forAdminItemShop)); }, ClickCallback.Options.builder().uses(1).build()));
+                      String dlgTitle = forAdminItemShop ? "Search Items to Add" : (forOrder ? "Search Order Items" : "Search Quick Shop Items");
                       player.showDialog(Dialog.create(b -> b.empty()
-                              .base(DialogBase.builder(Component.text(forOrder ? "Search Order Items" : "Search Quick Shop Items", NamedTextColor.WHITE))
+                              .base(DialogBase.builder(Component.text(dlgTitle, NamedTextColor.WHITE))
                                       .body(List.of(DialogBody.plainMessage(Component.text("Type part of any item name to filter A-Z (e.g. elytra, chestplate, netherite):", NamedTextColor.GRAY))))
                                       .inputs(List.of(DialogInput.text("qpick_query", Component.text("Item Name")).build())).build())
                               .type(DialogType.confirmation(searchBtn, cancelBtn))));
@@ -1439,11 +1443,15 @@ jobs:
                       if (act != null) {
                           player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
                           switch (act) {
-                              case "QPICK_PREV" -> openQuickShopItemPicker(player, holder.targetShopSlot, holder.page - 1, holder.searchQuery, holder.forOrder);
-                              case "QPICK_NEXT" -> openQuickShopItemPicker(player, holder.targetShopSlot, holder.page + 1, holder.searchQuery, holder.forOrder);
-                              case "QPICK_BACK" -> { if (holder.forOrder) openOrdersMain(player); else openQuickShop(player); }
-                              case "QPICK_CLEAR" -> openQuickShopItemPicker(player, holder.targetShopSlot, 0, "", holder.forOrder);
-                              case "QPICK_SEARCH" -> openQuickShopPickerSearchDialog(player, holder.targetShopSlot, holder.forOrder);
+                              case "QPICK_PREV" -> openQuickShopItemPicker(player, holder.targetShopSlot, holder.page - 1, holder.searchQuery, holder.forOrder, holder.forAdminItemShop);
+                              case "QPICK_NEXT" -> openQuickShopItemPicker(player, holder.targetShopSlot, holder.page + 1, holder.searchQuery, holder.forOrder, holder.forAdminItemShop);
+                              case "QPICK_BACK" -> {
+                                  if (holder.forAdminItemShop) openAdminItemShopGui(player);
+                                  else if (holder.forOrder) openOrdersMain(player);
+                                  else openQuickShop(player);
+                              }
+                              case "QPICK_CLEAR" -> openQuickShopItemPicker(player, holder.targetShopSlot, 0, "", holder.forOrder, holder.forAdminItemShop);
+                              case "QPICK_SEARCH" -> openQuickShopPickerSearchDialog(player, holder.targetShopSlot, holder.forOrder, holder.forAdminItemShop);
                           }
                           return;
                       }
@@ -1451,16 +1459,24 @@ jobs:
                       if (matName != null) {
                           Material chosen = Material.matchMaterial(matName);
                           if (chosen != null && chosen.isItem() && !chosen.isAir()) {
-                              player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.3f);
-                              openEnchantPickerDialog(player, holder.targetShopSlot, new QuickShopEntry(chosen), holder.forOrder);
+                              if (holder.forAdminItemShop) {
+                                  addGlobalItemShopEntry(player, holder.targetShopSlot, chosen);
+                              } else {
+                                  player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.3f);
+                                  openEnchantPickerDialog(player, holder.targetShopSlot, new QuickShopEntry(chosen), holder.forOrder);
+                              }
                           }
                           return;
                       }
                   }
                   Material fallback = clicked.getType();
                   if (fallback.isItem() && !fallback.isAir() && !fallback.name().endsWith("_STAINED_GLASS_PANE")) {
-                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.3f);
-                      openEnchantPickerDialog(player, holder.targetShopSlot, new QuickShopEntry(fallback), holder.forOrder);
+                      if (holder.forAdminItemShop) {
+                          addGlobalItemShopEntry(player, holder.targetShopSlot, fallback);
+                      } else {
+                          player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.3f);
+                          openEnchantPickerDialog(player, holder.targetShopSlot, new QuickShopEntry(fallback), holder.forOrder);
+                      }
                   }
               }
 
@@ -1718,6 +1734,131 @@ jobs:
                   return (unitBase + enchCost) * Math.max(1, draft.amount);
               }
 
+              private void initDefaultItemShopCatalog() {
+                  itemShopCatalog.clear();
+                  // Row 1: Diamond PvP Armor & Tools (Slots 10-16)
+                  Material[] row1 = {
+                          Material.DIAMOND_HELMET, Material.DIAMOND_CHESTPLATE, Material.DIAMOND_LEGGINGS,
+                          Material.DIAMOND_BOOTS, Material.DIAMOND_SWORD, Material.DIAMOND_AXE, Material.DIAMOND_PICKAXE
+                  };
+                  for (int i = 0; i < row1.length; i++) itemShopCatalog.put(10 + i, row1[i]);
+                  // Row 2: Ranged, Combat Gear & Ender Chest (Slots 19-24)
+                  Material[] row2 = {
+                          Material.BOW, Material.CROSSBOW, Material.SHIELD, Material.TRIDENT, Material.MACE, Material.ENDER_CHEST
+                  };
+                  for (int i = 0; i < row2.length; i++) itemShopCatalog.put(19 + i, row2[i]);
+                  // Row 3: PvP Consumables & Crystal Supplies (Slots 28-34)
+                  Material[] row3 = {
+                          Material.GOLDEN_APPLE, Material.ENDER_PEARL, Material.EXPERIENCE_BOTTLE,
+                          Material.FIREWORK_ROCKET, Material.OBSIDIAN, Material.END_CRYSTAL, Material.RESPAWN_ANCHOR
+                  };
+                  for (int i = 0; i < row3.length; i++) itemShopCatalog.put(28 + i, row3[i]);
+                  // Row 4: Utility & Base Supplies (Slots 37-43)
+                  Material[] row4 = {
+                          Material.GLOWSTONE, Material.TOTEM_OF_UNDYING, Material.SHULKER_BOX,
+                          Material.ARROW, Material.WATER_BUCKET, Material.LAVA_BUCKET, Material.COOKED_BEEF
+                  };
+                  for (int i = 0; i < row4.length; i++) itemShopCatalog.put(37 + i, row4[i]);
+              }
+
+              private void addGlobalItemShopEntry(Player admin, int slot, Material mat) {
+                  if (!admin.isOp() || slot < 0 || slot >= 45 || mat == null || !mat.isItem() || mat.isAir()) return;
+                  itemShopCatalog.put(slot, mat);
+                  itemShopCatalogCustomized = true;
+                  saveAdminSettings();
+                  admin.playSound(admin.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.4f);
+                  admin.sendMessage(Component.text("[ItemShop OP] ", NamedTextColor.GOLD)
+                          .append(Component.text("Added " + formatMat(mat) + " to slot #" + slot + " for all players!", NamedTextColor.GREEN)));
+                  openAdminItemShopGui(admin);
+              }
+
+              public void openAdminItemShopGui(Player admin) {
+                  if (!admin.isOp()) { openServerItemShop(admin); return; }
+                  AdminItemShopHolder holder = new AdminItemShopHolder();
+                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("OP Item Shop Editor", NamedTextColor.RED, TextDecoration.BOLD));
+                  holder.inv = inv;
+
+                  for (int i = 0; i < 45; i++) {
+                      Material mat = itemShopCatalog.get(i);
+                      if (mat == null) {
+                          ItemStack emptySlot = new ItemStack(Material.GRAY_STAINED_GLASS_PANE);
+                          ItemMeta em = emptySlot.getItemMeta();
+                          em.displayName(Component.text("+ Add Item", NamedTextColor.GREEN, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                          em.lore(List.of(Component.text("Click to add any item here", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                                  Component.text("for ALL players in /itemshop", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false)));
+                          em.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
+                          emptySlot.setItemMeta(em);
+                          inv.setItem(i, emptySlot);
+                      } else {
+                          long price = getServerShopUnitBasePrice(mat);
+                          ItemStack icon = new ItemStack(mat);
+                          ItemMeta meta = icon.getItemMeta();
+                          meta.displayName(Component.text(formatMat(mat), NamedTextColor.AQUA, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                          meta.lore(List.of(
+                                  Component.text("Base Price: ", NamedTextColor.GRAY).append(Component.text(formatMoney(price), NamedTextColor.GREEN)).decoration(TextDecoration.ITALIC, false),
+                                  Component.empty(),
+                                  Component.text("CLICK TO REMOVE", NamedTextColor.RED, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false),
+                                  Component.text("(Removes for ALL players)", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false)
+                          ));
+                          meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
+                          icon.setItemMeta(meta);
+                          inv.setItem(i, icon);
+                      }
+                  }
+
+                  ItemStack filler = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
+                  for (int i = 45; i < 54; i++) inv.setItem(i, filler);
+                  inv.setItem(45, menuBtn(Material.ARROW, "⬅ Back to Item Shop", List.of("Return to normal /itemshop"), "AISHOP_BACK"));
+                  inv.setItem(49, menuBtn(Material.TNT, "Reset Default Catalog", List.of("Restores the original default items", "for all players"), "AISHOP_RESET"));
+                  admin.openInventory(inv);
+              }
+
+              @EventHandler public void onAdminItemShopDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof AdminItemShopHolder) event.setCancelled(true); }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onAdminItemShopClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player admin)) return;
+                  if (!(event.getView().getTopInventory().getHolder() instanceof AdminItemShopHolder)) return;
+                  event.setCancelled(true);
+                  if (!admin.isOp()) { admin.closeInventory(); return; }
+                  if (event.getClickedInventory() == null || event.getClickedInventory() != event.getView().getTopInventory()) return;
+
+                  int slot = event.getRawSlot();
+                  ItemStack clicked = event.getCurrentItem();
+                  if (clicked == null || clicked.getType().isAir()) return;
+
+                  if (slot >= 45) {
+                      if (!clicked.hasItemMeta()) return;
+                      String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
+                      if ("AISHOP_BACK".equals(act)) {
+                          admin.playSound(admin.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                          openServerItemShop(admin);
+                      } else if ("AISHOP_RESET".equals(act)) {
+                          initDefaultItemShopCatalog();
+                          itemShopCatalogCustomized = false;
+                          saveAdminSettings();
+                          admin.playSound(admin.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.3f);
+                          admin.sendMessage(Component.text("[ItemShop OP] Restored the default /itemshop catalog for all players.", NamedTextColor.YELLOW));
+                          openAdminItemShopGui(admin);
+                      }
+                      return;
+                  }
+
+                  Material existing = itemShopCatalog.get(slot);
+                  if (existing != null) {
+                      itemShopCatalog.remove(slot);
+                      itemShopCatalogCustomized = true;
+                      saveAdminSettings();
+                      admin.playSound(admin.getLocation(), Sound.ENTITY_ITEM_BREAK, 0.8f, 1.1f);
+                      admin.sendMessage(Component.text("[ItemShop OP] ", NamedTextColor.GOLD)
+                              .append(Component.text("Removed " + formatMat(existing) + " from /itemshop for all players!", NamedTextColor.RED)));
+                      openAdminItemShopGui(admin);
+                  } else {
+                      admin.playSound(admin.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.25f);
+                      openQuickShopItemPicker(admin, slot, 0, "", false, true);
+                  }
+              }
+
               public void openServerItemShop(Player player) {
                   ServerShopHolder holder = new ServerShopHolder();
                   Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Item Shop", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
@@ -1726,35 +1867,15 @@ jobs:
                   ItemStack filler = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
                   for (int i = 0; i < 54; i++) inv.setItem(i, filler);
 
-                  // Row 1: Diamond PvP Armor & Tools (Slots 10-16)
-                  Material[] row1 = {
-                          Material.DIAMOND_HELMET, Material.DIAMOND_CHESTPLATE, Material.DIAMOND_LEGGINGS,
-                          Material.DIAMOND_BOOTS, Material.DIAMOND_SWORD, Material.DIAMOND_AXE, Material.DIAMOND_PICKAXE
-                  };
-                  for (int i = 0; i < row1.length; i++) placeServerShopItem(player, inv, holder, 10 + i, row1[i], true);
+                  for (Map.Entry<Integer, Material> entry : itemShopCatalog.entrySet()) {
+                      int slot = entry.getKey();
+                      Material mat = entry.getValue();
+                      if (slot < 0 || slot >= 45 || mat == null || !mat.isItem() || mat.isAir()) continue;
+                      boolean enchantable = !getApplicableEnchantments(mat).isEmpty();
+                      placeServerShopItem(player, inv, holder, slot, mat, enchantable);
+                  }
 
-                  // Row 2: Ranged, Combat Gear & Ender Chest (Slots 19-24)
-                  Material[] row2 = {
-                          Material.BOW, Material.CROSSBOW, Material.SHIELD, Material.TRIDENT, Material.MACE
-                  };
-                  for (int i = 0; i < row2.length; i++) placeServerShopItem(player, inv, holder, 19 + i, row2[i], true);
-                  placeServerShopItem(player, inv, holder, 24, Material.ENDER_CHEST, false);
-
-                  // Row 3: PvP Consumables & Crystal Supplies (Slots 28-34)
-                  Material[] row3 = {
-                          Material.GOLDEN_APPLE, Material.ENDER_PEARL, Material.EXPERIENCE_BOTTLE,
-                          Material.FIREWORK_ROCKET, Material.OBSIDIAN, Material.END_CRYSTAL, Material.RESPAWN_ANCHOR
-                  };
-                  for (int i = 0; i < row3.length; i++) placeServerShopItem(player, inv, holder, 28 + i, row3[i], false);
-
-                  // Row 4: Utility & Base Supplies (Slots 37-43)
-                  Material[] row4 = {
-                          Material.GLOWSTONE, Material.TOTEM_OF_UNDYING, Material.SHULKER_BOX,
-                          Material.ARROW, Material.WATER_BUCKET, Material.LAVA_BUCKET, Material.COOKED_BEEF
-                  };
-                  for (int i = 0; i < row4.length; i++) placeServerShopItem(player, inv, holder, 37 + i, row4[i], false);
-
-                  // Row 6: Navigation, Mode Toggle (Bedrock-friendly), & Balance
+                  // Row 6: Navigation, Mode Toggle (Bedrock-friendly), Balance, & OP Stick
                   inv.setItem(45, menuBtn(Material.ARROW, "⬅ Back to Quick Shop", List.of("Return to Quick Shop (/ah)"), "SSHOP_BACK"));
                   ItemShopMode mode = itemShopModes.getOrDefault(player.getUniqueId(), ItemShopMode.BUY);
                   List<String> modeLore = new ArrayList<>();
@@ -1765,6 +1886,12 @@ jobs:
                   long bal = getBalance(player.getUniqueId());
                   inv.setItem(49, menuBtn(Material.EMERALD, "Your Balance: " + formatMoney(bal),
                           List.of("Exact: $" + String.format(Locale.US, "%,d", bal), "Left-Click item to Buy • Right-Click to Customize"), null));
+
+                  if (player.isOp()) {
+                      inv.setItem(53, menuBtn(Material.STICK, "OP Editor (Add / Remove Items)",
+                              List.of("OP Only: Click to edit /itemshop for ALL players", "• Click any item to remove it", "• Click any empty slot to add any item"),
+                              "SSHOP_OP_EDIT"));
+                  }
 
                   player.openInventory(inv);
               }
@@ -1817,6 +1944,9 @@ jobs:
                               player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
                               itemShopModes.put(player.getUniqueId(), itemShopModes.getOrDefault(player.getUniqueId(), ItemShopMode.BUY).next());
                               openServerItemShop(player);
+                          } else if ("SSHOP_OP_EDIT".equals(act) && player.isOp()) {
+                              player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.3f);
+                              openAdminItemShopGui(player);
                           }
                       }
                       return;
@@ -2802,7 +2932,7 @@ jobs:
               public void onAhClickHandler(InventoryClickEvent event) {
                   if (!(event.getWhoClicked() instanceof Player player)) return;
                   InventoryHolder h = event.getInventory().getHolder();
-                  if (h instanceof OrdersHolder || h instanceof SellHolder || h instanceof WorthListHolder || h instanceof QuickShopHolder || h instanceof ServerShopHolder
+                  if (h instanceof OrdersHolder || h instanceof SellHolder || h instanceof WorthListHolder || h instanceof QuickShopHolder || h instanceof ServerShopHolder || h instanceof AdminItemShopHolder
                           || h instanceof QuickShopPickerHolder || h instanceof SortedAhHolder || h instanceof AdminAhGuiHolder || h instanceof AdminAhManageHolder) return;
                   if (event.getClickedInventory() != event.getView().getTopInventory()) return;
 
@@ -3831,6 +3961,20 @@ jobs:
                   if (isSec != null) for (String key : isSec.getKeys(false)) {
                       try { Material m = Material.valueOf(key); long v = isSec.getLong(key, 0L); if (v > 0L) itemShopItemOverrides.put(m, v); } catch (Exception ignored) {}
                   }
+                  itemShopCatalogCustomized = settingsConfig.getBoolean("itemShopCatalogCustomized", false);
+                  itemShopCatalog.clear();
+                  ConfigurationSection catSec = settingsConfig.getConfigurationSection("itemShopCatalog");
+                  if (itemShopCatalogCustomized) {
+                      if (catSec != null) for (String slotKey : catSec.getKeys(false)) {
+                          try {
+                              int s = Integer.parseInt(slotKey);
+                              Material m = Material.valueOf(catSec.getString(slotKey));
+                              if (s >= 0 && s < 45 && m.isItem() && !m.isAir()) itemShopCatalog.put(s, m);
+                          } catch (Exception ignored) {}
+                      }
+                  } else {
+                      initDefaultItemShopCatalog();
+                  }
               }
               private void saveAdminSettings() {
                   settingsConfig = new YamlConfiguration();
@@ -3843,6 +3987,8 @@ jobs:
                   settingsConfig.set("rareItems", rareNames);
                   for (Map.Entry<Material, Double> e : manualBaseOverrides.entrySet()) settingsConfig.set("overrides." + e.getKey().name(), e.getValue());
                   for (Map.Entry<Material, Long> e : itemShopItemOverrides.entrySet()) settingsConfig.set("itemShopOverrides." + e.getKey().name(), e.getValue());
+                  settingsConfig.set("itemShopCatalogCustomized", itemShopCatalogCustomized);
+                  for (Map.Entry<Integer, Material> e : itemShopCatalog.entrySet()) settingsConfig.set("itemShopCatalog." + e.getKey(), e.getValue().name());
                   try { settingsConfig.save(settingsFile); } catch (IOException ignored) {}
               }
               private void loadOrders() {
