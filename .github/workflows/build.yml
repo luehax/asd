@@ -31,6 +31,9 @@ jobs:
             if ! grep -q "^  shop:" "$PLUGIN_YML"; then
               printf "\n  shop:\n    description: Open Personal Quick Shop\n    usage: /shop\n" >> "$PLUGIN_YML"
             fi
+            if ! grep -q "^  itemshop:" "$PLUGIN_YML"; then
+              printf "\n  itemshop:\n    description: Open Server Item Shop (Money Sink)\n    usage: /itemshop\n    aliases: [serveritemshop, ishop]\n" >> "$PLUGIN_YML"
+            fi
           fi
 
           MAIN_FILE=$(find src/main/java -type f -name "*.java" -exec grep -l "extends JavaPlugin" {} + | head -n 1)
@@ -193,6 +196,11 @@ jobs:
               private static class SellHolder implements InventoryHolder { Inventory inv; boolean sold = false; @Override public Inventory getInventory() { return inv; } }
               private static class WorthListHolder implements InventoryHolder { final int page; Inventory inv; WorthListHolder(int p) { this.page = p; } @Override public Inventory getInventory() { return inv; } }
               private static class QuickShopHolder implements InventoryHolder { Inventory inv; @Override public Inventory getInventory() { return inv; } }
+              private static class ServerShopHolder implements InventoryHolder {
+                  final Map<Integer, Material> slotMaterials = new HashMap<>();
+                  Inventory inv;
+                  @Override public Inventory getInventory() { return inv; }
+              }
               private static class QuickShopPickerHolder implements InventoryHolder {
                   final int targetShopSlot, page; final String searchQuery; final boolean forOrder; Inventory inv;
                   QuickShopPickerHolder(int s, int p, String q, boolean f) { this.targetShopSlot = s; this.page = p; this.searchQuery = q == null ? "" : q; this.forOrder = f; }
@@ -304,6 +312,13 @@ jobs:
                       if (shopCmd != null) {
                           shopCmd.setExecutor((sender, cmd, label, args) -> {
                               if (sender instanceof Player p) openQuickShop(p);
+                              return true;
+                          });
+                      }
+                      PluginCommand itemShopCmd = jp.getCommand("itemshop");
+                      if (itemShopCmd != null) {
+                          itemShopCmd.setExecutor((sender, cmd, label, args) -> {
+                              if (sender instanceof Player p) openServerItemShop(p);
                               return true;
                           });
                       }
@@ -509,7 +524,7 @@ jobs:
               public void onLegacyGuiRedirect(InventoryOpenEvent event) {
                   if (!(event.getPlayer() instanceof Player player)) return;
                   InventoryHolder h = event.getInventory().getHolder();
-                  if (h instanceof SellHolder || h instanceof OrdersHolder || h instanceof QuickShopHolder || h instanceof ShulkerPreviewHolder
+                  if (h instanceof SellHolder || h instanceof OrdersHolder || h instanceof QuickShopHolder || h instanceof ServerShopHolder || h instanceof ShulkerPreviewHolder
                           || h instanceof QuickShopPickerHolder || h instanceof WorthListHolder
                           || h instanceof SortedAhHolder || h instanceof AdminAhGuiHolder || h instanceof AdminAhManageHolder) return;
                   String title = PlainTextComponentSerializer.plainText().serialize(event.getView().title());
@@ -1139,6 +1154,7 @@ jobs:
                   inv.setItem(48, menuBtn(Material.BOOK, "Refresh Prices", List.of("Reload live /ah stock & prices"), "QSHOP_REFRESH"));
                   inv.setItem(49, menuBtn(Material.CHEST, "Open Auction House", List.of("Browse all /ah listings"), "QSHOP_OPEN_AH"));
                   inv.setItem(50, menuBtn(Material.EMERALD, "Open /orders", List.of("Place or fill bulk buy orders"), "QSHOP_OPEN_ORDERS"));
+                  inv.setItem(53, menuBtn(Material.ARROW, "Server Item Shop ➔", List.of("Buy custom-enchanted Diamond Gear & PvP supplies", "Live market prices (1.25x worth • Money Sink)", "Shortcut: /itemshop"), "QSHOP_OPEN_ITEMSHOP"));
                   player.openInventory(inv);
               }
 
@@ -1421,6 +1437,7 @@ jobs:
                           case "QSHOP_REFRESH" -> openQuickShop(player);
                           case "QSHOP_OPEN_AH" -> openAhForPlayer(player, 0);
                           case "QSHOP_OPEN_ORDERS" -> openOrdersMain(player);
+                          case "QSHOP_OPEN_ITEMSHOP" -> openServerItemShop(player);
                       }
                       return;
                   }
@@ -1458,6 +1475,314 @@ jobs:
                   }
                   matching.sort(Comparator.comparingDouble(AhListingRef::unitPrice));
                   if (executeDirectAhPurchase(player, matching.get(0), "[Shop] ")) openQuickShop(player);
+              }
+
+
+
+              // ==================== SERVER ITEM SHOP (/itemshop — MONEY SINK) ====================
+
+              private static final double SERVER_SHOP_ITEM_MARKUP = 1.25;
+              private static final double SERVER_SHOP_ENCHANT_MARKUP = 1.50;
+
+              private long getServerShopUnitBasePrice(Material mat) {
+                  long worth = getLiveMarketUnitWorth(mat);
+                  if (worth <= 0L) {
+                      worth = switch (mat) {
+                          case TOTEM_OF_UNDYING -> 25_000L;
+                          case SHULKER_BOX -> 10_000L;
+                          case MACE -> 250_000L;
+                          case TRIDENT -> 50_000L;
+                          case GOLDEN_APPLE -> 2_500L;
+                          case END_CRYSTAL -> 1_500L;
+                          case RESPAWN_ANCHOR -> 3_000L;
+                          case EXPERIENCE_BOTTLE -> 500L;
+                          case COBWEB -> 500L;
+                          case WATER_BUCKET, LAVA_BUCKET -> 250L;
+                          default -> 100L;
+                      };
+                  }
+                  return Math.max(10L, Math.round(worth * SERVER_SHOP_ITEM_MARKUP));
+              }
+
+              private long getServerShopTotalPrice(QuickShopEntry draft) {
+                  long unitBase = getServerShopUnitBasePrice(draft.material);
+                  ItemStack preview = buildConfiguredPreviewStack(draft);
+                  long enchCost = (draft.enchants == null || draft.enchants.isEmpty())
+                          ? 0L
+                          : Math.round(calculateGearEnchantAndTrimBonus(preview) * SERVER_SHOP_ENCHANT_MARKUP);
+                  return (unitBase + enchCost) * Math.max(1, draft.amount);
+              }
+
+              public void openServerItemShop(Player player) {
+                  ServerShopHolder holder = new ServerShopHolder();
+                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Server Item Shop (Money Sink)", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
+                  holder.inv = inv;
+
+                  ItemStack filler = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
+                  for (int i = 0; i < 54; i++) inv.setItem(i, filler);
+
+                  // Row 1: Diamond PvP Armor & Tools (Slots 10-16)
+                  Material[] row1 = {
+                          Material.DIAMOND_HELMET, Material.DIAMOND_CHESTPLATE, Material.DIAMOND_LEGGINGS,
+                          Material.DIAMOND_BOOTS, Material.DIAMOND_SWORD, Material.DIAMOND_AXE, Material.DIAMOND_PICKAXE
+                  };
+                  for (int i = 0; i < row1.length; i++) placeServerShopItem(inv, holder, 10 + i, row1[i], true);
+
+                  // Row 2: Ranged & Combat Gear (Slots 19-23)
+                  Material[] row2 = {
+                          Material.BOW, Material.CROSSBOW, Material.SHIELD, Material.TRIDENT, Material.MACE
+                  };
+                  for (int i = 0; i < row2.length; i++) placeServerShopItem(inv, holder, 19 + i, row2[i], true);
+
+                  // Row 3: PvP Consumables & Crystal Supplies (Slots 28-34)
+                  Material[] row3 = {
+                          Material.GOLDEN_APPLE, Material.ENDER_PEARL, Material.EXPERIENCE_BOTTLE,
+                          Material.FIREWORK_ROCKET, Material.OBSIDIAN, Material.END_CRYSTAL, Material.RESPAWN_ANCHOR
+                  };
+                  for (int i = 0; i < row3.length; i++) placeServerShopItem(inv, holder, 28 + i, row3[i], false);
+
+                  // Row 4: Utility & Base Supplies (Slots 37-43)
+                  Material[] row4 = {
+                          Material.GLOWSTONE, Material.TOTEM_OF_UNDYING, Material.SHULKER_BOX,
+                          Material.COBWEB, Material.WATER_BUCKET, Material.LAVA_BUCKET, Material.COOKED_BEEF
+                  };
+                  for (int i = 0; i < row4.length; i++) placeServerShopItem(inv, holder, 37 + i, row4[i], false);
+
+                  // Row 6: Navigation & Balance
+                  inv.setItem(45, menuBtn(Material.ARROW, "⬅ Back to Quick Shop", List.of("Return to Quick Shop (/ah)"), "SSHOP_BACK"));
+                  long bal = getBalance(player.getUniqueId());
+                  inv.setItem(49, menuBtn(Material.EMERALD, "Your Balance: " + formatMoney(bal),
+                          List.of("Exact: $" + String.format(Locale.US, "%,d", bal), "Server Shop prices are 1.25x live /worth"), null));
+
+                  player.openInventory(inv);
+              }
+
+              private void placeServerShopItem(Inventory inv, ServerShopHolder holder, int slot, Material mat, boolean enchantable) {
+                  long price = getServerShopUnitBasePrice(mat);
+                  ItemStack icon = new ItemStack(mat);
+                  ItemMeta meta = icon.getItemMeta();
+                  meta.displayName(Component.text(formatMat(mat), NamedTextColor.AQUA, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                  List<Component> lore = new ArrayList<>();
+                  lore.add(Component.text("Base Price: ", NamedTextColor.GRAY)
+                          .append(Component.text(formatMoney(price), NamedTextColor.GREEN, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false));
+                  if (enchantable) {
+                      lore.add(Component.text("Click to customize enchantments!", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false));
+                  } else if (mat.getMaxStackSize() > 1) {
+                      lore.add(Component.text("Click to choose amount (1–" + mat.getMaxStackSize() + ")", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false));
+                  } else {
+                      lore.add(Component.text("Click to purchase", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false));
+                  }
+                  meta.lore(lore);
+                  meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
+                  icon.setItemMeta(meta);
+                  inv.setItem(slot, icon);
+                  holder.slotMaterials.put(slot, mat);
+              }
+
+              @EventHandler public void onServerShopDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof ServerShopHolder) event.setCancelled(true); }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onServerShopClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player player)) return;
+                  if (!(event.getView().getTopInventory().getHolder() instanceof ServerShopHolder holder)) return;
+                  event.setCancelled(true);
+                  if (event.getClickedInventory() == null || event.getClickedInventory() != event.getView().getTopInventory()) return;
+
+                  ItemStack clicked = event.getCurrentItem();
+                  if (clicked == null || clicked.getType().isAir()) return;
+
+                  int slot = event.getRawSlot();
+                  if (slot >= 45) {
+                      if (clicked.hasItemMeta()) {
+                          String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
+                          if ("SSHOP_BACK".equals(act)) {
+                              player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                              openQuickShop(player);
+                          }
+                      }
+                      return;
+                  }
+
+                  Material mat = holder.slotMaterials.get(slot);
+                  if (mat == null) return;
+                  player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.25f);
+                  QuickShopEntry draft = new QuickShopEntry(mat);
+
+                  List<Enchantment> applicable = getApplicableEnchantments(mat);
+                  if (!applicable.isEmpty()) {
+                      openServerShopEnchantDialog(player, draft);
+                  } else if (mat.getMaxStackSize() > 1) {
+                      openServerShopAmountDialog(player, draft);
+                  } else {
+                      openServerShopConfirmDialog(player, draft);
+                  }
+              }
+
+              public void openServerShopEnchantDialog(Player player, QuickShopEntry draft) {
+                  List<Enchantment> applicable = getApplicableEnchantments(draft.material);
+                  if (applicable.isEmpty()) {
+                      openServerShopConfirmDialog(player, draft);
+                      return;
+                  }
+                  player.closeInventory();
+                  Bukkit.getScheduler().runTask(plugin, () -> {
+                      if (!player.isOnline()) return;
+
+                      List<ActionButton> gridButtons = new ArrayList<>();
+                      int maxButtons = 95;
+
+                      for (Enchantment ench : applicable) {
+                          if (gridButtons.size() >= maxButtons) break;
+                          String key = ench.getKey().getKey();
+                          int currentLvl = draft.enchants.getOrDefault(key, 0);
+                          int maxLvl = Math.max(1, Math.min(5, ench.getMaxLevel()));
+                          boolean isCurse = key.contains("curse");
+
+                          boolean conflicts = false;
+                          for (String selKey : draft.enchants.keySet()) {
+                              if (selKey.equals(key)) continue;
+                              Enchantment selEnch = resolveEnchant(selKey);
+                              if (selEnch != null && selEnch.conflictsWith(ench)) { conflicts = true; break; }
+                          }
+
+                          NamedTextColor labelColor = (currentLvl > 0) ? NamedTextColor.GREEN : (isCurse ? NamedTextColor.RED : NamedTextColor.WHITE);
+                          String baseName = formatEnchantName(ench);
+                          String displayName = (maxLvl > 1 && currentLvl > 0) ? (baseName + " " + toRoman(currentLvl)) : (maxLvl > 1 ? (baseName + " I") : baseName);
+
+                          gridButtons.add(ActionButton.create(Component.text(displayName, labelColor), null, 150,
+                                  DialogAction.customClick((r, a) -> {
+                                      if (a instanceof Player p) {
+                                          if (draft.enchants.containsKey(key)) draft.enchants.remove(key);
+                                          else { removeConflictingEnchants(draft, ench); draft.enchants.put(key, 1); }
+                                          Bukkit.getScheduler().runTask(plugin, () -> openServerShopEnchantDialog(p, draft));
+                                      }
+                                  }, ClickCallback.Options.builder().uses(1).build())));
+
+                          for (int lvl = 1; lvl <= 5; lvl++) {
+                              if (lvl <= maxLvl) {
+                                  final int targetLvl = lvl;
+                                  NamedTextColor numColor = (currentLvl == targetLvl) ? NamedTextColor.GREEN : (conflicts ? NamedTextColor.RED : NamedTextColor.WHITE);
+                                  gridButtons.add(ActionButton.create(Component.text(toRoman(targetLvl), numColor), null, 34,
+                                          DialogAction.customClick((r, a) -> {
+                                              if (a instanceof Player p) {
+                                                  if (draft.enchants.getOrDefault(key, 0) == targetLvl) draft.enchants.remove(key);
+                                                  else { removeConflictingEnchants(draft, ench); draft.enchants.put(key, targetLvl); }
+                                                  Bukkit.getScheduler().runTask(plugin, () -> openServerShopEnchantDialog(p, draft));
+                                              }
+                                          }, ClickCallback.Options.builder().uses(1).build())));
+                              } else {
+                                  gridButtons.add(ActionButton.create(Component.text(" ", NamedTextColor.DARK_GRAY), null, 34,
+                                          DialogAction.customClick((r, a) -> {
+                                              if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openServerShopEnchantDialog(p, draft));
+                                          }, ClickCallback.Options.builder().uses(1).build())));
+                              }
+                          }
+                      }
+
+                      ActionButton backBtn = ActionButton.create(Component.text("Back to Shop", NamedTextColor.WHITE), null, 155,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openServerItemShop(p));
+                              }, ClickCallback.Options.builder().uses(1).build()));
+
+                      ActionButton skipBtn = ActionButton.create(Component.text("Skip Enchantments", NamedTextColor.YELLOW), null, 155,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p) {
+                                      draft.enchants.clear();
+                                      Bukkit.getScheduler().runTask(plugin, () -> openServerShopConfirmDialog(p, draft));
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build()));
+
+                      long totalCost = getServerShopTotalPrice(draft);
+                      ActionButton continueBtn = ActionButton.create(Component.text("Buy (" + formatMoney(totalCost) + ")", NamedTextColor.GREEN), null, 160,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p) {
+                                      Bukkit.getScheduler().runTask(plugin, () -> openServerShopConfirmDialog(p, draft));
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build()));
+
+                      gridButtons.add(backBtn);
+                      gridButtons.add(skipBtn);
+
+                      ItemStack preview = buildConfiguredPreviewStack(draft);
+                      Component costLine = Component.text("Total Cost: ", NamedTextColor.GRAY)
+                              .append(Component.text(formatMoney(totalCost), NamedTextColor.GREEN, TextDecoration.BOLD));
+                      player.showDialog(Dialog.create(b -> b.empty()
+                              .base(DialogBase.builder(Component.text("Choose Enchantments", NamedTextColor.WHITE))
+                                      .body(List.of(DialogBody.item(preview).description(DialogBody.plainMessage(costLine)).build())).build())
+                              .type(DialogType.multiAction(gridButtons).exitAction(continueBtn).columns(6).build())));
+                  });
+              }
+
+              public void openServerShopAmountDialog(Player player, QuickShopEntry draft) {
+                  player.closeInventory();
+                  Bukkit.getScheduler().runTask(plugin, () -> {
+                      if (!player.isOnline()) return;
+                      long unitPrice = getServerShopUnitBasePrice(draft.material);
+                      ActionButton confirmBtn = ActionButton.create(Component.text("Continue", NamedTextColor.GREEN), null, 150,
+                              DialogAction.customClick((response, audience) -> {
+                                  if (audience instanceof Player p) {
+                                      int amt = 1;
+                                      try { amt = Math.max(1, Math.min(draft.material.getMaxStackSize(), Integer.parseInt(response.getText("sshop_amount").trim()))); } catch (Exception ignored) {}
+                                      draft.amount = amt;
+                                      Bukkit.getScheduler().runTask(plugin, () -> openServerShopConfirmDialog(p, draft));
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build()));
+                      ActionButton cancelBtn = ActionButton.create(Component.text("Back", NamedTextColor.RED), null, 130,
+                              DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openServerItemShop(p)); }, ClickCallback.Options.builder().uses(1).build()));
+                      player.showDialog(Dialog.create(b -> b.empty()
+                              .base(DialogBase.builder(Component.text("Buy " + formatMat(draft.material), NamedTextColor.WHITE))
+                                      .body(List.of(DialogBody.plainMessage(Component.text("Unit Price: " + formatMoney(unitPrice) + " • Enter amount (1–" + draft.material.getMaxStackSize() + "):", NamedTextColor.GRAY))))
+                                      .inputs(List.of(DialogInput.text("sshop_amount", Component.text("Amount")).initial(String.valueOf(draft.material.getMaxStackSize())).build())).build())
+                              .type(DialogType.confirmation(confirmBtn, cancelBtn))));
+                  });
+              }
+
+              public void openServerShopConfirmDialog(Player player, QuickShopEntry draft) {
+                  player.closeInventory();
+                  Bukkit.getScheduler().runTask(plugin, () -> {
+                      if (!player.isOnline()) return;
+                      ItemStack finalItem = buildConfiguredPreviewStack(draft);
+                      long totalCost = getServerShopTotalPrice(draft);
+                      String priceNum = formatMoney(totalCost).substring(1);
+
+                      ActionButton noBtn = ActionButton.create(Component.text("No", NamedTextColor.RED), null, 150,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p) {
+                                      p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 0.9f);
+                                      Bukkit.getScheduler().runTask(plugin, () -> openServerItemShop(p));
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build()));
+
+                      ActionButton yesBtn = ActionButton.create(Component.text("Yes", NamedTextColor.GREEN), null, 150,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p) {
+                                      Bukkit.getScheduler().runTask(plugin, () -> {
+                                          if (!withdrawMoney(p.getUniqueId(), totalCost)) {
+                                              p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                                              p.sendMessage(Component.text("[ItemShop] You need " + formatMoney(totalCost) + " to buy this!", NamedTextColor.RED));
+                                          } else {
+                                              for (ItemStack rem : p.getInventory().addItem(finalItem.clone()).values()) {
+                                                  p.getWorld().dropItemNaturally(p.getLocation(), rem);
+                                              }
+                                              p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.9f, 1.45f);
+                                              p.sendMessage(Component.text("[ItemShop] ", NamedTextColor.DARK_PURPLE)
+                                                      .append(Component.text("Purchased " + draft.amount + "x " + formatMat(draft.material) + " for ", NamedTextColor.GREEN))
+                                                      .append(Component.text(formatMoney(totalCost), NamedTextColor.GOLD, TextDecoration.BOLD))
+                                                      .append(Component.text("!", NamedTextColor.GREEN)));
+                                          }
+                                          openServerItemShop(p);
+                                      });
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build()));
+
+                      Component priceBody = Component.text("$ ", NamedTextColor.GREEN, TextDecoration.BOLD)
+                              .append(Component.text(priceNum, NamedTextColor.WHITE).decoration(TextDecoration.BOLD, false));
+
+                      player.showDialog(Dialog.create(b -> b.empty()
+                              .base(DialogBase.builder(Component.text("Are you sure you want to buy this?", NamedTextColor.WHITE))
+                                      .body(List.of(DialogBody.item(finalItem).description(DialogBody.plainMessage(priceBody)).build())).build())
+                              .type(DialogType.confirmation(yesBtn, noBtn))));
+                  });
               }
 
               private boolean executeDirectAhPurchase(Player buyer, AhListingRef ref, String prefix) {
@@ -2220,7 +2545,7 @@ jobs:
               public void onAhClickHandler(InventoryClickEvent event) {
                   if (!(event.getWhoClicked() instanceof Player player)) return;
                   InventoryHolder h = event.getInventory().getHolder();
-                  if (h instanceof OrdersHolder || h instanceof SellHolder || h instanceof WorthListHolder || h instanceof QuickShopHolder
+                  if (h instanceof OrdersHolder || h instanceof SellHolder || h instanceof WorthListHolder || h instanceof QuickShopHolder || h instanceof ServerShopHolder
                           || h instanceof QuickShopPickerHolder || h instanceof SortedAhHolder || h instanceof AdminAhGuiHolder || h instanceof AdminAhManageHolder) return;
                   if (event.getClickedInventory() != event.getView().getTopInventory()) return;
 
@@ -2391,6 +2716,7 @@ jobs:
                   }
                   if (base.equals("/bal") || base.equals("/balance") || base.equals("/strudeconomy:bal") || base.equals("/strudeconomy:balance")) { event.setCancelled(true); handleExactBalanceCommand(p, parts); return; }
                   if (base.equals("/shop") || base.equals("/strudeconomy:shop")) { event.setCancelled(true); openQuickShop(p); return; }
+                  if (base.equals("/itemshop") || base.equals("/serveritemshop") || base.equals("/ishop") || base.equals("/strudeconomy:itemshop")) { event.setCancelled(true); openServerItemShop(p); return; }
                   if (base.equals("/orders") || base.equals("/order") || base.equals("/strudeconomy:orders") || base.equals("/strudeconomy:order")) { event.setCancelled(true); openOrdersMain(p); return; }
                   if (base.equals("/sell") || base.equals("/strudeconomy:sell")) {
                       event.setCancelled(true);
