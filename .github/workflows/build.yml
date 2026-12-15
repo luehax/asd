@@ -22,18 +22,48 @@ jobs:
           # Strip Seller: and ID: lines from existing AH listing lore
           find src/main/java -type f -name "*.java" -exec sed -i '/"Seller:/d; /"ID:/d' {} +
 
-          # Ensure /market and /shop are declared in plugin.yml so chat autocomplete & commands work
+          # Ensure /market, /shop, and /itemshop are declared directly under commands: in plugin.yml
           PLUGIN_YML=$(find src/main/resources -type f -name "plugin.yml" | head -n 1)
           if [ -n "$PLUGIN_YML" ]; then
-            if ! grep -q "^  market:" "$PLUGIN_YML"; then
-              printf "\n  market:\n    description: View and manage dynamic market prices\n    usage: /market <item>\n" >> "$PLUGIN_YML"
-            fi
-            if ! grep -q "^  shop:" "$PLUGIN_YML"; then
-              printf "\n  shop:\n    description: Open Personal Quick Shop\n    usage: /shop\n" >> "$PLUGIN_YML"
-            fi
-            if ! grep -q "^  itemshop:" "$PLUGIN_YML"; then
-              printf "\n  itemshop:\n    description: Open Item Shop\n    usage: /itemshop [increase|markup|enchantmarkup|reset|info]\n    aliases: [serveritemshop, ishop]\n" >> "$PLUGIN_YML"
-            fi
+            python3 - "$PLUGIN_YML" << 'PYEOF_YML'
+          import sys
+          p = sys.argv[1]
+          with open(p, 'r', encoding='utf-8') as f:
+              txt = f.read()
+          adds = []
+          if '
+  market:' not in txt:
+              adds.append('  market:
+    description: View and manage dynamic market prices
+    usage: /market <item>
+')
+          if '
+  shop:' not in txt:
+              adds.append('  shop:
+    description: Open Personal Quick Shop
+    usage: /shop
+')
+          if '
+  itemshop:' not in txt:
+              adds.append('  itemshop:
+    description: Open Item Shop
+    usage: /itemshop [increase|markup|enchantmarkup|setitem|resetitem|reset|info]
+    aliases: [serveritemshop, ishop]
+')
+          if adds:
+              block = ''.join(adds)
+              if 'commands:
+' in txt:
+                  txt = txt.replace('commands:
+', 'commands:
+' + block, 1)
+              else:
+                  txt = txt.rstrip() + '
+commands:
+' + block
+              with open(p, 'w', encoding='utf-8') as f:
+                  f.write(txt)
+          PYEOF_YML
           fi
 
           MAIN_FILE=$(find src/main/java -type f -name "*.java" -exec grep -l "extends JavaPlugin" {} + | head -n 1)
@@ -124,6 +154,7 @@ jobs:
               private final Map<UUID, QuickShopMode> quickShopModes = new HashMap<>();
               private final Map<UUID, Map<Material, QuickShopEntry>> playerItemShopPresets = new HashMap<>();
               private final Map<UUID, ItemShopMode> itemShopModes = new HashMap<>();
+              private final Map<Material, Long> itemShopItemOverrides = new EnumMap<>(Material.class);
               private final List<Material> alphabeticalItems = new ArrayList<>();
 
               private static final long ANNUAL_WINDOW_MS = 365L * 24L * 60L * 60L * 1000L;
@@ -437,6 +468,17 @@ jobs:
                   return true;
               }
 
+              private boolean hasItemShopConfirmEnabled(UUID uuid) {
+                  Plugin core = Bukkit.getPluginManager().getPlugin("StrudSMPCore");
+                  if (core != null && core.isEnabled()) {
+                      try {
+                          Object res = core.getClass().getMethod("hasItemShopConfirm", UUID.class).invoke(core, uuid);
+                          if (res instanceof Boolean b) return b;
+                      } catch (Exception ignored) {}
+                  }
+                  return true;
+              }
+
               private void openAhConfirmDialog(Player player, AhListingRef ref, int returnPage, AhSortMode returnMode) {
                   if (player == null || !player.isOnline() || ref == null) return;
                   player.closeInventory();
@@ -578,12 +620,29 @@ jobs:
                       if (sender.isOp()) {
                           if (args.length == 1) {
                               String p = args[0].toLowerCase(Locale.ROOT);
-                              for (String sub : List.of("increase", "markup", "enchantmarkup", "reset", "info")) {
+                              for (String sub : List.of("increase", "markup", "enchantmarkup", "setitem", "resetitem", "reset", "info")) {
                                   if (sub.startsWith(p)) out.add(sub);
                               }
                           } else if (args.length == 2) {
-                              if (args[0].equalsIgnoreCase("increase")) out.addAll(List.of("10%", "25%", "50%", "100%"));
-                              else if (args[0].equalsIgnoreCase("markup") || args[0].equalsIgnoreCase("enchantmarkup")) out.addAll(List.of("1.25", "1.5", "2.0", "3.0", "5.0"));
+                              String sub = args[0].toLowerCase(Locale.ROOT);
+                              if (sub.equals("increase")) out.addAll(List.of("10%", "25%", "50%", "-10%", "-25%"));
+                              else if (sub.equals("markup") || sub.equals("enchantmarkup")) out.addAll(List.of("1.25", "1.5", "2.0", "3.0", "5.0"));
+                              else if (sub.equals("setitem") || sub.equals("resetitem")) {
+                                  String p = args[1].toLowerCase(Locale.ROOT);
+                                  for (Material m : List.of(
+                                          Material.DIAMOND_HELMET, Material.DIAMOND_CHESTPLATE, Material.DIAMOND_LEGGINGS, Material.DIAMOND_BOOTS,
+                                          Material.DIAMOND_SWORD, Material.DIAMOND_AXE, Material.DIAMOND_PICKAXE,
+                                          Material.BOW, Material.CROSSBOW, Material.SHIELD, Material.TRIDENT, Material.MACE, Material.ENDER_CHEST,
+                                          Material.GOLDEN_APPLE, Material.ENDER_PEARL, Material.EXPERIENCE_BOTTLE, Material.FIREWORK_ROCKET,
+                                          Material.OBSIDIAN, Material.END_CRYSTAL, Material.RESPAWN_ANCHOR,
+                                          Material.GLOWSTONE, Material.TOTEM_OF_UNDYING, Material.SHULKER_BOX, Material.ARROW,
+                                          Material.WATER_BUCKET, Material.LAVA_BUCKET, Material.COOKED_BEEF
+                                  )) {
+                                      if (m.name().toLowerCase(Locale.ROOT).startsWith(p)) out.add(m.name().toLowerCase(Locale.ROOT));
+                                  }
+                              }
+                          } else if (args.length == 3 && args[0].equalsIgnoreCase("setitem")) {
+                              out.addAll(List.of("100", "500", "1K", "5K", "10K", "50K", "100K", "1M"));
                           }
                       }
                   }
@@ -1582,7 +1641,46 @@ jobs:
                               p.sendMessage(Component.text("[ItemShop] Invalid multiplier (0.1–100.0).", NamedTextColor.RED));
                           }
                       }
-                      default -> p.sendMessage(Component.text("[ItemShop] OP Usage: /itemshop increase <percent> | /itemshop markup <mult> | /itemshop enchantmarkup <mult> | /itemshop info | /itemshop reset", NamedTextColor.YELLOW));
+                      case "setitem" -> {
+                          if (args.length < 3) {
+                              p.sendMessage(Component.text("[ItemShop] Usage: /itemshop setitem <item> <price> (e.g. /itemshop setitem arrow 500)", NamedTextColor.YELLOW));
+                              return;
+                          }
+                          Material mat = matchMaterialSmart(args[1]);
+                          if (mat == null || mat.isAir()) {
+                              p.sendMessage(Component.text("[ItemShop] Unknown item: " + args[1], NamedTextColor.RED));
+                              return;
+                          }
+                          try {
+                              long price = parseMoneyInput(args[2]);
+                              if (price <= 0L) throw new NumberFormatException();
+                              itemShopItemOverrides.put(mat, price);
+                              saveAdminSettings();
+                              p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.35f);
+                              p.sendMessage(Component.text("[ItemShop] Set ", NamedTextColor.GREEN)
+                                      .append(Component.text(formatMat(mat), NamedTextColor.AQUA, TextDecoration.BOLD))
+                                      .append(Component.text(" base price in /itemshop to ", NamedTextColor.GREEN))
+                                      .append(Component.text(formatMoney(price), NamedTextColor.GOLD, TextDecoration.BOLD))
+                                      .append(Component.text("!", NamedTextColor.GREEN)));
+                          } catch (Exception ex) {
+                              p.sendMessage(Component.text("[ItemShop] Invalid price: " + args[2], NamedTextColor.RED));
+                          }
+                      }
+                      case "resetitem" -> {
+                          if (args.length < 2) {
+                              p.sendMessage(Component.text("[ItemShop] Usage: /itemshop resetitem <item>", NamedTextColor.YELLOW));
+                              return;
+                          }
+                          Material mat = matchMaterialSmart(args[1]);
+                          if (mat == null || mat.isAir()) {
+                              p.sendMessage(Component.text("[ItemShop] Unknown item: " + args[1], NamedTextColor.RED));
+                              return;
+                          }
+                          itemShopItemOverrides.remove(mat);
+                          saveAdminSettings();
+                          p.sendMessage(Component.text("[ItemShop] Reset " + formatMat(mat) + " back to live /worth × markup (" + formatMoney(getServerShopUnitBasePrice(mat)) + ").", NamedTextColor.GREEN));
+                      }
+                      default -> p.sendMessage(Component.text("[ItemShop] OP Usage: /itemshop increase <percent> | /itemshop markup <mult> | /itemshop enchantmarkup <mult> | /itemshop setitem <item> <price> | /itemshop resetitem <item> | /itemshop info | /itemshop reset", NamedTextColor.YELLOW));
                   }
               }
 
@@ -1607,18 +1705,21 @@ jobs:
               }
 
               private long getServerShopUnitBasePrice(Material mat) {
+                  Long custom = itemShopItemOverrides.get(mat);
+                  if (custom != null && custom > 0L) return custom;
                   long worth = getLiveMarketUnitWorth(mat);
                   if (worth <= 0L) {
                       worth = switch (mat) {
                           case TOTEM_OF_UNDYING -> 25_000L;
                           case SHULKER_BOX -> 10_000L;
+                          case ENDER_CHEST -> 5_000L;
                           case MACE -> 250_000L;
                           case TRIDENT -> 50_000L;
                           case GOLDEN_APPLE -> 2_500L;
                           case END_CRYSTAL -> 1_500L;
                           case RESPAWN_ANCHOR -> 3_000L;
                           case EXPERIENCE_BOTTLE -> 500L;
-                          case COBWEB -> 500L;
+                          case ARROW -> 50L;
                           case WATER_BUCKET, LAVA_BUCKET -> 250L;
                           default -> 100L;
                       };
@@ -1650,11 +1751,12 @@ jobs:
                   };
                   for (int i = 0; i < row1.length; i++) placeServerShopItem(player, inv, holder, 10 + i, row1[i], true);
 
-                  // Row 2: Ranged & Combat Gear (Slots 19-23)
+                  // Row 2: Ranged, Combat Gear & Ender Chest (Slots 19-24)
                   Material[] row2 = {
                           Material.BOW, Material.CROSSBOW, Material.SHIELD, Material.TRIDENT, Material.MACE
                   };
                   for (int i = 0; i < row2.length; i++) placeServerShopItem(player, inv, holder, 19 + i, row2[i], true);
+                  placeServerShopItem(player, inv, holder, 24, Material.ENDER_CHEST, false);
 
                   // Row 3: PvP Consumables & Crystal Supplies (Slots 28-34)
                   Material[] row3 = {
@@ -1666,7 +1768,7 @@ jobs:
                   // Row 4: Utility & Base Supplies (Slots 37-43)
                   Material[] row4 = {
                           Material.GLOWSTONE, Material.TOTEM_OF_UNDYING, Material.SHULKER_BOX,
-                          Material.COBWEB, Material.WATER_BUCKET, Material.LAVA_BUCKET, Material.COOKED_BEEF
+                          Material.ARROW, Material.WATER_BUCKET, Material.LAVA_BUCKET, Material.COOKED_BEEF
                   };
                   for (int i = 0; i < row4.length; i++) placeServerShopItem(player, inv, holder, 37 + i, row4[i], false);
 
@@ -1770,8 +1872,13 @@ jobs:
                       return;
                   }
 
-                  // Left-Click (Buy mode) -> Buy using their saved custom preset
-                  openServerShopConfirmDialog(player, preset);
+                  // Left-Click (Buy mode) -> Confirm dialog if enabled in /settings, otherwise instant buy
+                  if (hasItemShopConfirmEnabled(player.getUniqueId())) {
+                      openServerShopConfirmDialog(player, preset);
+                  } else {
+                      executeServerShopPurchase(player, preset);
+                      openServerItemShop(player);
+                  }
               }
 
               public void openServerShopEnchantDialog(Player player, QuickShopEntry draft) {
@@ -1899,6 +2006,24 @@ jobs:
                   });
               }
 
+              private void executeServerShopPurchase(Player p, QuickShopEntry draft) {
+                  ItemStack finalItem = buildConfiguredPreviewStack(draft);
+                  long totalCost = getServerShopTotalPrice(draft);
+                  if (!withdrawMoney(p.getUniqueId(), totalCost)) {
+                      p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                      p.sendMessage(Component.text("[ItemShop] You need " + formatMoney(totalCost) + " to buy this!", NamedTextColor.RED));
+                      return;
+                  }
+                  for (ItemStack rem : p.getInventory().addItem(finalItem.clone()).values()) {
+                      p.getWorld().dropItemNaturally(p.getLocation(), rem);
+                  }
+                  p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.9f, 1.45f);
+                  p.sendMessage(Component.text("[ItemShop] ", NamedTextColor.DARK_PURPLE)
+                          .append(Component.text("Purchased " + draft.amount + "x " + formatMat(draft.material) + " for ", NamedTextColor.GREEN))
+                          .append(Component.text(formatMoney(totalCost), NamedTextColor.GOLD, TextDecoration.BOLD))
+                          .append(Component.text("!", NamedTextColor.GREEN)));
+              }
+
               public void openServerShopConfirmDialog(Player player, QuickShopEntry draft) {
                   player.closeInventory();
                   Bukkit.getScheduler().runTask(plugin, () -> {
@@ -1919,19 +2044,7 @@ jobs:
                               DialogAction.customClick((r, a) -> {
                                   if (a instanceof Player p) {
                                       Bukkit.getScheduler().runTask(plugin, () -> {
-                                          if (!withdrawMoney(p.getUniqueId(), totalCost)) {
-                                              p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
-                                              p.sendMessage(Component.text("[ItemShop] You need " + formatMoney(totalCost) + " to buy this!", NamedTextColor.RED));
-                                          } else {
-                                              for (ItemStack rem : p.getInventory().addItem(finalItem.clone()).values()) {
-                                                  p.getWorld().dropItemNaturally(p.getLocation(), rem);
-                                              }
-                                              p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.9f, 1.45f);
-                                              p.sendMessage(Component.text("[ItemShop] ", NamedTextColor.DARK_PURPLE)
-                                                      .append(Component.text("Purchased " + draft.amount + "x " + formatMat(draft.material) + " for ", NamedTextColor.GREEN))
-                                                      .append(Component.text(formatMoney(totalCost), NamedTextColor.GOLD, TextDecoration.BOLD))
-                                                      .append(Component.text("!", NamedTextColor.GREEN)));
-                                          }
+                                          executeServerShopPurchase(p, draft);
                                           openServerItemShop(p);
                                       });
                                   }
@@ -3731,6 +3844,11 @@ jobs:
                   if (sec != null) for (String key : sec.getKeys(false)) {
                       try { Material m = Material.valueOf(key); double v = sec.getDouble(key, 0.0); if (v > 0.0) { manualBaseOverrides.put(m, v); syncManualPriceToEconomy(m, v); } } catch (Exception ignored) {}
                   }
+                  itemShopItemOverrides.clear();
+                  ConfigurationSection isSec = settingsConfig.getConfigurationSection("itemShopOverrides");
+                  if (isSec != null) for (String key : isSec.getKeys(false)) {
+                      try { Material m = Material.valueOf(key); long v = isSec.getLong(key, 0L); if (v > 0L) itemShopItemOverrides.put(m, v); } catch (Exception ignored) {}
+                  }
               }
               private void saveAdminSettings() {
                   settingsConfig = new YamlConfiguration();
@@ -3742,6 +3860,7 @@ jobs:
                   List<String> rareNames = new ArrayList<>(); for (Material m : rareMarketItems) rareNames.add(m.name()); Collections.sort(rareNames);
                   settingsConfig.set("rareItems", rareNames);
                   for (Map.Entry<Material, Double> e : manualBaseOverrides.entrySet()) settingsConfig.set("overrides." + e.getKey().name(), e.getValue());
+                  for (Map.Entry<Material, Long> e : itemShopItemOverrides.entrySet()) settingsConfig.set("itemShopOverrides." + e.getKey().name(), e.getValue());
                   try { settingsConfig.save(settingsFile); } catch (IOException ignored) {}
               }
               private void loadOrders() {
