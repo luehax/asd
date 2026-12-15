@@ -2264,10 +2264,10 @@ jobs:
               private long getRegearItemSinCost(Material mat, int amount) {
                   double perUnit = switch (mat) {
                       case TOTEM_OF_UNDYING -> 15.0;
-                      case RESPAWN_ANCHOR -> 3.0;
-                      case END_CRYSTAL -> 2.0;
+                      case RESPAWN_ANCHOR, END_CRYSTAL -> 150.0 / 64.0;
+                      case OBSIDIAN, GLOWSTONE -> 60.0 / 64.0;
                       case GOLDEN_APPLE, ENDER_PEARL -> 1.0;
-                      case OBSIDIAN, GLOWSTONE, EXPERIENCE_BOTTLE, FIREWORK_ROCKET -> 0.5;
+                      case EXPERIENCE_BOTTLE, FIREWORK_ROCKET -> 0.5;
                       case ARROW, COOKED_BEEF -> 0.25;
                       case WATER_BUCKET, LAVA_BUCKET -> 5.0;
                       case ENDER_CHEST -> 10.0;
