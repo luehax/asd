@@ -187,7 +187,7 @@ jobs:
               private record PendingAhBuy(Material material, int clickedAmount, long loreTotalPrice, int invCountBefore, String sellerId, long timestampMs) {}
               private record WorthEntry(Material material, long price) {}
               private record AhListingRef(Object entryObj, Collection<?> backingCollection, Map<?, ?> backingMap, Object mapKey,
-                                          ItemStack item, long totalPrice, double unitPrice, UUID sellerUuid) {}
+                                          ItemStack item, long totalPrice, double unitPrice, UUID sellerUuid, String sellerName) {}
 
               private static class QuickShopEntry {
                   final Material material;
@@ -319,8 +319,9 @@ jobs:
                   @Override public Inventory getInventory() { return inv; }
               }
               private static class SortedAhHolder implements InventoryHolder {
-                  final int page; final AhSortMode mode; final Map<Integer, AhListingRef> slotListings = new HashMap<>(); Inventory inv;
-                  SortedAhHolder(int p, AhSortMode m) { this.page = p; this.mode = m; }
+                  final int page; final AhSortMode mode; final boolean myListingsOnly; final Map<Integer, AhListingRef> slotListings = new HashMap<>(); Inventory inv;
+                  SortedAhHolder(int p, AhSortMode m) { this(p, m, false); }
+                  SortedAhHolder(int p, AhSortMode m, boolean mine) { this.page = p; this.mode = m; this.myListingsOnly = mine; }
                   @Override public Inventory getInventory() { return inv; }
               }
               private static class AdminAhState {
@@ -336,9 +337,9 @@ jobs:
                   @Override public Inventory getInventory() { return inv; }
               }
               private static class ShulkerPreviewHolder implements InventoryHolder {
-                  final ItemStack shulkerItem; final String returnTitle; final int returnPage; final AhSortMode returnMode; Inventory inv;
-                  ShulkerPreviewHolder(ItemStack item, String title, int page, AhSortMode mode) {
-                      this.shulkerItem = item; this.returnTitle = title; this.returnPage = page; this.returnMode = mode;
+                  final ItemStack shulkerItem; final String returnTitle; final int returnPage; final AhSortMode returnMode; final boolean returnMyListings; Inventory inv;
+                  ShulkerPreviewHolder(ItemStack item, String title, int page, AhSortMode mode, boolean myListings) {
+                      this.shulkerItem = item; this.returnTitle = title; this.returnPage = page; this.returnMode = mode; this.returnMyListings = myListings;
                   }
                   @Override public Inventory getInventory() { return inv; }
               }
@@ -1317,7 +1318,7 @@ jobs:
                           live.slotMaterials.putAll(frame.slotMaterials);
                           reuse = true;
                       } else if (old instanceof SortedAhHolder live && fresh instanceof SortedAhHolder frame
-                              && live.page == frame.page && live.mode == frame.mode) {
+                              && live.page == frame.page && live.mode == frame.mode && live.myListingsOnly == frame.myListingsOnly) {
                           live.slotListings.clear();
                           live.slotListings.putAll(frame.slotListings);
                           reuse = true;
@@ -1366,7 +1367,7 @@ jobs:
                       boolean shulkerEntry = isShulkerMaterial(entry.material);
                       List<AhListingRef> matchingAh = new ArrayList<>();
                       for (AhListingRef ref : allAh) {
-                          if (ref.sellerUuid() != null && ref.sellerUuid().equals(player.getUniqueId())) continue;
+                          if (isListingOwnedBy(ref, player)) continue;
                           if (itemMatchesQuickShopEntry(ref.item(), entry)) matchingAh.add(ref);
                       }
                       matchingAh.sort(Comparator.comparingDouble(AhListingRef::unitPrice));
@@ -2131,7 +2132,7 @@ jobs:
 
                   List<AhListingRef> matching = new ArrayList<>();
                   for (AhListingRef ref : collectAllAhListings(System.currentTimeMillis())) {
-                      if (ref.sellerUuid() != null && ref.sellerUuid().equals(player.getUniqueId())) continue;
+                      if (isListingOwnedBy(ref, player)) continue;
                       if (itemMatchesQuickShopEntry(ref.item(), entry)) matching.add(ref);
                   }
                   if (matching.isEmpty()) {
@@ -3496,7 +3497,7 @@ jobs:
               }
 
               private boolean executeDirectAhPurchase(Player buyer, AhListingRef ref, String prefix) {
-                  if (ref.sellerUuid() != null && ref.sellerUuid().equals(buyer.getUniqueId())) {
+                  if (isListingOwnedBy(ref, buyer)) {
                       buyer.playSound(buyer.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
                       buyer.sendMessage(Component.text(prefix + "You cannot buy your own listing!", NamedTextColor.RED));
                       return false;
@@ -3984,18 +3985,41 @@ jobs:
                   openSortedAhView(player, page, mode);
               }
 
+              private boolean isListingOwnedBy(AhListingRef ref, Player player) {
+                  if (ref == null || player == null) return false;
+                  if (ref.sellerUuid() != null && ref.sellerUuid().equals(player.getUniqueId())) return true;
+                  return ref.sellerName() != null && ref.sellerName().equalsIgnoreCase(player.getName());
+              }
+
               private void openSortedAhView(Player player, int page, AhSortMode mode) {
+                  openSortedAhView(player, page, mode, false);
+              }
+
+              private void openSortedAhView(Player player, int page, AhSortMode mode, boolean myListingsOnly) {
                   long now = System.currentTimeMillis();
-                  List<AhListingRef> listings = collectAllAhListings(now);
+                  List<AhListingRef> allListings = collectAllAhListings(now);
+                  int myCount = 0;
+                  List<AhListingRef> listings = new ArrayList<>();
+                  for (AhListingRef ref : allListings) {
+                      boolean mine = isListingOwnedBy(ref, player);
+                      if (mine) myCount++;
+                      if (!myListingsOnly || mine) listings.add(ref);
+                  }
+
                   if (mode == AhSortMode.HIGHEST_TO_LOWEST) listings.sort((a, b) -> { int c = Long.compare(b.totalPrice(), a.totalPrice()); return c != 0 ? c : Double.compare(b.unitPrice(), a.unitPrice()); });
                   else if (mode == AhSortMode.LOWEST_TO_HIGHEST) listings.sort((a, b) -> { int c = Long.compare(a.totalPrice(), b.totalPrice()); return c != 0 ? c : Double.compare(a.unitPrice(), b.unitPrice()); });
 
                   int perPage = 45, maxPages = Math.max(1, (int) Math.ceil((double) listings.size() / perPage));
                   int safePage = Math.max(0, Math.min(page, maxPages - 1));
-                  SortedAhHolder holder = new SortedAhHolder(safePage, mode);
-                  Component menuTitle = Component.text("Auction (Page " + (safePage + 1) + ")", NamedTextColor.DARK_GRAY);
+                  SortedAhHolder holder = new SortedAhHolder(safePage, mode, myListingsOnly);
+                  Component menuTitle = Component.text((myListingsOnly ? "Your Listings (Page " : "Auction (Page ") + (safePage + 1) + ")", NamedTextColor.DARK_GRAY);
                   Inventory inv = Bukkit.createInventory(holder, 54, menuTitle);
                   holder.inv = inv;
+
+                  if (myListingsOnly && listings.isEmpty()) {
+                      inv.setItem(22, menuBtn(Material.BARRIER, "No Active Listings",
+                              List.of("You don't have any items listed right now.", "Hold an item and run /ah sell <price> to list it!"), null));
+                  }
 
                   int start = safePage * perPage, end = Math.min(start + perPage, listings.size());
                   for (int i = start; i < end; i++) {
@@ -4005,13 +4029,14 @@ jobs:
                       Long exp = meta.getPersistentDataContainer().get(sinExpiresKey, PersistentDataType.LONG);
                       updateLiveLoreAndStripSeller(meta, exp, now);
 
+                      boolean own = isListingOwnedBy(ref, player);
                       List<Component> lore = meta.hasLore() ? new ArrayList<>(meta.lore()) : new ArrayList<>();
                       boolean hasPriceLine = false;
                       for (Component line : lore) if (PlainTextComponentSerializer.plainText().serialize(line).contains("$")) { hasPriceLine = true; break; }
                       if (!hasPriceLine) {
                           lore.add(Component.empty());
                           lore.add(Component.text("Price: ", NamedTextColor.GRAY).append(Component.text(formatMoney(ref.totalPrice()), NamedTextColor.GREEN, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false));
-                          lore.add((ref.sellerUuid() != null && ref.sellerUuid().equals(player.getUniqueId())) ? Component.text("Your listing - click to remove", NamedTextColor.RED).decoration(TextDecoration.ITALIC, false) : Component.text("Click to buy", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false));
+                          lore.add(own ? Component.text("Your listing - click to remove", NamedTextColor.RED).decoration(TextDecoration.ITALIC, false) : Component.text("Click to buy", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false));
                       }
                       meta.lore(lore); display.setItemMeta(meta);
                       int slot = i - start; inv.setItem(slot, display); holder.slotListings.put(slot, ref);
@@ -4022,6 +4047,12 @@ jobs:
                   for (AhSortMode m : AhSortMode.values()) filterLore.add((m == mode ? "• " : "  ") + m.label);
                   inv.setItem(47, menuBtn(Material.HOPPER, "Filter Price", filterLore, "SAH_FILTER"));
                   inv.setItem(49, menuBtn(Material.BOOK, "Refresh", List.of("Reload active listings"), "SAH_REFRESH"));
+                  if (myListingsOnly) {
+                      inv.setItem(51, menuBtn(Material.ARROW, "Back to Auction House", List.of("View all player listings (" + allListings.size() + " active)"), "SAH_BACK_ALL"));
+                  } else {
+                      inv.setItem(51, menuBtn(Material.CHEST, "Your Listings",
+                              List.of("Active Listings: " + myCount, "Click to view & cancel items you listed"), "SAH_MY_LISTINGS"));
+                  }
                   if (safePage < maxPages - 1) inv.setItem(53, menuBtn(Material.ARROW, "Next Page", List.of("Go to Page " + (safePage + 2)), "SAH_NEXT"));
                   presentMenu(player, inv, menuTitle);
               }
@@ -4029,12 +4060,16 @@ jobs:
               @EventHandler public void onSortedAhDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof SortedAhHolder && event.getRawSlots().stream().anyMatch(s -> s < 54)) event.setCancelled(true); }
 
               public void openShulkerPreviewGui(Player player, ItemStack shulkerStack, String returnTitle, int returnPage, AhSortMode returnMode) {
+                  openShulkerPreviewGui(player, shulkerStack, returnTitle, returnPage, returnMode, false);
+              }
+
+              public void openShulkerPreviewGui(Player player, ItemStack shulkerStack, String returnTitle, int returnPage, AhSortMode returnMode, boolean returnMyListings) {
                   if (player == null || !player.isOnline() || shulkerStack == null || !isShulkerMaterial(shulkerStack.getType())) return;
                   List<ItemStack> innerItems = getShulkerInnerItems(shulkerStack);
                   String shulkerName = shulkerStack.hasItemMeta() && shulkerStack.getItemMeta().hasDisplayName()
                           ? PlainTextComponentSerializer.plainText().serialize(shulkerStack.getItemMeta().displayName())
                           : formatMat(shulkerStack.getType());
-                  ShulkerPreviewHolder holder = new ShulkerPreviewHolder(shulkerStack.clone(), returnTitle, returnPage, returnMode);
+                  ShulkerPreviewHolder holder = new ShulkerPreviewHolder(shulkerStack.clone(), returnTitle, returnPage, returnMode, returnMyListings);
                   Inventory inv = Bukkit.createInventory(holder, 36, Component.text("Contents: " + shulkerName, NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
                   holder.inv = inv;
 
@@ -4062,7 +4097,7 @@ jobs:
                   String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
                   if ("SHULKER_PREV_BACK".equals(act)) {
                       player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
-                      openSortedAhView(player, holder.returnPage, holder.returnMode != null ? holder.returnMode : AhSortMode.DEFAULT);
+                      openSortedAhView(player, holder.returnPage, holder.returnMode != null ? holder.returnMode : AhSortMode.DEFAULT, holder.returnMyListings);
                   }
               }
 
@@ -4084,13 +4119,15 @@ jobs:
                       if (act == null) return;
                       player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
                       switch (act) {
-                          case "SAH_PREV" -> openSortedAhView(player, holder.page - 1, holder.mode);
-                          case "SAH_NEXT" -> openSortedAhView(player, holder.page + 1, holder.mode);
-                          case "SAH_REFRESH" -> openSortedAhView(player, holder.page, holder.mode);
+                          case "SAH_PREV" -> openSortedAhView(player, holder.page - 1, holder.mode, holder.myListingsOnly);
+                          case "SAH_NEXT" -> openSortedAhView(player, holder.page + 1, holder.mode, holder.myListingsOnly);
+                          case "SAH_REFRESH" -> openSortedAhView(player, holder.page, holder.mode, holder.myListingsOnly);
+                          case "SAH_MY_LISTINGS" -> openSortedAhView(player, 0, holder.mode, true);
+                          case "SAH_BACK_ALL" -> openSortedAhView(player, 0, holder.mode, false);
                           case "SAH_FILTER" -> {
                               AhSortMode next = holder.mode.next();
                               ahSortModes.put(player.getUniqueId(), next);
-                              openSortedAhView(player, 0, next);
+                              openSortedAhView(player, 0, next, holder.myListingsOnly);
                           }
                       }
                       return;
@@ -4102,10 +4139,11 @@ jobs:
                       ItemStack shulkerCopy = chosen.item().clone();
                       int retPage = holder.page;
                       AhSortMode retMode = holder.mode;
-                      Bukkit.getScheduler().runTask(plugin, () -> openShulkerPreviewGui(player, shulkerCopy, null, retPage, retMode));
+                      boolean retMine = holder.myListingsOnly;
+                      Bukkit.getScheduler().runTask(plugin, () -> openShulkerPreviewGui(player, shulkerCopy, null, retPage, retMode, retMine));
                       return;
                   }
-                  if (chosen.sellerUuid() != null && chosen.sellerUuid().equals(player.getUniqueId())) {
+                  if (holder.myListingsOnly || isListingOwnedBy(chosen, player)) {
                       if (removeAhListing(chosen)) {
                           saveAhStoreIfPossible();
                           ItemStack returned = stripHoverWorthLore(chosen.item());
@@ -4115,7 +4153,7 @@ jobs:
                           player.playSound(player.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.85f, 1.2f);
                           player.sendMessage(Component.text("[AH] ", NamedTextColor.AQUA)
                                   .append(Component.text("Removed your listing (" + returned.getAmount() + "x " + formatMat(returned.getType()) + ") and returned it to your inventory.", NamedTextColor.YELLOW)));
-                          openSortedAhView(player, holder.page, holder.mode);
+                          openSortedAhView(player, holder.page, holder.mode, holder.myListingsOnly);
                       }
                       return;
                   }
@@ -4124,7 +4162,7 @@ jobs:
                       openAhConfirmDialog(player, chosen, holder.page, holder.mode);
                       return;
                   }
-                  if (executeDirectAhPurchase(player, chosen, "[AH] ")) openSortedAhView(player, holder.page, holder.mode);
+                  if (executeDirectAhPurchase(player, chosen, "[AH] ")) openSortedAhView(player, holder.page, holder.mode, false);
               }
 
               // ==================== IN-HAND WORTH ACTION BAR SYNC ====================
@@ -4223,17 +4261,38 @@ jobs:
                   if (entry == null || entry instanceof ItemStack || entry instanceof Player || entry instanceof BuyOrder) return null;
                   String cn = entry.getClass().getName().toLowerCase(Locale.ROOT);
                   if (!cn.contains("auction") && !cn.contains("listing") && !cn.contains("item")) return null;
-                  ItemStack foundItem = null; long foundPrice = -1L; UUID foundSeller = null;
+                  ItemStack foundItem = null; long foundPrice = -1L; UUID foundSeller = null; boolean sellerUuidFromNamedField = false; String foundSellerName = null;
                   try {
-                      for (Field f : entry.getClass().getDeclaredFields()) {
-                          f.setAccessible(true); Object v = f.get(entry);
-                          if (v instanceof ItemStack is && !is.getType().isAir()) foundItem = is;
-                          else if (v instanceof UUID u) { String fn = f.getName().toLowerCase(Locale.ROOT); if (fn.contains("sell") || fn.contains("owner") || fn.contains("player") || foundSeller == null) foundSeller = u; }
-                          else if (v instanceof Number n) { String fn = f.getName().toLowerCase(Locale.ROOT); if (fn.contains("price") || fn.contains("cost")) { long p = n.longValue(); if (p > 0L) foundPrice = p; } }
+                      for (Class<?> c = entry.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                          for (Field f : c.getDeclaredFields()) {
+                              f.setAccessible(true); Object v = f.get(entry);
+                              if (v == null) continue;
+                              String fn = f.getName().toLowerCase(Locale.ROOT);
+                              if (v instanceof ItemStack is && !is.getType().isAir()) {
+                                  foundItem = is;
+                              } else if (v instanceof UUID u) {
+                                  boolean namedSeller = fn.contains("sell") || fn.contains("owner") || fn.contains("player") || fn.contains("author");
+                                  if (namedSeller) { foundSeller = u; sellerUuidFromNamedField = true; }
+                                  else if (foundSeller == null && !fn.contains("id") && !fn.contains("key")) { foundSeller = u; }
+                                  else if (foundSeller == null && !sellerUuidFromNamedField) { foundSeller = u; }
+                              } else if (v instanceof String s && !s.isBlank()) {
+                                  boolean namedSeller = fn.contains("sell") || fn.contains("owner") || fn.contains("player") || fn.contains("author");
+                                  if (namedSeller) {
+                                      try {
+                                          UUID parsed = UUID.fromString(s.trim());
+                                          if (!sellerUuidFromNamedField) { foundSeller = parsed; sellerUuidFromNamedField = true; }
+                                      } catch (IllegalArgumentException ignored) {
+                                          if (foundSellerName == null) foundSellerName = s.trim();
+                                      }
+                                  }
+                              } else if (v instanceof Number n) {
+                                  if (fn.contains("price") || fn.contains("cost")) { long p = n.longValue(); if (p > 0L) foundPrice = p; }
+                              }
+                          }
                       }
                   } catch (Exception ignored) {}
                   if (foundItem == null || foundPrice <= 0L || isItemExpired(foundItem, now)) return null;
-                  return new AhListingRef(entry, col, map, mapKey, foundItem, foundPrice, (double) foundPrice / Math.max(1, foundItem.getAmount()), foundSeller);
+                  return new AhListingRef(entry, col, map, mapKey, foundItem, foundPrice, (double) foundPrice / Math.max(1, foundItem.getAmount()), foundSeller, foundSellerName);
               }
               private boolean removeAhListing(AhListingRef ref) {
                   try {
@@ -4483,9 +4542,14 @@ jobs:
                   if (base.equals("/ah") || base.equals("/auctionhouse") || base.equals("/strudeconomy:ah") || base.equals("/strudeconomy:auctionhouse")) {
                       if (parts.length >= 2 && (parts[1].equalsIgnoreCase("add") || parts[1].equalsIgnoreCase("admin"))) { event.setCancelled(true); handleAdminBulkAhAdd(p, parts); return; }
                       if (parts.length >= 3 && handleAhListAutoMatchOrders(p, parts)) { event.setCancelled(true); return; }
+                      if (parts.length >= 2 && (parts[1].equalsIgnoreCase("listings") || parts[1].equalsIgnoreCase("mine") || parts[1].equalsIgnoreCase("my") || parts[1].equalsIgnoreCase("selling"))) {
+                          event.setCancelled(true);
+                          openSortedAhView(p, 0, ahSortModes.getOrDefault(p.getUniqueId(), AhSortMode.DEFAULT), true);
+                          return;
+                      }
                       if (parts.length == 1) {
                           event.setCancelled(true);
-                          openSortedAhView(p, 0, ahSortModes.getOrDefault(p.getUniqueId(), AhSortMode.DEFAULT));
+                          openSortedAhView(p, 0, ahSortModes.getOrDefault(p.getUniqueId(), AhSortMode.DEFAULT), false);
                       }
                       return;
                   }
