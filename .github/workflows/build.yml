@@ -238,7 +238,10 @@ jobs:
                   Map<String, Integer> enchants = new LinkedHashMap<>();
                   List<ItemStack> collectedItems = new ArrayList<>();
                   int remaining() { return Math.max(0, amountNeeded - amountDelivered); }
-                  long totalValue() { return (long) amountNeeded * pricePerItem; }
+                  long totalValue() {
+                      try { return Math.multiplyExact((long) amountNeeded, pricePerItem); }
+                      catch (ArithmeticException ex) { return Long.MAX_VALUE; }
+                  }
               }
 
               private static class OrdersHolder implements InventoryHolder {
@@ -4159,7 +4162,7 @@ jobs:
                       int take = Math.min(working.getAmount(), order.remaining());
                       if (take <= 0) continue;
                       ItemStack piece = working.clone(); piece.setAmount(take);
-                      order.collectedItems.add(piece); order.amountDelivered += take;
+                      addCollectedItem(order, piece); order.amountDelivered += take;
                       long pay = (long) take * order.pricePerItem;
                       filledQty += take; grossPayout += pay;
                       recordCompletedSale(mat, take, pay, order.buyer, seller.getUniqueId());
@@ -4905,7 +4908,7 @@ jobs:
                       int take = Math.min(working.getAmount(), order.remaining());
                       if (take <= 0) continue;
                       ItemStack deliveredPiece = working.clone(); deliveredPiece.setAmount(take);
-                      order.collectedItems.add(deliveredPiece); order.amountDelivered += take;
+                      addCollectedItem(order, deliveredPiece); order.amountDelivered += take;
                       long grossPay = (long) take * order.pricePerItem;
                       totals.orderPayout += applyTax(grossPay); totals.orderItems += take; totals.ordersModified = true;
                       recordCompletedSale(mat, take, grossPay, order.buyer, seller.getUniqueId());
@@ -5083,24 +5086,37 @@ jobs:
                       ActionButton createBtn = ActionButton.create(Component.text("Place Order", NamedTextColor.GREEN), null, 150,
                               DialogAction.customClick((response, audience) -> {
                                   if (audience instanceof Player p) {
-                                      int qty; long priceEach;
+                                      long parsedQty; long priceEach;
                                       try {
-                                          qty = Integer.parseInt(response.getText("item_qty").trim());
+                                          parsedQty = parseMoneyInput(response.getText("item_qty").trim());
                                           priceEach = parseMoneyInput(response.getText("price_each").trim());
                                       } catch (Exception ex) {
                                           p.sendMessage(Component.text("[Orders] Enter valid numbers for quantity and price per item.", NamedTextColor.RED));
-                                  p.closeDialog();
+                                          p.closeDialog();
                                           return;
                                       }
-                                      if (qty <= 0 || qty > 2304 || priceEach <= 0) {
-                                          p.sendMessage(Component.text("[Orders] Quantity must be 1–2304 and price must be > $0.", NamedTextColor.RED));
-                                  p.closeDialog();
+                                      if (parsedQty <= 0L || parsedQty > 10_000_000L || priceEach <= 0L) {
+                                          p.sendMessage(Component.text("[Orders] Quantity must be 1–10M (10,000,000) and price must be > $0.", NamedTextColor.RED));
+                                          p.closeDialog();
                                           return;
                                       }
-                                      long totalCost = (long) qty * priceEach;
-                                      if (!withdrawMoney(p.getUniqueId(), totalCost)) {
-                                          p.sendMessage(Component.text("[Orders] You need " + formatMoney(totalCost) + " to place this order!", NamedTextColor.RED));
-                                  p.closeDialog();
+                                      int qty = (int) parsedQty;
+                                      long balance = getBalance(p.getUniqueId());
+                                      long maxAffordable = Math.min(10_000_000L, balance / priceEach);
+                                      long totalCost;
+                                      try {
+                                          totalCost = Math.multiplyExact(parsedQty, priceEach);
+                                      } catch (ArithmeticException ex) {
+                                          p.sendMessage(Component.text("[Orders] Total cost is too high! Max you can afford at " + formatMoney(priceEach) + " each: " + formatShortNumber(maxAffordable) + "x.", NamedTextColor.RED));
+                                          p.closeDialog();
+                                          return;
+                                      }
+                                      if (balance < totalCost || !withdrawMoney(p.getUniqueId(), totalCost)) {
+                                          String extra = maxAffordable > 0L
+                                                  ? " (Max you can afford at " + formatMoney(priceEach) + " each: " + String.format(Locale.US, "%,d", maxAffordable) + "x)"
+                                                  : " (Your balance: " + formatMoney(balance) + ")";
+                                          p.sendMessage(Component.text("[Orders] You need " + formatMoney(totalCost) + " to place this order!" + extra, NamedTextColor.RED));
+                                          p.closeDialog();
                                           return;
                                       }
                                       BuyOrder order = new BuyOrder();
@@ -5117,7 +5133,7 @@ jobs:
 
                                       p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.9f, 1.4f);
                                       p.sendMessage(Component.text("[Orders] ", NamedTextColor.LIGHT_PURPLE)
-                                              .append(Component.text("Placed buy order for " + qty + "x " + formatMat(draft.material) + " at " + formatMoney(priceEach) + " each!", NamedTextColor.GREEN)));
+                                              .append(Component.text("Placed buy order for " + String.format(Locale.US, "%,d", qty) + "x " + formatMat(draft.material) + " at " + formatMoney(priceEach) + " each (Total: " + formatMoney(totalCost) + ")!", NamedTextColor.GREEN)));
                                       Bukkit.getScheduler().runTask(plugin, () -> openOrdersMain(p));
                                   }
                               }, ClickCallback.Options.builder().uses(1).build()));
@@ -5130,7 +5146,7 @@ jobs:
                                       .pause(false).afterAction(DialogBase.DialogAfterAction.NONE)
                                       .body(List.of(DialogBody.item(preview).build()))
                                       .inputs(List.of(
-                                              DialogInput.text("item_qty", Component.text("Quantity (1–2304)")).initial("1").build(),
+                                              DialogInput.text("item_qty", Component.text("Quantity (1–10M)")).initial("1").build(),
                                               DialogInput.text("price_each", Component.text("Price Per Item (e.g. 50000 or 5M)")).initial(String.valueOf(suggested)).build()
                                       )).build())
                               .type(DialogType.confirmation(createBtn, cancelBtn))));
@@ -5164,13 +5180,20 @@ jobs:
                           case "CREATE_ORDER" -> openQuickShopItemPicker(player, -1, 0, "", true);
                           case "BACK_MAIN" -> openOrdersMain(player);
                           case "CANCEL_ORDER" -> {
-                              BuyOrder o = orders.remove(holder.editOrderId);
+                              BuyOrder o = orders.get(holder.editOrderId);
                               if (o != null) {
                                   long refund = (long) o.remaining() * o.pricePerItem;
                                   if (refund > 0) depositMoney(player.getUniqueId(), refund);
-                                  for (ItemStack col : o.collectedItems) for (ItemStack rem : player.getInventory().addItem(col).values()) player.getWorld().dropItemNaturally(player.getLocation(), rem);
+                                  o.amountNeeded = o.amountDelivered;
+                                  int taken = collectIntoInventoryUpToFit(player, o);
+                                  int leftInStorage = countCollected(o);
+                                  if (leftInStorage <= 0) {
+                                      orders.remove(o.id);
+                                      player.sendMessage(Component.text("[Orders] Cancelled order and refunded " + formatMoney(refund) + ".", NamedTextColor.YELLOW));
+                                  } else {
+                                      player.sendMessage(Component.text("[Orders] Cancelled remaining order and refunded " + formatMoney(refund) + ". Collected " + String.format(Locale.US, "%,d", taken) + "x; " + String.format(Locale.US, "%,d", leftInStorage) + "x still stored safely in /orders -> Your Orders.", NamedTextColor.YELLOW));
+                                  }
                                   saveOrders();
-                                  player.sendMessage(Component.text("[Orders] Cancelled order and refunded " + formatMoney(refund) + ".", NamedTextColor.YELLOW));
                               }
                               openYourOrders(player);
                           }
@@ -5178,12 +5201,21 @@ jobs:
                               BuyOrder o = orders.get(holder.editOrderId);
                               if (o != null) {
                                   if (o.collectedItems.isEmpty()) { player.sendMessage(Component.text("[Orders] No items ready to collect yet.", NamedTextColor.RED)); return; }
-                                  for (ItemStack col : o.collectedItems) for (ItemStack rem : player.getInventory().addItem(col).values()) player.getWorld().dropItemNaturally(player.getLocation(), rem);
-                                  o.collectedItems.clear();
-                                  if (o.remaining() <= 0) orders.remove(o.id);
+                                  int taken = collectIntoInventoryUpToFit(player, o);
+                                  if (taken <= 0) {
+                                      player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                                      player.sendMessage(Component.text("[Orders] Your inventory is full! Clear some space and click Collect again.", NamedTextColor.RED));
+                                      return;
+                                  }
+                                  int leftInStorage = countCollected(o);
+                                  if (o.remaining() <= 0 && leftInStorage <= 0) orders.remove(o.id);
                                   saveOrders();
                                   player.playSound(player.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.9f, 1.3f);
-                                  player.sendMessage(Component.text("[Orders] Collected your ordered items!", NamedTextColor.GREEN));
+                                  if (leftInStorage > 0) {
+                                      player.sendMessage(Component.text("[Orders] Collected " + String.format(Locale.US, "%,d", taken) + "x items! " + String.format(Locale.US, "%,d", leftInStorage) + "x still waiting in /orders -> Your Orders.", NamedTextColor.GREEN));
+                                  } else {
+                                      player.sendMessage(Component.text("[Orders] Collected all " + String.format(Locale.US, "%,d", taken) + "x ordered items!", NamedTextColor.GREEN));
+                                  }
                                   openYourOrders(player);
                               }
                           }
@@ -5212,7 +5244,7 @@ jobs:
                       if (stack == null || !itemMatchesOrder(stack, order) || isItemExpired(stack, now)) continue;
                       int take = Math.min(stack.getAmount(), needed - deliveredCount);
                       ItemStack piece = stripHoverWorthLore(stack); piece.setAmount(take);
-                      order.collectedItems.add(piece);
+                      addCollectedItem(order, piece);
                       deliveredCount += take;
                       if (stack.getAmount() - take <= 0) pInv.setItem(i, null);
                       else { stack.setAmount(stack.getAmount() - take); pInv.setItem(i, stack); }
@@ -5293,6 +5325,58 @@ jobs:
                   for (String p : mat.name().toLowerCase(Locale.ROOT).split("_")) if (!p.isEmpty()) sb.append(Character.toUpperCase(p.charAt(0))).append(p.substring(1)).append(" ");
                   return sb.toString().trim();
               }
+              private void addCollectedItem(BuyOrder order, ItemStack piece) {
+                  if (piece == null || piece.getType().isAir() || piece.getAmount() <= 0) return;
+                  int maxStack = Math.max(1, piece.getMaxStackSize());
+                  int remaining = piece.getAmount();
+                  for (ItemStack existing : order.collectedItems) {
+                      if (remaining <= 0) break;
+                      if (existing != null && existing.getAmount() < maxStack && existing.isSimilar(piece)) {
+                          int add = Math.min(remaining, maxStack - existing.getAmount());
+                          existing.setAmount(existing.getAmount() + add);
+                          remaining -= add;
+                      }
+                  }
+                  while (remaining > 0) {
+                      int chunk = Math.min(remaining, maxStack);
+                      ItemStack next = piece.clone();
+                      next.setAmount(chunk);
+                      order.collectedItems.add(next);
+                      remaining -= chunk;
+                  }
+              }
+
+              private int collectIntoInventoryUpToFit(Player player, BuyOrder order) {
+                  int collected = 0;
+                  List<ItemStack> remaining = new ArrayList<>();
+                  boolean invFull = false;
+                  for (ItemStack col : order.collectedItems) {
+                      if (col == null || col.getType().isAir() || col.getAmount() <= 0) continue;
+                      if (invFull) {
+                          remaining.add(col);
+                          continue;
+                      }
+                      int before = col.getAmount();
+                      Map<Integer, ItemStack> overflow = player.getInventory().addItem(col.clone());
+                      if (overflow.isEmpty()) {
+                          collected += before;
+                      } else {
+                          int notAdded = 0;
+                          for (ItemStack ov : overflow.values()) {
+                              if (ov != null && !ov.getType().isAir() && ov.getAmount() > 0) {
+                                  notAdded += ov.getAmount();
+                                  remaining.add(ov);
+                              }
+                          }
+                          collected += Math.max(0, before - notAdded);
+                          invFull = true;
+                      }
+                  }
+                  order.collectedItems.clear();
+                  order.collectedItems.addAll(remaining);
+                  return collected;
+              }
+
               private int countCollected(BuyOrder o) { int sum = 0; for (ItemStack is : o.collectedItems) if (is != null) sum += is.getAmount(); return sum; }
               private ItemStack menuBtn(Material mat, String name, List<String> loreLines, String action) {
                   ItemStack item = new ItemStack(mat); ItemMeta meta = item.getItemMeta();
