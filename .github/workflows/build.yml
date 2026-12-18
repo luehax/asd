@@ -1413,7 +1413,6 @@ jobs:
                       ItemStack preview = buildConfiguredPreviewStack(draft);
                       player.showDialog(Dialog.create(b -> b.empty()
                               .base(DialogBase.builder(Component.text("Choose Enchantments", NamedTextColor.WHITE))
-                                      .afterAction(DialogBase.DialogAfterAction.NONE)
                                       .body(List.of(DialogBody.item(preview).build())).build())
                               .type(DialogType.multiAction(gridButtons).exitAction(continueBtn).columns(6).build())));
                   };
@@ -2236,7 +2235,6 @@ jobs:
                               .append(Component.text(formatMoney(totalCost), NamedTextColor.GREEN, TextDecoration.BOLD));
                       player.showDialog(Dialog.create(b -> b.empty()
                               .base(DialogBase.builder(Component.text("Customize " + formatMat(draft.material), NamedTextColor.WHITE))
-                                      .afterAction(DialogBase.DialogAfterAction.NONE)
                                       .body(List.of(DialogBody.item(preview).description(DialogBody.plainMessage(costLine)).build())).build())
                               .type(DialogType.multiAction(gridButtons).exitAction(saveBtn).columns(6).build())));
                   };
