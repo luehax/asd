@@ -126,8 +126,8 @@ jobs:
 
               private static volatile StrudOrdersAndAhRevamp INSTANCE;
               private final Plugin plugin;
-              private final File ordersFile, settingsFile, salesLogFile, quickShopFile, itemShopPresetsFile, regearKitsFile;
-              private YamlConfiguration ordersConfig, settingsConfig, salesLogConfig, quickShopConfig, itemShopPresetsConfig, regearKitsConfig;
+              private final File ordersFile, settingsFile, salesLogFile, quickShopFile, itemShopPresetsFile, regearKitsFile, offlineNotifFile;
+              private YamlConfiguration ordersConfig, settingsConfig, salesLogConfig, quickShopConfig, itemShopPresetsConfig, regearKitsConfig, offlineNotifConfig;
 
               private final Map<Material, Double> manualBaseOverrides = new EnumMap<>(Material.class);
               private final Map<Material, Double> staticFloorCache = new EnumMap<>(Material.class);
@@ -138,6 +138,8 @@ jobs:
               private final Map<UUID, QuickShopMode> quickShopModes = new HashMap<>();
               private final Map<UUID, Map<Material, QuickShopEntry>> playerItemShopPresets = new HashMap<>();
               private final Map<UUID, ItemShopMode> itemShopModes = new HashMap<>();
+              private final Map<UUID, Boolean> preferItemShopOnShopCmd = new HashMap<>();
+              private final Map<UUID, List<String>> offlineNotifications = new HashMap<>();
               private final Map<Material, Long> itemShopItemOverrides = new EnumMap<>(Material.class);
               private final Map<Integer, Material> itemShopCatalog = new LinkedHashMap<>();
               private boolean itemShopCatalogCustomized = false;
@@ -345,6 +347,7 @@ jobs:
                   this.quickShopFile = new File(plugin.getDataFolder(), "quick_shop.yml");
                   this.itemShopPresetsFile = new File(plugin.getDataFolder(), "item_shop_presets.yml");
                   this.regearKitsFile = new File(plugin.getDataFolder(), "regear_kits.yml");
+                  this.offlineNotifFile = new File(plugin.getDataFolder(), "offline_notifications.yml");
                   this.orderIdKey = new NamespacedKey(plugin, "revamped_order_id");
                   this.actionKey = new NamespacedKey(plugin, "revamped_order_action");
                   this.sinExpiresKey = new NamespacedKey("strudssinshop", "sin_expires_at");
@@ -360,6 +363,7 @@ jobs:
                   loadQuickShops();
                   loadItemShopPresets();
                   loadRegearKits();
+                  loadOfflineNotifications();
                   registerCommandHooks();
                   Bukkit.getScheduler().runTask(plugin, this::registerCommandHooks);
 
@@ -414,7 +418,14 @@ jobs:
                       PluginCommand shopCmd = jp.getCommand("shop");
                       if (shopCmd != null) {
                           shopCmd.setExecutor((sender, cmd, label, args) -> {
-                              if (sender instanceof Player p) openQuickShop(p);
+                              if (sender instanceof Player p) openPreferredShop(p);
+                              return true;
+                          });
+                      }
+                      PluginCommand payCmd = jp.getCommand("pay");
+                      if (payCmd != null) {
+                          payCmd.setExecutor((sender, cmd, label, args) -> {
+                              if (sender instanceof Player p) handleOfflineCapablePay(p, args);
                               return true;
                           });
                       }
@@ -821,6 +832,7 @@ jobs:
                   Player player = event.getPlayer();
                   cleanPlayerInventoryWorthLore(player);
                   Bukkit.getScheduler().runTaskLater(plugin, () -> pushContainerMaps(player, player.getInventory()), 10L);
+                  Bukkit.getScheduler().runTaskLater(plugin, () -> deliverOfflineNotifications(player), 25L);
               }
 
               @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -1602,12 +1614,16 @@ jobs:
                   return bestStarts != null ? bestStarts : bestContains;
               }
 
-              @EventHandler public void onQuickShopDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof QuickShopHolder) event.setCancelled(true); }
+              @EventHandler public void onQuickShopDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof QuickShopHolder && event.getRawSlots().stream().anyMatch(s -> s < 54)) event.setCancelled(true); }
 
               @EventHandler(priority = EventPriority.HIGHEST)
               public void onQuickShopClick(InventoryClickEvent event) {
                   if (!(event.getWhoClicked() instanceof Player player)) return;
                   if (!(event.getView().getTopInventory().getHolder() instanceof QuickShopHolder)) return;
+                  if (event.getClickedInventory() == event.getView().getBottomInventory()) {
+                      if (event.isShiftClick() || event.getClick() == ClickType.DOUBLE_CLICK) event.setCancelled(true);
+                      return;
+                  }
                   event.setCancelled(true);
                   if (event.getClickedInventory() == null || event.getClickedInventory() != event.getView().getTopInventory()) return;
 
@@ -1625,7 +1641,7 @@ jobs:
                           case "QSHOP_REFRESH" -> openQuickShop(player);
                           case "QSHOP_OPEN_AH" -> openAhForPlayer(player, 0);
                           case "QSHOP_OPEN_ORDERS" -> openOrdersMain(player);
-                          case "QSHOP_OPEN_ITEMSHOP" -> openServerItemShop(player);
+                          case "QSHOP_OPEN_ITEMSHOP" -> { preferItemShopOnShopCmd.put(player.getUniqueId(), true); openServerItemShop(player); }
                       }
                       return;
                   }
@@ -1966,7 +1982,13 @@ jobs:
                   }
               }
 
+              public void openPreferredShop(Player player) {
+                  if (Boolean.TRUE.equals(preferItemShopOnShopCmd.get(player.getUniqueId()))) openServerItemShop(player);
+                  else openQuickShop(player);
+              }
+
               public void openServerItemShop(Player player) {
+                  preferItemShopOnShopCmd.put(player.getUniqueId(), true);
                   ServerShopHolder holder = new ServerShopHolder();
                   Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Item Shop", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
                   holder.inv = inv;
@@ -2036,12 +2058,16 @@ jobs:
                   holder.slotMaterials.put(slot, mat);
               }
 
-              @EventHandler public void onServerShopDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof ServerShopHolder) event.setCancelled(true); }
+              @EventHandler public void onServerShopDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof ServerShopHolder && event.getRawSlots().stream().anyMatch(s -> s < 54)) event.setCancelled(true); }
 
               @EventHandler(priority = EventPriority.HIGHEST)
               public void onServerShopClick(InventoryClickEvent event) {
                   if (!(event.getWhoClicked() instanceof Player player)) return;
                   if (!(event.getView().getTopInventory().getHolder() instanceof ServerShopHolder holder)) return;
+                  if (event.getClickedInventory() == event.getView().getBottomInventory()) {
+                      if (event.isShiftClick() || event.getClick() == ClickType.DOUBLE_CLICK) event.setCancelled(true);
+                      return;
+                  }
                   event.setCancelled(true);
                   if (event.getClickedInventory() == null || event.getClickedInventory() != event.getView().getTopInventory()) return;
 
@@ -2059,6 +2085,7 @@ jobs:
                           String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
                           if ("SSHOP_BACK".equals(act)) {
                               player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                              preferItemShopOnShopCmd.put(player.getUniqueId(), false);
                               openQuickShop(player);
                           } else if ("SSHOP_MODE".equals(act)) {
                               player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
@@ -3033,6 +3060,8 @@ jobs:
                           sellerOnline.sendMessage(Component.text("[AH] ", NamedTextColor.AQUA)
                                   .append(Component.text(buyer.getName() + " bought your " + qty + "x " + formatMat(mat) + " for ", NamedTextColor.GREEN))
                                   .append(Component.text(formatMoney(sellerNet), NamedTextColor.GOLD, TextDecoration.BOLD)).append(Component.text("!", NamedTextColor.GREEN)));
+                      } else {
+                          queueOfflineNotification(ref.sellerUuid(), "[AH] " + buyer.getName() + " bought your " + qty + "x " + formatMat(mat) + " for " + formatMoney(sellerNet) + "!");
                       }
                   }
                   return true;
@@ -3521,7 +3550,7 @@ jobs:
                   player.openInventory(inv);
               }
 
-              @EventHandler public void onSortedAhDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof SortedAhHolder) event.setCancelled(true); }
+              @EventHandler public void onSortedAhDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof SortedAhHolder && event.getRawSlots().stream().anyMatch(s -> s < 54)) event.setCancelled(true); }
 
               public void openShulkerPreviewGui(Player player, ItemStack shulkerStack, String returnTitle, int returnPage, AhSortMode returnMode) {
                   if (player == null || !player.isOnline() || shulkerStack == null || !isShulkerMaterial(shulkerStack.getType())) return;
@@ -3568,9 +3597,13 @@ jobs:
 
               @EventHandler
               public void onSortedAhClick(InventoryClickEvent event) {
-                  if (!(event.getWhoClicked() instanceof Player player) || !(event.getInventory().getHolder() instanceof SortedAhHolder holder)) return;
+                  if (!(event.getWhoClicked() instanceof Player player) || !(event.getView().getTopInventory().getHolder() instanceof SortedAhHolder holder)) return;
+                  if (event.getClickedInventory() == event.getView().getBottomInventory()) {
+                      if (event.isShiftClick() || event.getClick() == ClickType.DOUBLE_CLICK) event.setCancelled(true);
+                      return;
+                  }
                   event.setCancelled(true);
-                  if (event.getClickedInventory() != event.getInventory()) return;
+                  if (event.getClickedInventory() != event.getView().getTopInventory()) return;
                   int slot = event.getRawSlot(); ItemStack clicked = event.getCurrentItem();
                   if (clicked == null || clicked.getType().isAir()) return;
 
@@ -3662,6 +3695,8 @@ jobs:
                       Player buyerOnline = Bukkit.getPlayer(order.buyer);
                       if (buyerOnline != null && buyerOnline.isOnline()) {
                           buyerOnline.sendMessage(Component.text("[Orders] ", NamedTextColor.LIGHT_PURPLE).append(Component.text(seller.getName() + " matched your order for " + take + "x " + formatMat(mat) + " via /ah! Collect in /orders.", NamedTextColor.GREEN)));
+                      } else {
+                          queueOfflineNotification(order.buyer, "[Orders] " + seller.getName() + " filled " + take + "x " + formatMat(mat) + " of your order! Collect in /orders -> Your Orders.");
                       }
                   }
                   if (filledQty <= 0) return false;
@@ -3746,7 +3781,14 @@ jobs:
                   int invDelta = countMaterial(player, active.material()) - active.invCountBefore();
                   UUID sellerUuid = null;
                   if (active.sellerId() != null) { try { sellerUuid = UUID.fromString(active.sellerId()); } catch (Exception ignored) {} }
-                  recordCompletedSale(active.material(), (invDelta > 0) ? Math.max(invDelta, active.clickedAmount()) : Math.max(1, active.clickedAmount()), verifiedTotal, uuid, sellerUuid);
+                  int boughtQty = (invDelta > 0) ? Math.max(invDelta, active.clickedAmount()) : Math.max(1, active.clickedAmount());
+                  recordCompletedSale(active.material(), boughtQty, verifiedTotal, uuid, sellerUuid);
+                  if (sellerUuid != null) {
+                      Player sellerOnline = Bukkit.getPlayer(sellerUuid);
+                      if (sellerOnline == null || !sellerOnline.isOnline()) {
+                          queueOfflineNotification(sellerUuid, "[AH] " + player.getName() + " bought your " + boughtQty + "x " + formatMat(active.material()) + " for " + formatMoney(verifiedTotal) + "!");
+                      }
+                  }
               }
               private int countMaterial(Player player, Material mat) {
                   int t = 0; for (ItemStack is : player.getInventory().getContents()) if (is != null && is.getType() == mat) t += is.getAmount(); return t;
@@ -3926,7 +3968,8 @@ jobs:
                       return;
                   }
                   if (base.equals("/bal") || base.equals("/balance") || base.equals("/strudeconomy:bal") || base.equals("/strudeconomy:balance")) { event.setCancelled(true); handleExactBalanceCommand(p, parts); return; }
-                  if (base.equals("/shop") || base.equals("/strudeconomy:shop")) { event.setCancelled(true); openQuickShop(p); return; }
+                  if (base.equals("/shop") || base.equals("/strudeconomy:shop")) { event.setCancelled(true); openPreferredShop(p); return; }
+                  if (base.equals("/pay") || base.equals("/strudeconomy:pay") || base.equals("/sendmoney")) { event.setCancelled(true); handleOfflineCapablePay(p, Arrays.copyOfRange(parts, 1, parts.length)); return; }
                   if (base.equals("/itemshop") || base.equals("/serveritemshop") || base.equals("/ishop") || base.equals("/strudeconomy:itemshop")) { event.setCancelled(true); handleItemShopCommand(p, Arrays.copyOfRange(parts, 1, parts.length)); return; }
                   if (base.equals("/regear") || base.equals("/regears") || base.equals("/regearkit") || base.equals("/strudeconomy:regear")) { event.setCancelled(true); openRegearHub(p); return; }
                   if (base.equals("/orders") || base.equals("/order") || base.equals("/strudeconomy:orders") || base.equals("/strudeconomy:order")) { event.setCancelled(true); openOrdersMain(p); return; }
@@ -3948,6 +3991,107 @@ jobs:
                       return;
                   }
                   if (base.equals("/market") || base.equals("/strudeconomy:market")) { event.setCancelled(true); handleMarketCommand(p, parts); }
+              }
+
+              private void handleOfflineCapablePay(Player sender, String[] args) {
+                  if (args == null || args.length < 2) {
+                      sender.sendMessage(Component.text("[Pay] Usage: /pay <player> <amount (supports k, m, b, t)>", NamedTextColor.YELLOW));
+                      return;
+                  }
+                  Player online = Bukkit.getPlayerExact(args[0]);
+                  OfflinePlayer target = (online != null) ? online : Bukkit.getOfflinePlayerIfCached(args[0]);
+                  if (target == null) {
+                      OfflinePlayer fallback = Bukkit.getOfflinePlayer(args[0]);
+                      if (fallback.hasPlayedBefore() || fallback.isOnline()) target = fallback;
+                  }
+                  if (target == null || (!target.isOnline() && !target.hasPlayedBefore())) {
+                      sender.sendMessage(Component.text("[Pay] Player '" + args[0] + "' has never joined the server.", NamedTextColor.RED));
+                      return;
+                  }
+                  if (target.getUniqueId().equals(sender.getUniqueId())) {
+                      sender.sendMessage(Component.text("[Pay] You cannot pay yourself!", NamedTextColor.RED));
+                      return;
+                  }
+                  long amount;
+                  try {
+                      amount = parseMoneyInput(args[1]);
+                      if (amount <= 0L) throw new NumberFormatException();
+                  } catch (Exception ex) {
+                      sender.sendMessage(Component.text("[Pay] Invalid amount: " + args[1], NamedTextColor.RED));
+                      return;
+                  }
+                  if (!withdrawMoney(sender.getUniqueId(), amount)) {
+                      sender.playSound(sender.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                      sender.sendMessage(Component.text("[Pay] You don't have " + formatMoney(amount) + "!", NamedTextColor.RED));
+                      return;
+                  }
+                  depositMoney(target.getUniqueId(), amount);
+                  String targetName = target.getName() != null ? target.getName() : args[0];
+                  sender.playSound(sender.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.4f);
+                  if (online != null && online.isOnline()) {
+                      sender.sendMessage(Component.text("[Pay] ", NamedTextColor.GREEN)
+                              .append(Component.text("Sent ", NamedTextColor.GRAY))
+                              .append(Component.text(formatMoney(amount), NamedTextColor.GOLD, TextDecoration.BOLD))
+                              .append(Component.text(" to " + targetName + "!", NamedTextColor.GRAY)));
+                      online.playSound(online.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.4f);
+                      online.sendMessage(Component.text("[Pay] ", NamedTextColor.GREEN)
+                              .append(Component.text("Received ", NamedTextColor.GRAY))
+                              .append(Component.text(formatMoney(amount), NamedTextColor.GOLD, TextDecoration.BOLD))
+                              .append(Component.text(" from " + sender.getName() + "!", NamedTextColor.GRAY)));
+                  } else {
+                      sender.sendMessage(Component.text("[Pay] ", NamedTextColor.GREEN)
+                              .append(Component.text("Sent ", NamedTextColor.GRAY))
+                              .append(Component.text(formatMoney(amount), NamedTextColor.GOLD, TextDecoration.BOLD))
+                              .append(Component.text(" to " + targetName + " (offline)!", NamedTextColor.GRAY)));
+                      queueOfflineNotification(target.getUniqueId(), "[Pay] " + sender.getName() + " paid you " + formatMoney(amount) + " while you were offline!");
+                  }
+              }
+
+              private void queueOfflineNotification(UUID uuid, String message) {
+                  if (uuid == null || message == null || message.isBlank()) return;
+                  List<String> list = offlineNotifications.computeIfAbsent(uuid, k -> new ArrayList<>());
+                  list.add(message);
+                  while (list.size() > 25) list.remove(0);
+                  saveOfflineNotifications();
+              }
+
+              private void deliverOfflineNotifications(Player player) {
+                  if (player == null || !player.isOnline()) return;
+                  List<String> list = offlineNotifications.remove(player.getUniqueId());
+                  if (list == null || list.isEmpty()) return;
+                  saveOfflineNotifications();
+                  player.playSound(player.getLocation(), Sound.BLOCK_NOTE_BLOCK_CHIME, 0.85f, 1.35f);
+                  player.sendMessage(Component.empty());
+                  player.sendMessage(Component.text("✦ While you were offline (" + list.size() + "):", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD));
+                  for (String msg : list) {
+                      NamedTextColor col = msg.startsWith("[AH]") ? NamedTextColor.AQUA
+                              : (msg.startsWith("[Orders]") ? NamedTextColor.GREEN : NamedTextColor.GOLD);
+                      player.sendMessage(Component.text("  • ", NamedTextColor.GRAY).append(Component.text(msg, col)));
+                  }
+                  player.sendMessage(Component.empty());
+              }
+
+              private void loadOfflineNotifications() {
+                  offlineNotifications.clear();
+                  if (!offlineNotifFile.exists()) { plugin.getDataFolder().mkdirs(); try { offlineNotifFile.createNewFile(); } catch (IOException ignored) {} }
+                  offlineNotifConfig = YamlConfiguration.loadConfiguration(offlineNotifFile);
+                  for (String key : offlineNotifConfig.getKeys(false)) {
+                      try {
+                          UUID uuid = UUID.fromString(key);
+                          List<String> msgs = offlineNotifConfig.getStringList(key);
+                          if (!msgs.isEmpty()) offlineNotifications.put(uuid, new ArrayList<>(msgs));
+                      } catch (Exception ignored) {}
+                  }
+              }
+
+              private void saveOfflineNotifications() {
+                  offlineNotifConfig = new YamlConfiguration();
+                  for (Map.Entry<UUID, List<String>> e : offlineNotifications.entrySet()) {
+                      if (e.getValue() != null && !e.getValue().isEmpty()) {
+                          offlineNotifConfig.set(e.getKey().toString(), e.getValue());
+                      }
+                  }
+                  try { offlineNotifConfig.save(offlineNotifFile); } catch (IOException ignored) {}
               }
 
               private void handleExactBalanceCommand(Player p, String[] parts) {
@@ -4270,6 +4414,8 @@ jobs:
                       Player buyerOnline = Bukkit.getPlayer(order.buyer);
                       if (buyerOnline != null && buyerOnline.isOnline()) {
                           buyerOnline.sendMessage(Component.text("[Orders] ", NamedTextColor.LIGHT_PURPLE).append(Component.text(seller.getName() + " delivered " + take + "x " + formatMat(mat) + " via /sell! Collect in /orders.", NamedTextColor.GREEN)));
+                      } else {
+                          queueOfflineNotification(order.buyer, "[Orders] " + seller.getName() + " delivered " + take + "x " + formatMat(mat) + " to your order! Collect in /orders -> Your Orders.");
                       }
                   }
                   if (working.getAmount() <= 0) return null;
@@ -4591,6 +4737,8 @@ jobs:
                   if (buyerOnline != null && buyerOnline.isOnline()) {
                       buyerOnline.sendMessage(Component.text("[Orders] ", NamedTextColor.LIGHT_PURPLE)
                               .append(Component.text(deliverer.getName() + " delivered " + deliveredCount + "x " + formatMat(order.material) + "! Collect it in /orders -> Your Orders.", NamedTextColor.GREEN)));
+                  } else {
+                      queueOfflineNotification(order.buyer, "[Orders] " + deliverer.getName() + " delivered " + deliveredCount + "x " + formatMat(order.material) + " to your order! Collect in /orders -> Your Orders.");
                   }
                   openOrdersMain(deliverer);
               }
