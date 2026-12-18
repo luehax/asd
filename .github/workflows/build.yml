@@ -573,7 +573,6 @@ jobs:
 
               private void openAhConfirmDialog(Player player, AhListingRef ref, int returnPage, AhSortMode returnMode) {
                   if (player == null || !player.isOnline() || ref == null) return;
-                  player.closeInventory();
                   Bukkit.getScheduler().runTask(plugin, () -> {
                       if (!player.isOnline()) return;
                       ItemStack preview = stripHoverWorthLore(ref.item().clone());
@@ -610,6 +609,7 @@ jobs:
 
                       player.showDialog(Dialog.create(b -> b.empty()
                               .base(DialogBase.builder(Component.text("Are you sure you want to buy this?", NamedTextColor.WHITE))
+                                      .pause(false).afterAction(DialogBase.DialogAfterAction.NONE)
                                       .body(List.of(
                                               DialogBody.item(preview).description(DialogBody.plainMessage(priceBody)).build()
                                       )).build())
@@ -1256,9 +1256,52 @@ jobs:
 
               // ==================== PERSONAL /SHOP + SHARED A-Z PICKER & ENCHANTMENT DIALOG ====================
 
+              // Build a complete frame off-screen. Only replace changed slots in the same view.
+              private void presentMenu(Player player, Inventory next, Component title) {
+                  var view = player.getOpenInventory();
+                  Inventory current = view.getTopInventory();
+                  InventoryHolder old = current.getHolder();
+                  InventoryHolder fresh = next.getHolder();
+                  boolean reuse = false;
+                  if (current.getSize() == next.getSize() && PlainTextComponentSerializer.plainText().serialize(view.title())
+                          .equals(PlainTextComponentSerializer.plainText().serialize(title))) {
+                      if (old instanceof QuickShopHolder && fresh instanceof QuickShopHolder) {
+                          reuse = true;
+                      } else if (old instanceof ServerShopHolder live && fresh instanceof ServerShopHolder frame) {
+                          live.slotMaterials.clear();
+                          live.slotMaterials.putAll(frame.slotMaterials);
+                          reuse = true;
+                      } else if (old instanceof SortedAhHolder live && fresh instanceof SortedAhHolder frame
+                              && live.page == frame.page && live.mode == frame.mode) {
+                          live.slotListings.clear();
+                          live.slotListings.putAll(frame.slotListings);
+                          reuse = true;
+                      } else if (old instanceof RegearAmountHolder live && fresh instanceof RegearAmountHolder frame
+                              && live.kitIndex == frame.kitIndex && live.targetSlot == frame.targetSlot
+                              && live.material == frame.material && live.returnToPicker == frame.returnToPicker) {
+                          live.amount = frame.amount;
+                          reuse = true;
+                      } else if (old instanceof OrdersHolder live && fresh instanceof OrdersHolder frame
+                              && "MAIN".equals(live.screen) && "MAIN".equals(frame.screen)) {
+                          reuse = true;
+                      }
+                  }
+                  if (!reuse) {
+                      player.openInventory(next);
+                      return;
+                  }
+                  for (int i = 0; i < next.getSize(); i++) {
+                      ItemStack item = next.getItem(i);
+                      if (!Objects.equals(item, current.getItem(i))) current.setItem(i, item);
+                  }
+                  // A dialog can cover the still-open inventory. Reveal it after updating.
+                  player.closeDialog();
+              }
+
               public void openQuickShop(Player player) {
                   QuickShopHolder holder = new QuickShopHolder();
-                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Quick Shop (/ah)", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
+                  Component menuTitle = Component.text("Quick Buy", NamedTextColor.DARK_GRAY);
+                  Inventory inv = Bukkit.createInventory(holder, 54, menuTitle);
                   holder.inv = inv;
 
                   Map<Integer, QuickShopEntry> slots = playerQuickShops.computeIfAbsent(player.getUniqueId(), k -> new HashMap<>());
@@ -1268,10 +1311,10 @@ jobs:
                   for (int i = 0; i < 45; i++) {
                       QuickShopEntry entry = slots.get(i);
                       if (entry == null) {
-                          ItemStack emptySlot = new ItemStack(Material.GRAY_STAINED_GLASS_PANE);
+                          ItemStack emptySlot = new ItemStack(Material.LIGHT_GRAY_STAINED_GLASS_PANE);
                           ItemMeta em = emptySlot.getItemMeta();
-                          em.displayName(Component.text("Empty", NamedTextColor.WHITE).decoration(TextDecoration.ITALIC, false));
-                          em.lore(List.of(Component.text("Click to choose", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, true), Component.text("an item to buy", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, true)));
+                          em.displayName(Component.text("Choose Item", NamedTextColor.WHITE).decoration(TextDecoration.ITALIC, false));
+                          em.lore(List.of(Component.text("Click to select", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, true), Component.text("an item to buy", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, true)));
                           em.addItemFlags(ItemFlag.HIDE_ATTRIBUTES); emptySlot.setItemMeta(em); inv.setItem(i, emptySlot); continue;
                       }
 
@@ -1287,15 +1330,15 @@ jobs:
                       long unitWorth = shulkerEntry ? 0L : getUnitItemWorth(icon);
                       ItemMeta meta = icon.getItemMeta();
                       if (shulkerEntry) {
-                          meta.displayName(Component.text("Empty Shulker Box", NamedTextColor.YELLOW, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                          meta.displayName(Component.text("Empty Shulker Box", NamedTextColor.WHITE).decoration(TextDecoration.ITALIC, false));
                       }
                       List<Component> lore = new ArrayList<>();
                       if (matchingAh.isEmpty()) {
-                          lore.add(Component.text("~", NamedTextColor.GRAY).append(Component.text("$ ", NamedTextColor.RED, TextDecoration.BOLD)).append(Component.text("Out of Stock", NamedTextColor.RED)).decoration(TextDecoration.ITALIC, false));
+                          lore.add(Component.empty().append(Component.text("$ ", NamedTextColor.RED, TextDecoration.BOLD)).append(Component.text("Out of Stock", NamedTextColor.RED)).decoration(TextDecoration.ITALIC, false));
                           lore.add(Component.text("Buying Stack: ", NamedTextColor.GRAY).append(Component.text(entry.amount + "x", NamedTextColor.AQUA)).decoration(TextDecoration.ITALIC, false));
                       } else {
                           AhListingRef cheapest = matchingAh.get(0);
-                          lore.add(Component.text("~", NamedTextColor.GRAY).append(Component.text("$ ", NamedTextColor.GREEN, TextDecoration.BOLD)).append(Component.text(formatMoney(cheapest.totalPrice()).substring(1), NamedTextColor.WHITE)).decoration(TextDecoration.ITALIC, false));
+                          lore.add(Component.empty().append(Component.text("$ ", NamedTextColor.GREEN, TextDecoration.BOLD)).append(Component.text(formatMoney(cheapest.totalPrice()).substring(1), NamedTextColor.WHITE)).decoration(TextDecoration.ITALIC, false));
                           lore.add(Component.text("Buying Stack: ", NamedTextColor.GRAY).append(Component.text(cheapest.item().getAmount() + "x", NamedTextColor.AQUA)).append(Component.text(" (target " + entry.amount + "x)", NamedTextColor.DARK_GRAY)).decoration(TextDecoration.ITALIC, false));
                       }
                       if (unitWorth > 0L) lore.add(Component.text("Worth (1x): ", NamedTextColor.GRAY).append(Component.text(formatMoney(unitWorth), NamedTextColor.GREEN)).decoration(TextDecoration.ITALIC, false));
@@ -1303,8 +1346,6 @@ jobs:
                       meta.lore(lore); icon.setItemMeta(meta); inv.setItem(i, icon);
                   }
 
-                  ItemStack filler = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
-                  for (int i = 45; i < 54; i++) inv.setItem(i, filler);
 
                   List<String> modeLore = new ArrayList<>(); modeLore.add("Click to switch (Bedrock friendly!)");
                   for (QuickShopMode m : QuickShopMode.values()) modeLore.add((m == mode ? "• " : "  ") + m.label);
@@ -1313,7 +1354,19 @@ jobs:
                   inv.setItem(49, menuBtn(Material.CHEST, "Open Auction House", List.of("Browse all /ah listings"), "QSHOP_OPEN_AH"));
                   inv.setItem(50, menuBtn(Material.EMERALD, "Open /orders", List.of("Place or fill bulk buy orders"), "QSHOP_OPEN_ORDERS"));
                   inv.setItem(53, menuBtn(Material.ARROW, "Item Shop ➔", List.of("Buy custom-enchanted Diamond Gear & PvP supplies", "Left-Click to buy • Right-Click to customize!", "Shortcut: /itemshop"), "QSHOP_OPEN_ITEMSHOP"));
-                  player.openInventory(inv);
+                  presentMenu(player, inv, menuTitle);
+              }
+
+              private static final List<String> SWORD_ROWS = List.of("vanishing_curse", "sharpness", "smite",
+                      "bane_of_arthropods", "sweeping_edge", "fire_aspect", "knockback", "looting", "unbreaking", "mending");
+
+              private void orderEnchantRows(Material mat, List<Enchantment> rows) {
+                  if (mat.name().endsWith("_SWORD") && rows.size() <= 16) {
+                      rows.sort(Comparator.comparingInt(ench -> {
+                          int index = SWORD_ROWS.indexOf(ench.getKey().getKey());
+                          return index < 0 ? SWORD_ROWS.size() : index;
+                      }));
+                  }
               }
 
               public void openEnchantPickerDialog(Player player, int targetShopSlot, QuickShopEntry draft, boolean forOrder) {
@@ -1335,6 +1388,7 @@ jobs:
                       List<ActionButton> gridButtons = new ArrayList<>();
                       int maxButtons = 95;
 
+                      orderEnchantRows(draft.material, applicable);
                       for (Enchantment ench : applicable) {
                           if (gridButtons.size() >= maxButtons) break;
                           String key = ench.getKey().getKey();
@@ -1349,11 +1403,11 @@ jobs:
                               if (selEnch != null && selEnch.conflictsWith(ench)) { conflicts = true; break; }
                           }
 
-                          NamedTextColor labelColor = (currentLvl > 0) ? NamedTextColor.GREEN : (isCurse ? NamedTextColor.RED : NamedTextColor.WHITE);
+                          NamedTextColor labelColor = isCurse ? NamedTextColor.RED : NamedTextColor.GRAY;
                           String baseName = formatEnchantName(ench);
-                          String displayName = (maxLvl > 1 && currentLvl > 0) ? (baseName + " " + toRoman(currentLvl)) : (maxLvl > 1 ? (baseName + " I") : baseName);
+                          String displayName = maxLvl > 1 ? baseName + " I" : baseName;
 
-                          gridButtons.add(ActionButton.create(Component.text(displayName, labelColor), null, 150,
+                          gridButtons.add(ActionButton.create(Component.text(displayName, labelColor), Component.text(baseName), 145,
                                   DialogAction.customClick((r, a) -> {
                                       if (a instanceof Player p) {
                                           if (draft.enchants.containsKey(key)) draft.enchants.remove(key);
@@ -1366,7 +1420,7 @@ jobs:
                               if (lvl <= maxLvl) {
                                   final int targetLvl = lvl;
                                   NamedTextColor numColor = (currentLvl == targetLvl) ? NamedTextColor.GREEN : (conflicts ? NamedTextColor.RED : NamedTextColor.WHITE);
-                                  gridButtons.add(ActionButton.create(Component.text(toRoman(targetLvl), numColor), null, 34,
+                                  gridButtons.add(ActionButton.create(Component.text(toRoman(targetLvl), numColor), Component.text(baseName + " " + toRoman(targetLvl)), 40,
                                           DialogAction.customClick((r, a) -> {
                                               if (a instanceof Player p) {
                                                   if (draft.enchants.getOrDefault(key, 0) == targetLvl) draft.enchants.remove(key);
@@ -1375,20 +1429,17 @@ jobs:
                                               }
                                           }, ClickCallback.Options.builder().uses(1).build())));
                               } else {
-                                  gridButtons.add(ActionButton.create(Component.text(" ", NamedTextColor.DARK_GRAY), null, 34,
-                                          DialogAction.customClick((r, a) -> {
-                                              if (a instanceof Player p) openEnchantPickerDialog(p, targetShopSlot, draft, forOrder, true);
-                                          }, ClickCallback.Options.builder().uses(1).build())));
+                                  gridButtons.add(ActionButton.create(Component.empty(), null, 1, null));
                               }
                           }
                       }
 
-                      ActionButton backBtn = ActionButton.create(Component.text("Back to Items", NamedTextColor.WHITE), null, 155,
+                      ActionButton backBtn = ActionButton.create(Component.text("Back to Items", NamedTextColor.WHITE), null, 160,
                               DialogAction.customClick((r, a) -> {
                                   if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openQuickShopItemPicker(p, targetShopSlot, 0, "", forOrder));
                               }, ClickCallback.Options.builder().uses(1).build()));
 
-                      ActionButton skipBtn = ActionButton.create(Component.text("Skip Enchantments", NamedTextColor.YELLOW), null, 155,
+                      ActionButton skipBtn = ActionButton.create(Component.text("Skip Enchantments", NamedTextColor.YELLOW), null, 160,
                               DialogAction.customClick((r, a) -> {
                                   if (a instanceof Player p) {
                                       draft.enchants.clear();
@@ -1398,7 +1449,7 @@ jobs:
                                   }
                               }, ClickCallback.Options.builder().uses(1).build()));
 
-                      ActionButton continueBtn = ActionButton.create(Component.text("Continue", NamedTextColor.GREEN), null, 160,
+                      ActionButton continueBtn = ActionButton.create(Component.text("Continue", NamedTextColor.GREEN), null, 165,
                               DialogAction.customClick((r, a) -> {
                                   if (a instanceof Player p) {
                                       if (forOrder) Bukkit.getScheduler().runTask(plugin, () -> openCreateOrderConfirmDialog(p, draft));
@@ -1413,13 +1464,13 @@ jobs:
                       ItemStack preview = buildConfiguredPreviewStack(draft);
                       player.showDialog(Dialog.create(b -> b.empty()
                               .base(DialogBase.builder(Component.text("Choose Enchantments", NamedTextColor.WHITE))
+                                      .pause(false).afterAction(DialogBase.DialogAfterAction.NONE)
                                       .body(List.of(DialogBody.item(preview).build())).build())
                               .type(DialogType.multiAction(gridButtons).exitAction(continueBtn).columns(6).build())));
                   };
                   if (fromDialog) {
                       showTask.run();
                   } else {
-                      player.closeInventory();
                       Bukkit.getScheduler().runTask(plugin, showTask);
                   }
               }
@@ -1433,7 +1484,6 @@ jobs:
               }
 
               public void openQuickShopAmountDialog(Player player, int targetShopSlot, QuickShopEntry draft) {
-                  player.closeInventory();
                   Bukkit.getScheduler().runTask(plugin, () -> {
                       if (!player.isOnline()) return;
                       ActionButton confirmBtn = ActionButton.create(Component.text("Add to Shop", NamedTextColor.GREEN), null, 150,
@@ -1449,6 +1499,7 @@ jobs:
                               DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openQuickShop(p)); }, ClickCallback.Options.builder().uses(1).build()));
                       player.showDialog(Dialog.create(b -> b.empty()
                               .base(DialogBase.builder(Component.text("Set Amount — " + formatMat(draft.material), NamedTextColor.WHITE))
+                                      .pause(false).afterAction(DialogBase.DialogAfterAction.NONE)
                                       .body(List.of(DialogBody.plainMessage(Component.text("Enter desired stack size (1–" + draft.material.getMaxStackSize() + "):", NamedTextColor.GRAY))))
                                       .inputs(List.of(DialogInput.text("qshop_amount", Component.text("Amount")).initial(String.valueOf(draft.amount)).build())).build())
                               .type(DialogType.confirmation(confirmBtn, cancelBtn))));
@@ -1461,6 +1512,370 @@ jobs:
                   player.playSound(player.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.4f);
                   player.sendMessage(Component.text("[Shop] Added " + formatMat(draft.material) + " to your Quick Shop!", NamedTextColor.GREEN));
                   openQuickShop(player);
+              }
+
+              // Resolve the native texture for items whose material name differs from its sprite.
+              private static Component itemChoiceLabel(Material material, String name) {
+                  String id = material.getKey().getKey();
+                  String sprite = switch (id) {
+                      case "acacia_button", "acacia_fence", "acacia_fence_gate", "acacia_pressure_plate", "acacia_slab", "acacia_stairs"
+                              -> "block/acacia_planks";
+                      case "acacia_door", "bamboo", "bamboo_door", "barrier", "bell", "birch_door", "cake", "campfire", "cauldron",
+                              "cherry_door", "copper_door", "crimson_door", "dark_oak_door", "exposed_copper_door", "hopper",
+                              "iron_door", "jungle_door", "light", "mangrove_door", "nether_wart", "oak_door", "oxidized_copper_door",
+                              "pale_oak_door", "pitcher_plant", "pointed_dripstone", "sniffer_egg", "soul_campfire", "spruce_door",
+                              "structure_void", "sulfur_spike", "warped_door", "weathered_copper_door", "wheat" -> "item/" + id;
+                      case "acacia_wood" -> "block/acacia_log";
+                      case "ancient_debris" -> "block/ancient_debris_side";
+                      case "andesite_slab", "andesite_stairs", "andesite_wall" -> "block/andesite";
+                      case "anvil" -> "block/anvil_top";
+                      case "azalea" -> "block/azalea_side";
+                      case "bamboo_button", "bamboo_pressure_plate", "bamboo_slab", "bamboo_stairs" -> "block/bamboo_planks";
+                      case "bamboo_mosaic_slab", "bamboo_mosaic_stairs" -> "block/bamboo_mosaic";
+                      case "barrel" -> "block/barrel_side";
+                      case "basalt" -> "block/basalt_side";
+                      case "bee_nest" -> "block/bee_nest_side";
+                      case "beehive" -> "block/beehive_side";
+                      case "big_dripleaf" -> "block/big_dripleaf_side";
+                      case "birch_button", "birch_fence", "birch_fence_gate", "birch_pressure_plate", "birch_slab", "birch_stairs" ->
+                              "block/birch_planks";
+                      case "birch_wood" -> "block/birch_log";
+                      case "black_banner", "black_bed", "black_carpet" -> "block/black_wool";
+                      case "black_stained_glass_pane" -> "block/black_stained_glass";
+                      case "blackstone_slab", "blackstone_stairs", "blackstone_wall" -> "block/blackstone";
+                      case "blast_furnace" -> "block/blast_furnace_side";
+                      case "blue_banner", "blue_bed", "blue_carpet" -> "block/blue_wool";
+                      case "blue_stained_glass_pane" -> "block/blue_stained_glass";
+                      case "bone_block" -> "block/bone_block_side";
+                      case "brick_slab", "brick_stairs", "brick_wall" -> "block/bricks";
+                      case "brown_banner", "brown_bed", "brown_carpet" -> "block/brown_wool";
+                      case "brown_stained_glass_pane" -> "block/brown_stained_glass";
+                      case "cactus" -> "block/cactus_side";
+                      case "calibrated_sculk_sensor" -> "block/calibrated_sculk_sensor_top";
+                      case "cartography_table" -> "block/cartography_table_top";
+                      case "chain_command_block" -> "block/chain_command_block_side";
+                      case "cherry_button", "cherry_fence", "cherry_fence_gate", "cherry_pressure_plate", "cherry_slab", "cherry_stairs"
+                              -> "block/cherry_planks";
+                      case "cherry_wood" -> "block/cherry_log";
+                      case "chest", "oak_button", "oak_fence", "oak_fence_gate", "oak_pressure_plate", "oak_slab", "oak_stairs",
+                              "petrified_oak_slab", "trapped_chest" -> "block/oak_planks";
+                      case "chipped_anvil" -> "block/chipped_anvil_top";
+                      case "chiseled_bookshelf" -> "block/chiseled_bookshelf_side";
+                      case "cinnabar_brick_slab", "cinnabar_brick_stairs", "cinnabar_brick_wall" -> "block/cinnabar_bricks";
+                      case "cinnabar_slab", "cinnabar_stairs", "cinnabar_wall" -> "block/cinnabar";
+                      case "clock" -> "item/clock_00";
+                      case "cobbled_deepslate_slab", "cobbled_deepslate_stairs", "cobbled_deepslate_wall" -> "block/cobbled_deepslate";
+                      case "cobblestone_slab", "cobblestone_stairs", "cobblestone_wall", "infested_cobblestone" -> "block/cobblestone";
+                      case "command_block" -> "block/command_block_side";
+                      case "compass" -> "item/compass_00";
+                      case "composter" -> "block/composter_side";
+                      case "copper_chest", "copper_golem_statue", "waxed_copper_block", "waxed_copper_chest", "waxed_copper_golem_statue"
+                              -> "block/copper_block";
+                      case "crafter" -> "block/crafter_top";
+                      case "crafting_table" -> "block/crafting_table_side";
+                      case "creeper_head" -> "item/gunpowder";
+                      case "crimson_button", "crimson_fence", "crimson_fence_gate", "crimson_pressure_plate", "crimson_slab",
+                              "crimson_stairs" -> "block/crimson_planks";
+                      case "crimson_hyphae" -> "block/crimson_stem";
+                      case "crossbow" -> "item/crossbow_standby";
+                      case "cut_copper_slab", "cut_copper_stairs", "waxed_cut_copper", "waxed_cut_copper_slab", "waxed_cut_copper_stairs"
+                              -> "block/cut_copper";
+                      case "cut_red_sandstone_slab" -> "block/cut_red_sandstone";
+                      case "cut_sandstone_slab" -> "block/cut_sandstone";
+                      case "cyan_banner", "cyan_bed", "cyan_carpet" -> "block/cyan_wool";
+                      case "cyan_stained_glass_pane" -> "block/cyan_stained_glass";
+                      case "damaged_anvil" -> "block/damaged_anvil_top";
+                      case "dark_oak_button", "dark_oak_fence", "dark_oak_fence_gate", "dark_oak_pressure_plate", "dark_oak_slab",
+                              "dark_oak_stairs" -> "block/dark_oak_planks";
+                      case "dark_oak_wood" -> "block/dark_oak_log";
+                      case "dark_prismarine_slab", "dark_prismarine_stairs" -> "block/dark_prismarine";
+                      case "daylight_detector" -> "block/daylight_detector_side";
+                      case "debug_stick" -> "item/stick";
+                      case "decorated_pot" -> "item/flower_pot";
+                      case "deepslate_brick_slab", "deepslate_brick_stairs", "deepslate_brick_wall" -> "block/deepslate_bricks";
+                      case "deepslate_tile_slab", "deepslate_tile_stairs", "deepslate_tile_wall" -> "block/deepslate_tiles";
+                      case "diorite_slab", "diorite_stairs", "diorite_wall" -> "block/diorite";
+                      case "dirt_path" -> "block/dirt_path_side";
+                      case "dispenser" -> "block/dispenser_front";
+                      case "dragon_head" -> "item/dragon_breath";
+                      case "dried_ghast" -> "item/ghast_tear";
+                      case "dried_kelp_block" -> "block/dried_kelp_side";
+                      case "dropper" -> "block/dropper_front";
+                      case "enchanted_golden_apple" -> "item/golden_apple";
+                      case "enchanting_table" -> "block/enchanting_table_side";
+                      case "end_portal_frame" -> "block/end_portal_frame_side";
+                      case "end_stone_brick_slab", "end_stone_brick_stairs", "end_stone_brick_wall" -> "block/end_stone_bricks";
+                      case "ender_chest" -> "block/obsidian";
+                      case "exposed_copper_chest", "exposed_copper_golem_statue", "waxed_exposed_copper", "waxed_exposed_copper_chest",
+                              "waxed_exposed_copper_golem_statue" -> "block/exposed_copper";
+                      case "exposed_cut_copper_slab", "exposed_cut_copper_stairs", "waxed_exposed_cut_copper",
+                              "waxed_exposed_cut_copper_slab", "waxed_exposed_cut_copper_stairs" -> "block/exposed_cut_copper";
+                      case "fletching_table" -> "block/fletching_table_side";
+                      case "flowering_azalea" -> "block/flowering_azalea_side";
+                      case "furnace" -> "block/furnace_side";
+                      case "glass_pane" -> "block/glass";
+                      case "granite_slab", "granite_stairs", "granite_wall" -> "block/granite";
+                      case "grass_block" -> "block/grass_block_side";
+                      case "gray_banner", "gray_bed", "gray_carpet" -> "block/gray_wool";
+                      case "gray_stained_glass_pane" -> "block/gray_stained_glass";
+                      case "green_banner", "green_bed", "green_carpet" -> "block/green_wool";
+                      case "green_stained_glass_pane" -> "block/green_stained_glass";
+                      case "grindstone" -> "block/grindstone_side";
+                      case "hay_block" -> "block/hay_block_side";
+                      case "heavy_weighted_pressure_plate" -> "block/iron_block";
+                      case "honey_block" -> "block/honey_block_side";
+                      case "infested_chiseled_stone_bricks" -> "block/chiseled_stone_bricks";
+                      case "infested_cracked_stone_bricks" -> "block/cracked_stone_bricks";
+                      case "infested_deepslate" -> "block/deepslate";
+                      case "infested_mossy_stone_bricks", "mossy_stone_brick_slab", "mossy_stone_brick_stairs", "mossy_stone_brick_wall"
+                              -> "block/mossy_stone_bricks";
+                      case "infested_stone", "stone_button", "stone_pressure_plate", "stone_slab", "stone_stairs" -> "block/stone";
+                      case "infested_stone_bricks", "stone_brick_slab", "stone_brick_stairs", "stone_brick_wall" -> "block/stone_bricks";
+                      case "jigsaw" -> "block/jigsaw_side";
+                      case "jukebox" -> "block/jukebox_side";
+                      case "jungle_button", "jungle_fence", "jungle_fence_gate", "jungle_pressure_plate", "jungle_slab", "jungle_stairs"
+                              -> "block/jungle_planks";
+                      case "jungle_wood" -> "block/jungle_log";
+                      case "large_fern" -> "block/large_fern_top";
+                      case "lectern" -> "block/lectern_front";
+                      case "light_blue_banner", "light_blue_bed", "light_blue_carpet" -> "block/light_blue_wool";
+                      case "light_blue_stained_glass_pane" -> "block/light_blue_stained_glass";
+                      case "light_gray_banner", "light_gray_bed", "light_gray_carpet" -> "block/light_gray_wool";
+                      case "light_gray_stained_glass_pane" -> "block/light_gray_stained_glass";
+                      case "light_weighted_pressure_plate" -> "block/gold_block";
+                      case "lilac" -> "block/lilac_top";
+                      case "lime_banner", "lime_bed", "lime_carpet" -> "block/lime_wool";
+                      case "lime_stained_glass_pane" -> "block/lime_stained_glass";
+                      case "lodestone" -> "block/lodestone_side";
+                      case "loom" -> "block/loom_side";
+                      case "magenta_banner", "magenta_bed", "magenta_carpet" -> "block/magenta_wool";
+                      case "magenta_stained_glass_pane" -> "block/magenta_stained_glass";
+                      case "magma_block" -> "block/magma";
+                      case "mangrove_button", "mangrove_fence", "mangrove_fence_gate", "mangrove_pressure_plate", "mangrove_slab",
+                              "mangrove_stairs" -> "block/mangrove_planks";
+                      case "mangrove_roots" -> "block/mangrove_roots_side";
+                      case "mangrove_wood" -> "block/mangrove_log";
+                      case "melon" -> "block/melon_side";
+                      case "moss_carpet" -> "block/moss_block";
+                      case "mossy_cobblestone_slab", "mossy_cobblestone_stairs", "mossy_cobblestone_wall" -> "block/mossy_cobblestone";
+                      case "mud_brick_slab", "mud_brick_stairs", "mud_brick_wall" -> "block/mud_bricks";
+                      case "muddy_mangrove_roots" -> "block/muddy_mangrove_roots_side";
+                      case "mycelium" -> "block/mycelium_side";
+                      case "nether_brick_fence", "nether_brick_slab", "nether_brick_stairs", "nether_brick_wall" ->
+                              "block/nether_bricks";
+                      case "oak_wood" -> "block/oak_log";
+                      case "observer" -> "block/observer_side";
+                      case "ochre_froglight" -> "block/ochre_froglight_side";
+                      case "orange_banner", "orange_bed", "orange_carpet" -> "block/orange_wool";
+                      case "orange_stained_glass_pane" -> "block/orange_stained_glass";
+                      case "oxidized_copper_chest", "oxidized_copper_golem_statue", "waxed_oxidized_copper",
+                              "waxed_oxidized_copper_chest", "waxed_oxidized_copper_golem_statue" -> "block/oxidized_copper";
+                      case "oxidized_cut_copper_slab", "oxidized_cut_copper_stairs", "waxed_oxidized_cut_copper",
+                              "waxed_oxidized_cut_copper_slab", "waxed_oxidized_cut_copper_stairs" -> "block/oxidized_cut_copper";
+                      case "pale_oak_button", "pale_oak_fence", "pale_oak_fence_gate", "pale_oak_pressure_plate", "pale_oak_slab",
+                              "pale_oak_stairs" -> "block/pale_oak_planks";
+                      case "pale_oak_wood" -> "block/pale_oak_log";
+                      case "pearlescent_froglight" -> "block/pearlescent_froglight_side";
+                      case "peony" -> "block/peony_top";
+                      case "piglin_head" -> "item/gold_ingot";
+                      case "pink_banner", "pink_bed", "pink_carpet" -> "block/pink_wool";
+                      case "pink_stained_glass_pane" -> "block/pink_stained_glass";
+                      case "piston" -> "block/piston_side";
+                      case "player_head" -> "item/name_tag";
+                      case "podzol" -> "block/podzol_side";
+                      case "polished_andesite_slab", "polished_andesite_stairs" -> "block/polished_andesite";
+                      case "polished_basalt" -> "block/polished_basalt_side";
+                      case "polished_blackstone_brick_slab", "polished_blackstone_brick_stairs", "polished_blackstone_brick_wall" ->
+                              "block/polished_blackstone_bricks";
+                      case "polished_blackstone_button", "polished_blackstone_pressure_plate", "polished_blackstone_slab",
+                              "polished_blackstone_stairs", "polished_blackstone_wall" -> "block/polished_blackstone";
+                      case "polished_cinnabar_slab", "polished_cinnabar_stairs", "polished_cinnabar_wall" -> "block/polished_cinnabar";
+                      case "polished_deepslate_slab", "polished_deepslate_stairs", "polished_deepslate_wall" ->
+                              "block/polished_deepslate";
+                      case "polished_diorite_slab", "polished_diorite_stairs" -> "block/polished_diorite";
+                      case "polished_granite_slab", "polished_granite_stairs" -> "block/polished_granite";
+                      case "polished_sulfur_slab", "polished_sulfur_stairs", "polished_sulfur_wall" -> "block/polished_sulfur";
+                      case "polished_tuff_slab", "polished_tuff_stairs", "polished_tuff_wall" -> "block/polished_tuff";
+                      case "prismarine_brick_slab", "prismarine_brick_stairs" -> "block/prismarine_bricks";
+                      case "prismarine_slab", "prismarine_stairs", "prismarine_wall" -> "block/prismarine";
+                      case "pumpkin" -> "block/pumpkin_side";
+                      case "purple_banner", "purple_bed", "purple_carpet" -> "block/purple_wool";
+                      case "purple_stained_glass_pane" -> "block/purple_stained_glass";
+                      case "purpur_pillar" -> "block/purpur_pillar_side";
+                      case "purpur_slab", "purpur_stairs" -> "block/purpur_block";
+                      case "quartz_block", "quartz_slab", "quartz_stairs", "smooth_quartz", "smooth_quartz_slab", "smooth_quartz_stairs"
+                              -> "block/quartz_block_side";
+                      case "quartz_pillar" -> "block/quartz_pillar_side";
+                      case "recovery_compass" -> "item/recovery_compass_00";
+                      case "red_banner", "red_bed", "red_carpet" -> "block/red_wool";
+                      case "red_nether_brick_slab", "red_nether_brick_stairs", "red_nether_brick_wall" -> "block/red_nether_bricks";
+                      case "red_sandstone_slab", "red_sandstone_stairs", "red_sandstone_wall" -> "block/red_sandstone";
+                      case "red_stained_glass_pane" -> "block/red_stained_glass";
+                      case "reinforced_deepslate" -> "block/reinforced_deepslate_side";
+                      case "repeating_command_block" -> "block/repeating_command_block_side";
+                      case "resin_brick_slab", "resin_brick_stairs", "resin_brick_wall" -> "block/resin_bricks";
+                      case "respawn_anchor" -> "block/respawn_anchor_top";
+                      case "rose_bush" -> "block/rose_bush_top";
+                      case "sandstone_slab", "sandstone_stairs", "sandstone_wall" -> "block/sandstone";
+                      case "scaffolding" -> "block/scaffolding_side";
+                      case "sculk_catalyst" -> "block/sculk_catalyst_side";
+                      case "sculk_sensor" -> "block/sculk_sensor_side";
+                      case "sculk_shrieker" -> "block/sculk_shrieker_side";
+                      case "shield" -> "item/iron_ingot";
+                      case "skeleton_skull" -> "item/bone";
+                      case "small_dripleaf" -> "block/small_dripleaf_side";
+                      case "smithing_table" -> "block/smithing_table_side";
+                      case "smoker" -> "block/smoker_side";
+                      case "smooth_red_sandstone", "smooth_red_sandstone_slab", "smooth_red_sandstone_stairs" ->
+                              "block/red_sandstone_top";
+                      case "smooth_sandstone", "smooth_sandstone_slab", "smooth_sandstone_stairs" -> "block/sandstone_top";
+                      case "smooth_stone_slab" -> "block/smooth_stone";
+                      case "snow_block" -> "block/snow";
+                      case "spruce_button", "spruce_fence", "spruce_fence_gate", "spruce_pressure_plate", "spruce_slab", "spruce_stairs"
+                              -> "block/spruce_planks";
+                      case "spruce_wood" -> "block/spruce_log";
+                      case "sticky_piston" -> "block/piston_top_sticky";
+                      case "stonecutter" -> "block/stonecutter_side";
+                      case "stripped_acacia_wood" -> "block/stripped_acacia_log";
+                      case "stripped_birch_wood" -> "block/stripped_birch_log";
+                      case "stripped_cherry_wood" -> "block/stripped_cherry_log";
+                      case "stripped_crimson_hyphae" -> "block/stripped_crimson_stem";
+                      case "stripped_dark_oak_wood" -> "block/stripped_dark_oak_log";
+                      case "stripped_jungle_wood" -> "block/stripped_jungle_log";
+                      case "stripped_mangrove_wood" -> "block/stripped_mangrove_log";
+                      case "stripped_oak_wood" -> "block/stripped_oak_log";
+                      case "stripped_pale_oak_wood" -> "block/stripped_pale_oak_log";
+                      case "stripped_spruce_wood" -> "block/stripped_spruce_log";
+                      case "stripped_warped_hyphae" -> "block/stripped_warped_stem";
+                      case "sulfur_brick_slab", "sulfur_brick_stairs", "sulfur_brick_wall" -> "block/sulfur_bricks";
+                      case "sulfur_slab", "sulfur_stairs", "sulfur_wall" -> "block/sulfur";
+                      case "sunflower" -> "block/sunflower_front";
+                      case "suspicious_gravel" -> "block/suspicious_gravel_0";
+                      case "suspicious_sand" -> "block/suspicious_sand_0";
+                      case "tall_grass" -> "block/tall_grass_top";
+                      case "target" -> "block/target_side";
+                      case "test_block" -> "block/command_block_front";
+                      case "tipped_arrow" -> "item/tipped_arrow_base";
+                      case "tnt" -> "block/tnt_side";
+                      case "trial_spawner" -> "block/trial_spawner_side_inactive";
+                      case "tuff_brick_slab", "tuff_brick_stairs", "tuff_brick_wall" -> "block/tuff_bricks";
+                      case "tuff_slab", "tuff_stairs", "tuff_wall" -> "block/tuff";
+                      case "vault" -> "block/vault_top";
+                      case "verdant_froglight" -> "block/verdant_froglight_side";
+                      case "warped_button", "warped_fence", "warped_fence_gate", "warped_pressure_plate", "warped_slab", "warped_stairs"
+                              -> "block/warped_planks";
+                      case "warped_hyphae" -> "block/warped_stem";
+                      case "waxed_chiseled_copper" -> "block/chiseled_copper";
+                      case "waxed_copper_bars" -> "block/copper_bars";
+                      case "waxed_copper_bulb" -> "block/copper_bulb";
+                      case "waxed_copper_chain" -> "block/copper_chain";
+                      case "waxed_copper_door" -> "block/copper_door_top";
+                      case "waxed_copper_grate" -> "block/copper_grate";
+                      case "waxed_copper_lantern" -> "block/copper_lantern";
+                      case "waxed_copper_trapdoor" -> "block/copper_trapdoor";
+                      case "waxed_exposed_chiseled_copper" -> "block/exposed_chiseled_copper";
+                      case "waxed_exposed_copper_bars" -> "block/exposed_copper_bars";
+                      case "waxed_exposed_copper_bulb" -> "block/exposed_copper_bulb";
+                      case "waxed_exposed_copper_chain" -> "block/exposed_copper_chain";
+                      case "waxed_exposed_copper_door" -> "block/exposed_copper_door_top";
+                      case "waxed_exposed_copper_grate" -> "block/exposed_copper_grate";
+                      case "waxed_exposed_copper_lantern" -> "block/exposed_copper_lantern";
+                      case "waxed_exposed_copper_trapdoor" -> "block/exposed_copper_trapdoor";
+                      case "waxed_exposed_lightning_rod" -> "block/exposed_lightning_rod";
+                      case "waxed_lightning_rod" -> "block/lightning_rod";
+                      case "waxed_oxidized_chiseled_copper" -> "block/oxidized_chiseled_copper";
+                      case "waxed_oxidized_copper_bars" -> "block/oxidized_copper_bars";
+                      case "waxed_oxidized_copper_bulb" -> "block/oxidized_copper_bulb";
+                      case "waxed_oxidized_copper_chain" -> "block/oxidized_copper_chain";
+                      case "waxed_oxidized_copper_door" -> "block/oxidized_copper_door_top";
+                      case "waxed_oxidized_copper_grate" -> "block/oxidized_copper_grate";
+                      case "waxed_oxidized_copper_lantern" -> "block/oxidized_copper_lantern";
+                      case "waxed_oxidized_copper_trapdoor" -> "block/oxidized_copper_trapdoor";
+                      case "waxed_oxidized_lightning_rod" -> "block/oxidized_lightning_rod";
+                      case "waxed_weathered_chiseled_copper" -> "block/weathered_chiseled_copper";
+                      case "waxed_weathered_copper", "waxed_weathered_copper_chest", "waxed_weathered_copper_golem_statue",
+                              "weathered_copper_chest", "weathered_copper_golem_statue" -> "block/weathered_copper";
+                      case "waxed_weathered_copper_bars" -> "block/weathered_copper_bars";
+                      case "waxed_weathered_copper_bulb" -> "block/weathered_copper_bulb";
+                      case "waxed_weathered_copper_chain" -> "block/weathered_copper_chain";
+                      case "waxed_weathered_copper_door" -> "block/weathered_copper_door_top";
+                      case "waxed_weathered_copper_grate" -> "block/weathered_copper_grate";
+                      case "waxed_weathered_copper_lantern" -> "block/weathered_copper_lantern";
+                      case "waxed_weathered_copper_trapdoor" -> "block/weathered_copper_trapdoor";
+                      case "waxed_weathered_cut_copper", "waxed_weathered_cut_copper_slab", "waxed_weathered_cut_copper_stairs",
+                              "weathered_cut_copper_slab", "weathered_cut_copper_stairs" -> "block/weathered_cut_copper";
+                      case "waxed_weathered_lightning_rod" -> "block/weathered_lightning_rod";
+                      case "white_banner", "white_bed", "white_carpet" -> "block/white_wool";
+                      case "white_stained_glass_pane" -> "block/white_stained_glass";
+                      case "wither_skeleton_skull" -> "item/coal";
+                      case "yellow_banner", "yellow_bed", "yellow_carpet" -> "block/yellow_wool";
+                      case "yellow_stained_glass_pane" -> "block/yellow_stained_glass";
+                      case "zombie_head" -> "item/rotten_flesh";
+                      default -> (material.isBlock() ? "block/" : "item/") + id;
+                  };
+                  String atlas = sprite.startsWith("item/") ? "items" : "blocks";
+                  return Component.object(net.kyori.adventure.text.object.ObjectContents.sprite(
+                          net.kyori.adventure.key.Key.key("minecraft:" + atlas),
+                          net.kyori.adventure.key.Key.key("minecraft:" + sprite)))
+                          .append(Component.text(" " + name, NamedTextColor.WHITE));
+              }
+
+              // Bound the number of callbacks per view. Search always uses the complete original list.
+              private void showItemChoices(Player player, int slot, boolean forOrder, List<Material> matches, int page, String query) {
+                  final UUID viewerId = player.getUniqueId();
+                  final int pageSize = 79;
+                  int pages = Math.max(1, (matches.size() + pageSize - 1) / pageSize);
+                  int current = Math.max(0, Math.min(page, pages - 1));
+                  int start = current * pageSize;
+                  int end = Math.min(start + pageSize, matches.size());
+                  String title = (forOrder ? "Order Item" : "Choose Item")
+                          + (query.isEmpty() ? "" : " (" + matches.size() + (matches.size() == 1 ? " result)" : " results)"))
+                          + (pages > 1 ? "  " + (current + 1) + "/" + pages : "");
+                  List<ActionButton> choices = new ArrayList<>();
+                  choices.add(ActionButton.create(Component.text("Search", NamedTextColor.WHITE),
+                          Component.text("Search all items by name"), 100, DialogAction.customClick((r, a) -> {
+                              if (a instanceof Player p && p.getUniqueId().equals(viewerId))
+                                  openQuickShopItemPicker(p, slot, 0, r.getText("qpick_query"), forOrder);
+                          }, ClickCallback.Options.builder().uses(1).build())));
+                  for (int i = start; i < end; i++) {
+                      Material mat = matches.get(i);
+                      String name = formatMat(mat);
+                      long worth = getLiveMarketUnitWorth(mat);
+                      Component tip = Component.text(name, NamedTextColor.WHITE)
+                              .append(Component.newline()).append(Component.text("Worth: ", NamedTextColor.GRAY))
+                              .append(Component.text(formatMoney(worth), NamedTextColor.GREEN));
+                      choices.add(ActionButton.create(itemChoiceLabel(mat, name), tip, 130,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p && p.getUniqueId().equals(viewerId)) {
+                                      p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.3f);
+                                      openEnchantPickerDialog(p, slot, new QuickShopEntry(mat), forOrder, true);
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build())));
+                  }
+                  if (current > 0) choices.add(choicePage("Previous Page", viewerId, slot, forOrder, current - 1, query));
+                  if (!query.isEmpty()) choices.add(choicePage("Clear Search", viewerId, slot, forOrder, 0, ""));
+                  if (current + 1 < pages) choices.add(choicePage("Next Page", viewerId, slot, forOrder, current + 1, query));
+                  ActionButton cancel = ActionButton.create(Component.text("Cancel", NamedTextColor.RED), null, 100,
+                          DialogAction.customClick((r, a) -> {
+                              if (a instanceof Player p && p.getUniqueId().equals(viewerId)) {
+                                  if (forOrder) openOrdersMain(p);
+                                  else openQuickShop(p);
+                              }
+                          }, ClickCallback.Options.builder().uses(1).build()));
+                  player.showDialog(Dialog.create(b -> b.empty()
+                          .base(DialogBase.builder(Component.text(title, NamedTextColor.WHITE))
+                                  .pause(false).afterAction(DialogBase.DialogAfterAction.NONE)
+                                  .inputs(List.of(DialogInput.text("qpick_query", Component.text("Search"))
+                                          .width(220).initial(query).build())).build())
+                          .type(DialogType.multiAction(choices).columns(4).exitAction(cancel).build())));
+              }
+
+              private ActionButton choicePage(String label, UUID viewerId, int slot, boolean forOrder, int page, String query) {
+                  return ActionButton.create(Component.text(label, NamedTextColor.YELLOW), null, 130,
+                          DialogAction.customClick((r, a) -> {
+                              if (a instanceof Player p && p.getUniqueId().equals(viewerId))
+                                  openQuickShopItemPicker(p, slot, page, query, forOrder);
+                          }, ClickCallback.Options.builder().uses(1).build()));
               }
 
               public void openQuickShopItemPicker(Player player, int targetShopSlot, int page, String searchQuery, boolean forOrder) {
@@ -1478,6 +1893,10 @@ jobs:
                   for (Material m : alphabeticalItems) {
                       if (forAdminRegear && isShulkerMaterial(m)) continue; // Prevent nesting shulkers inside shulkers
                       if (qLower.isEmpty() || formatMat(m).toLowerCase(Locale.ROOT).contains(qLower) || m.name().toLowerCase(Locale.ROOT).contains(qLower.replace(" ", "_"))) filtered.add(m);
+                  }
+                  if (!forAdminItemShop && !forAdminRegear) {
+                      showItemChoices(player, targetShopSlot, forOrder, filtered, page, q);
+                      return;
                   }
                   int perPage = 45, maxPages = Math.max(1, (int) Math.ceil((double) filtered.size() / perPage));
                   int safePage = Math.max(0, Math.min(page, maxPages - 1));
@@ -1517,7 +1936,6 @@ jobs:
               }
 
               public void openQuickShopPickerSearchDialog(Player player, int targetShopSlot, boolean forOrder, boolean forAdminItemShop, boolean forAdminRegear, int regearRetKit, int regearRetSlot) {
-                  player.closeInventory();
                   Bukkit.getScheduler().runTask(plugin, () -> {
                       if (!player.isOnline()) return;
                       ActionButton searchBtn = ActionButton.create(Component.text("Search", NamedTextColor.GREEN), null, 150,
@@ -1532,6 +1950,7 @@ jobs:
                       String dlgTitle = forAdminRegear ? "Search Regear Supplies" : (forAdminItemShop ? "Search Items to Add" : (forOrder ? "Search Order Items" : "Search Quick Shop Items"));
                       player.showDialog(Dialog.create(b -> b.empty()
                               .base(DialogBase.builder(Component.text(dlgTitle, NamedTextColor.WHITE))
+                                      .pause(false).afterAction(DialogBase.DialogAfterAction.NONE)
                                       .body(List.of(DialogBody.plainMessage(Component.text("Type part of any item name to filter A-Z (e.g. pearl, cobweb, chorus, crystal):", NamedTextColor.GRAY))))
                                       .inputs(List.of(DialogInput.text("qpick_query", Component.text("Item Name")).build())).build())
                               .type(DialogType.confirmation(searchBtn, cancelBtn))));
@@ -1989,11 +2408,10 @@ jobs:
               public void openServerItemShop(Player player) {
                   preferItemShopOnShopCmd.put(player.getUniqueId(), true);
                   ServerShopHolder holder = new ServerShopHolder();
-                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Item Shop", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
+                  Component menuTitle = Component.text("Item Shop", NamedTextColor.DARK_GRAY);
+                  Inventory inv = Bukkit.createInventory(holder, 54, menuTitle);
                   holder.inv = inv;
 
-                  ItemStack filler = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
-                  for (int i = 0; i < 54; i++) inv.setItem(i, filler);
 
                   for (Map.Entry<Integer, Material> entry : itemShopCatalog.entrySet()) {
                       int slot = entry.getKey();
@@ -2029,7 +2447,7 @@ jobs:
                               "SSHOP_OP_EDIT"));
                   }
 
-                  player.openInventory(inv);
+                  presentMenu(player, inv, menuTitle);
               }
 
               private void placeServerShopItem(Player player, Inventory inv, ServerShopHolder holder, int slot, Material mat, boolean enchantable) {
@@ -2037,18 +2455,18 @@ jobs:
                   long totalCost = getServerShopTotalPrice(preset);
                   ItemStack icon = buildConfiguredPreviewStack(preset);
                   ItemMeta meta = icon.getItemMeta();
-                  meta.displayName(Component.text(formatMat(mat), NamedTextColor.AQUA, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                  meta.displayName(Component.text(formatMat(mat), NamedTextColor.AQUA).decoration(TextDecoration.ITALIC, false));
                   List<Component> lore = new ArrayList<>();
                   lore.add(Component.text("Price: ", NamedTextColor.GRAY)
-                          .append(Component.text(formatMoney(totalCost), NamedTextColor.GREEN, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false));
+                          .append(Component.text(formatMoney(totalCost), NamedTextColor.GREEN)).decoration(TextDecoration.ITALIC, false));
                   if (mat.getMaxStackSize() > 1) {
                       lore.add(Component.text("Amount: ", NamedTextColor.GRAY)
                               .append(Component.text(preset.amount + "x", NamedTextColor.YELLOW)).decoration(TextDecoration.ITALIC, false));
                   }
                   lore.add(Component.empty());
-                  lore.add(Component.text("Left-Click: ", NamedTextColor.GREEN, TextDecoration.BOLD)
+                  lore.add(Component.text("Left-Click: ", NamedTextColor.GREEN)
                           .append(Component.text("Buy now", NamedTextColor.WHITE).decoration(TextDecoration.BOLD, false)).decoration(TextDecoration.ITALIC, false));
-                  lore.add(Component.text("Right-Click: ", NamedTextColor.YELLOW, TextDecoration.BOLD)
+                  lore.add(Component.text("Right-Click: ", NamedTextColor.YELLOW)
                           .append(Component.text(enchantable ? "Customize enchants" : (mat.getMaxStackSize() > 1 ? "Set stack amount" : "Reset"), NamedTextColor.WHITE).decoration(TextDecoration.BOLD, false)).decoration(TextDecoration.ITALIC, false));
                   meta.lore(lore);
                   meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
@@ -2155,6 +2573,7 @@ jobs:
                       List<ActionButton> gridButtons = new ArrayList<>();
                       int maxButtons = 95;
 
+                      orderEnchantRows(draft.material, applicable);
                       for (Enchantment ench : applicable) {
                           if (gridButtons.size() >= maxButtons) break;
                           String key = ench.getKey().getKey();
@@ -2169,11 +2588,11 @@ jobs:
                               if (selEnch != null && selEnch.conflictsWith(ench)) { conflicts = true; break; }
                           }
 
-                          NamedTextColor labelColor = (currentLvl > 0) ? NamedTextColor.GREEN : (isCurse ? NamedTextColor.RED : NamedTextColor.WHITE);
+                          NamedTextColor labelColor = isCurse ? NamedTextColor.RED : NamedTextColor.GRAY;
                           String baseName = formatEnchantName(ench);
-                          String displayName = (maxLvl > 1 && currentLvl > 0) ? (baseName + " " + toRoman(currentLvl)) : (maxLvl > 1 ? (baseName + " I") : baseName);
+                          String displayName = maxLvl > 1 ? baseName + " I" : baseName;
 
-                          gridButtons.add(ActionButton.create(Component.text(displayName, labelColor), null, 150,
+                          gridButtons.add(ActionButton.create(Component.text(displayName, labelColor), Component.text(baseName), 145,
                                   DialogAction.customClick((r, a) -> {
                                       if (a instanceof Player p) {
                                           if (draft.enchants.containsKey(key)) draft.enchants.remove(key);
@@ -2186,7 +2605,7 @@ jobs:
                               if (lvl <= maxLvl) {
                                   final int targetLvl = lvl;
                                   NamedTextColor numColor = (currentLvl == targetLvl) ? NamedTextColor.GREEN : (conflicts ? NamedTextColor.RED : NamedTextColor.WHITE);
-                                  gridButtons.add(ActionButton.create(Component.text(toRoman(targetLvl), numColor), null, 34,
+                                  gridButtons.add(ActionButton.create(Component.text(toRoman(targetLvl), numColor), Component.text(baseName + " " + toRoman(targetLvl)), 40,
                                           DialogAction.customClick((r, a) -> {
                                               if (a instanceof Player p) {
                                                   if (draft.enchants.getOrDefault(key, 0) == targetLvl) draft.enchants.remove(key);
@@ -2195,15 +2614,12 @@ jobs:
                                               }
                                           }, ClickCallback.Options.builder().uses(1).build())));
                               } else {
-                                  gridButtons.add(ActionButton.create(Component.text(" ", NamedTextColor.DARK_GRAY), null, 34,
-                                          DialogAction.customClick((r, a) -> {
-                                              if (a instanceof Player p) openServerShopEnchantDialog(p, draft, true);
-                                          }, ClickCallback.Options.builder().uses(1).build())));
+                                  gridButtons.add(ActionButton.create(Component.empty(), null, 1, null));
                               }
                           }
                       }
 
-                      ActionButton clearBtn = ActionButton.create(Component.text("Clear Enchants", NamedTextColor.RED), null, 155,
+                      ActionButton clearBtn = ActionButton.create(Component.text("Clear Enchants", NamedTextColor.RED), null, 160,
                               DialogAction.customClick((r, a) -> {
                                   if (a instanceof Player p) {
                                       draft.enchants.clear();
@@ -2211,7 +2627,7 @@ jobs:
                                   }
                               }, ClickCallback.Options.builder().uses(1).build()));
 
-                      ActionButton cancelBtn = ActionButton.create(Component.text("Cancel", NamedTextColor.WHITE), null, 155,
+                      ActionButton cancelBtn = ActionButton.create(Component.text("Cancel", NamedTextColor.WHITE), null, 160,
                               DialogAction.customClick((r, a) -> {
                                   if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openServerItemShop(p));
                               }, ClickCallback.Options.builder().uses(1).build()));
@@ -2235,19 +2651,18 @@ jobs:
                               .append(Component.text(formatMoney(totalCost), NamedTextColor.GREEN, TextDecoration.BOLD));
                       player.showDialog(Dialog.create(b -> b.empty()
                               .base(DialogBase.builder(Component.text("Customize " + formatMat(draft.material), NamedTextColor.WHITE))
+                                      .pause(false).afterAction(DialogBase.DialogAfterAction.NONE)
                                       .body(List.of(DialogBody.item(preview).description(DialogBody.plainMessage(costLine)).build())).build())
                               .type(DialogType.multiAction(gridButtons).exitAction(saveBtn).columns(6).build())));
                   };
                   if (fromDialog) {
                       showTask.run();
                   } else {
-                      player.closeInventory();
                       Bukkit.getScheduler().runTask(plugin, showTask);
                   }
               }
 
               public void openServerShopAmountDialog(Player player, QuickShopEntry draft) {
-                  player.closeInventory();
                   Bukkit.getScheduler().runTask(plugin, () -> {
                       if (!player.isOnline()) return;
                       long unitPrice = getServerShopUnitBasePrice(draft.material);
@@ -2267,6 +2682,7 @@ jobs:
                               DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openServerItemShop(p)); }, ClickCallback.Options.builder().uses(1).build()));
                       player.showDialog(Dialog.create(b -> b.empty()
                               .base(DialogBase.builder(Component.text("Customize " + formatMat(draft.material), NamedTextColor.WHITE))
+                                      .pause(false).afterAction(DialogBase.DialogAfterAction.NONE)
                                       .body(List.of(DialogBody.plainMessage(Component.text("Unit Price: " + formatMoney(unitPrice) + " • Enter stack size (1–" + draft.material.getMaxStackSize() + "):", NamedTextColor.GRAY))))
                                       .inputs(List.of(DialogInput.text("sshop_amount", Component.text("Amount")).initial(String.valueOf(draft.amount)).build())).build())
                               .type(DialogType.confirmation(saveBtn, cancelBtn))));
@@ -2292,7 +2708,6 @@ jobs:
               }
 
               public void openServerShopConfirmDialog(Player player, QuickShopEntry draft) {
-                  player.closeInventory();
                   Bukkit.getScheduler().runTask(plugin, () -> {
                       if (!player.isOnline()) return;
                       ItemStack finalItem = buildConfiguredPreviewStack(draft);
@@ -2322,6 +2737,7 @@ jobs:
 
                       player.showDialog(Dialog.create(b -> b.empty()
                               .base(DialogBase.builder(Component.text("Are you sure you want to buy this?", NamedTextColor.WHITE))
+                                      .pause(false).afterAction(DialogBase.DialogAfterAction.NONE)
                                       .body(List.of(DialogBody.item(finalItem).description(DialogBody.plainMessage(priceBody)).build())).build())
                               .type(DialogType.confirmation(yesBtn, noBtn))));
                   });
@@ -2734,7 +3150,8 @@ jobs:
                   int max = Math.max(1, mat.getMaxStackSize());
                   int safeAmt = Math.max(1, Math.min(max, currentAmt));
                   RegearAmountHolder holder = new RegearAmountHolder(kitIndex, targetSlot, mat, safeAmt, returnToPicker);
-                  Inventory inv = Bukkit.createInventory(holder, 27, Component.text("Set Amount: " + formatMat(mat), NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
+                  Component menuTitle = Component.text("Set Amount: " + formatMat(mat), NamedTextColor.DARK_PURPLE, TextDecoration.BOLD);
+                  Inventory inv = Bukkit.createInventory(holder, 27, menuTitle);
                   holder.inv = inv;
 
                   ItemStack filler = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
@@ -2776,7 +3193,7 @@ jobs:
                   inv.setItem(21, menuBtn(Material.OAK_SIGN, "Type Exact Number", List.of("Type any exact amount (1–" + max + ")"), "RAMT_TYPE"));
                   inv.setItem(22, menuBtn(Material.LIME_WOOL, "Confirm (" + safeAmt + "x — " + cost + " Sins)",
                           List.of("Place " + safeAmt + "x " + formatMat(mat) + " into slot #" + (targetSlot + 1)), "RAMT_CONFIRM"));
-                  player.openInventory(inv);
+                  presentMenu(player, inv, menuTitle);
               }
 
               @EventHandler public void onRegearAmountDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof RegearAmountHolder) event.setCancelled(true); }
@@ -2819,7 +3236,6 @@ jobs:
               }
 
               public void openRegearAmountDialog(Player player, int kitIndex, int slot, Material mat, int currentAmt) {
-                  player.closeInventory();
                   Bukkit.getScheduler().runTask(plugin, () -> {
                       if (!player.isOnline()) return;
                       ActionButton saveBtn = ActionButton.create(Component.text("Save Amount", NamedTextColor.GREEN), null, 150,
@@ -2836,6 +3252,7 @@ jobs:
                               DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openRegearAmountGui(p, kitIndex, slot, mat, currentAmt, false)); }, ClickCallback.Options.builder().uses(1).build()));
                       player.showDialog(Dialog.create(b -> b.empty()
                               .base(DialogBase.builder(Component.text("Set Amount — " + formatMat(mat), NamedTextColor.WHITE))
+                                      .pause(false).afterAction(DialogBase.DialogAfterAction.NONE)
                                       .body(List.of(DialogBody.plainMessage(Component.text("Enter stack size (1–" + mat.getMaxStackSize() + "):", NamedTextColor.GRAY))))
                                       .inputs(List.of(DialogInput.text("regear_amt", Component.text("Amount")).initial(String.valueOf(currentAmt)).build())).build())
                               .type(DialogType.confirmation(saveBtn, cancelBtn))));
@@ -2962,7 +3379,6 @@ jobs:
               }
 
               public void openAdminRegearPriceDialog(Player admin, Material mat, int returnKitIndex, int returnSlot) {
-                  admin.closeInventory();
                   Bukkit.getScheduler().runTask(plugin, () -> {
                       if (!admin.isOnline()) return;
                       int max = Math.max(1, mat.getMaxStackSize());
@@ -2981,12 +3397,15 @@ jobs:
                                           }
                                       } catch (Exception ignored) {}
                                       Bukkit.getScheduler().runTask(plugin, () -> openAdminRegearSupplyGui(p, returnKitIndex, returnSlot));
+                                  } else if (audience instanceof Player p) {
+                                      p.closeDialog();
                                   }
                               }, ClickCallback.Options.builder().uses(1).build()));
                       ActionButton cancelBtn = ActionButton.create(Component.text("Back", NamedTextColor.RED), null, 130,
                               DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openAdminRegearSupplyGui(p, returnKitIndex, returnSlot)); }, ClickCallback.Options.builder().uses(1).build()));
                       admin.showDialog(Dialog.create(b -> b.empty()
                               .base(DialogBase.builder(Component.text("Sin Price — " + formatMat(mat), NamedTextColor.WHITE))
+                                      .pause(false).afterAction(DialogBase.DialogAfterAction.NONE)
                                       .body(List.of(DialogBody.plainMessage(Component.text("Enter Sins price for " + (max > 1 ? ("a full stack (" + max + "x)") : "1x") + " (partial stacks scale automatically):", NamedTextColor.GRAY))))
                                       .inputs(List.of(DialogInput.text("regear_sin_price", Component.text("Sins")).initial(String.valueOf(curPrice)).build())).build())
                               .type(DialogType.confirmation(saveBtn, cancelBtn))));
@@ -3196,6 +3615,16 @@ jobs:
                   }
               }
 
+              private void returnToAdminAh(Player admin, AdminAhState st) {
+                  if (!admin.isOnline()) return;
+                  Inventory current = admin.getOpenInventory().getTopInventory();
+                  if (current.getHolder() instanceof AdminAhGuiHolder holder) {
+                      renderAdminAhControlBar(holder, st);
+                      admin.closeDialog();
+                  } else {
+                      openAdminAhGui(admin);
+                  }
+              }
               private void openAdminAhPriceDialog(Player admin, AdminAhState st) {
                   Bukkit.getScheduler().runTask(plugin, () -> {
                       if (!admin.isOnline()) return;
@@ -3206,13 +3635,14 @@ jobs:
                                           long parsed = parseMoneyInput(response.getText("admin_ah_price").trim());
                                           if (parsed > 0L) st.price = parsed;
                                       } catch (Exception ignored) {}
-                                      Bukkit.getScheduler().runTask(plugin, () -> openAdminAhGui(p));
+                                      Bukkit.getScheduler().runTask(plugin, () -> returnToAdminAh(p, st));
                                   }
                               }, ClickCallback.Options.builder().uses(1).build()));
                       ActionButton cancelBtn = ActionButton.create(Component.text("Back", NamedTextColor.RED), null, 130,
-                              DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openAdminAhGui(p)); }, ClickCallback.Options.builder().uses(1).build()));
+                              DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> returnToAdminAh(p, st)); }, ClickCallback.Options.builder().uses(1).build()));
                       admin.showDialog(Dialog.create(b -> b.empty()
                               .base(DialogBase.builder(Component.text("Admin AH — Set Price", NamedTextColor.WHITE))
+                                      .pause(false).afterAction(DialogBase.DialogAfterAction.NONE)
                                       .body(List.of(DialogBody.plainMessage(Component.text("Enter price per listing (supports 100, 10K, 1M, etc.):", NamedTextColor.GRAY))))
                                       .inputs(List.of(DialogInput.text("admin_ah_price", Component.text("Price")).initial(String.valueOf(st.price)).build())).build())
                               .type(DialogType.confirmation(saveBtn, cancelBtn))));
@@ -3229,13 +3659,14 @@ jobs:
                                           int parsed = Integer.parseInt(response.getText("admin_ah_count").trim());
                                           st.count = Math.max(1, Math.min(64, parsed));
                                       } catch (Exception ignored) {}
-                                      Bukkit.getScheduler().runTask(plugin, () -> openAdminAhGui(p));
+                                      Bukkit.getScheduler().runTask(plugin, () -> returnToAdminAh(p, st));
                                   }
                               }, ClickCallback.Options.builder().uses(1).build()));
                       ActionButton cancelBtn = ActionButton.create(Component.text("Back", NamedTextColor.RED), null, 130,
-                              DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openAdminAhGui(p)); }, ClickCallback.Options.builder().uses(1).build()));
+                              DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> returnToAdminAh(p, st)); }, ClickCallback.Options.builder().uses(1).build()));
                       admin.showDialog(Dialog.create(b -> b.empty()
                               .base(DialogBase.builder(Component.text("Admin AH — Set Copies", NamedTextColor.WHITE))
+                                      .pause(false).afterAction(DialogBase.DialogAfterAction.NONE)
                                       .body(List.of(DialogBody.plainMessage(Component.text("Enter how many listings to create per item (1–64):", NamedTextColor.GRAY))))
                                       .inputs(List.of(DialogInput.text("admin_ah_count", Component.text("Copies")).initial(String.valueOf(st.count)).build())).build())
                               .type(DialogType.confirmation(saveBtn, cancelBtn))));
@@ -3293,9 +3724,6 @@ jobs:
                               renderAdminAhControlBar(holder, st);
                           }
                           case "ADMIN_AH_SET_PRICE" -> {
-                              holder.reopeningForDialog = true;
-                              stageAdminGuiItems(holder, st);
-                              admin.closeInventory();
                               openAdminAhPriceDialog(admin, st);
                           }
                           case "ADMIN_AH_SET_COUNT" -> {
@@ -3303,9 +3731,6 @@ jobs:
                                   st.count = switch (st.count) { case 1 -> 5; case 5 -> 10; case 10 -> 32; case 32 -> 64; default -> 1; };
                                   renderAdminAhControlBar(holder, st);
                               } else {
-                                  holder.reopeningForDialog = true;
-                                  stageAdminGuiItems(holder, st);
-                                  admin.closeInventory();
                                   openAdminAhCountDialog(admin, st);
                               }
                           }
@@ -3523,7 +3948,8 @@ jobs:
                   int perPage = 45, maxPages = Math.max(1, (int) Math.ceil((double) listings.size() / perPage));
                   int safePage = Math.max(0, Math.min(page, maxPages - 1));
                   SortedAhHolder holder = new SortedAhHolder(safePage, mode);
-                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Auction House - Page " + (safePage + 1) + "/" + maxPages, NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
+                  Component menuTitle = Component.text("Auction (Page " + (safePage + 1) + ")", NamedTextColor.DARK_GRAY);
+                  Inventory inv = Bukkit.createInventory(holder, 54, menuTitle);
                   holder.inv = inv;
 
                   int start = safePage * perPage, end = Math.min(start + perPage, listings.size());
@@ -3546,15 +3972,13 @@ jobs:
                       int slot = i - start; inv.setItem(slot, display); holder.slotListings.put(slot, ref);
                   }
 
-                  ItemStack filler = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
-                  for (int i = 45; i < 54; i++) inv.setItem(i, filler);
                   if (safePage > 0) inv.setItem(45, menuBtn(Material.ARROW, "Previous Page", List.of("Go to Page " + safePage), "SAH_PREV"));
                   List<String> filterLore = new ArrayList<>(); filterLore.add("Click to switch sort order");
                   for (AhSortMode m : AhSortMode.values()) filterLore.add((m == mode ? "• " : "  ") + m.label);
                   inv.setItem(47, menuBtn(Material.HOPPER, "Filter Price", filterLore, "SAH_FILTER"));
                   inv.setItem(49, menuBtn(Material.BOOK, "Refresh", List.of("Reload active listings"), "SAH_REFRESH"));
                   if (safePage < maxPages - 1) inv.setItem(53, menuBtn(Material.ARROW, "Next Page", List.of("Go to Page " + (safePage + 2)), "SAH_NEXT"));
-                  player.openInventory(inv);
+                  presentMenu(player, inv, menuTitle);
               }
 
               @EventHandler public void onSortedAhDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof SortedAhHolder && event.getRawSlots().stream().anyMatch(s -> s < 54)) event.setCancelled(true); }
@@ -4495,7 +4919,8 @@ jobs:
                   int perPage = 45, maxPages = Math.max(1, (int) Math.ceil((double) active.size() / perPage));
                   state.page = Math.max(0, Math.min(state.page, maxPages - 1));
                   OrdersHolder holder = new OrdersHolder("MAIN", null);
-                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Orders (Page " + (state.page + 1) + ")"));
+                  Component menuTitle = Component.text("Orders (Page " + (state.page + 1) + ")");
+                  Inventory inv = Bukkit.createInventory(holder, 54, menuTitle);
                   holder.inv = inv;
 
                   int start = state.page * perPage, end = Math.min(start + perPage, active.size());
@@ -4527,7 +4952,7 @@ jobs:
                   inv.setItem(50, menuBtn(Material.CHEST, "Your Orders", List.of("Click to view"), "YOUR_ORDERS"));
                   inv.setItem(51, menuBtn(Material.EMERALD, "Create Order", List.of("Browse items & choose enchantments"), "CREATE_ORDER"));
                   if (state.page < maxPages - 1) inv.setItem(53, menuBtn(Material.ARROW, "Next Page", List.of("Go to Page " + (state.page + 2)), "NEXT_PAGE"));
-                  player.openInventory(inv);
+                  presentMenu(player, inv, menuTitle);
               }
 
               public void openYourOrders(Player player) {
@@ -4583,7 +5008,6 @@ jobs:
               }
 
               public void openSearchDialog(Player player) {
-                  player.closeInventory();
                   Bukkit.getScheduler().runTask(plugin, () -> {
                       if (!player.isOnline()) return;
                       ActionButton searchBtn = ActionButton.create(Component.text("Search", NamedTextColor.GREEN), null, 140,
@@ -4599,13 +5023,13 @@ jobs:
                               DialogAction.customClick((r, a) -> { if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openOrdersMain(p)); }, ClickCallback.Options.builder().uses(1).build()));
                       player.showDialog(Dialog.create(b -> b.empty()
                               .base(DialogBase.builder(Component.text("Search", NamedTextColor.WHITE))
+                                      .pause(false).afterAction(DialogBase.DialogAfterAction.NONE)
                                       .inputs(List.of(DialogInput.text("search_query", Component.text("Search")).build())).build())
                               .type(DialogType.confirmation(searchBtn, cancelBtn))));
                   });
               }
 
               public void openCreateOrderConfirmDialog(Player player, QuickShopEntry draft) {
-                  player.closeInventory();
                   Bukkit.getScheduler().runTask(plugin, () -> {
                       if (!player.isOnline()) return;
                       ItemStack preview = buildConfiguredPreviewStack(draft);
@@ -4620,15 +5044,18 @@ jobs:
                                           priceEach = parseMoneyInput(response.getText("price_each").trim());
                                       } catch (Exception ex) {
                                           p.sendMessage(Component.text("[Orders] Enter valid numbers for quantity and price per item.", NamedTextColor.RED));
+                                  p.closeDialog();
                                           return;
                                       }
                                       if (qty <= 0 || qty > 2304 || priceEach <= 0) {
                                           p.sendMessage(Component.text("[Orders] Quantity must be 1–2304 and price must be > $0.", NamedTextColor.RED));
+                                  p.closeDialog();
                                           return;
                                       }
                                       long totalCost = (long) qty * priceEach;
                                       if (!withdrawMoney(p.getUniqueId(), totalCost)) {
                                           p.sendMessage(Component.text("[Orders] You need " + formatMoney(totalCost) + " to place this order!", NamedTextColor.RED));
+                                  p.closeDialog();
                                           return;
                                       }
                                       BuyOrder order = new BuyOrder();
@@ -4655,6 +5082,7 @@ jobs:
 
                       player.showDialog(Dialog.create(b -> b.empty()
                               .base(DialogBase.builder(Component.text("Create Buy Order — " + formatMat(draft.material), NamedTextColor.WHITE))
+                                      .pause(false).afterAction(DialogBase.DialogAfterAction.NONE)
                                       .body(List.of(DialogBody.item(preview).build()))
                                       .inputs(List.of(
                                               DialogInput.text("item_qty", Component.text("Quantity (1–2304)")).initial("1").build(),
