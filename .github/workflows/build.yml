@@ -586,13 +586,7 @@ jobs:
                               DialogAction.customClick((r, a) -> {
                                   if (a instanceof Player p) {
                                       p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 0.9f);
-                                      Bukkit.getScheduler().runTask(plugin, () -> {
-                                          if (returnMode != null && returnMode != AhSortMode.DEFAULT) {
-                                              openSortedAhView(p, returnPage, returnMode);
-                                          } else {
-                                              p.performCommand("ah");
-                                          }
-                                      });
+                                      Bukkit.getScheduler().runTask(plugin, () -> openSortedAhView(p, returnPage, returnMode != null ? returnMode : AhSortMode.DEFAULT));
                                   }
                               }, ClickCallback.Options.builder().uses(1).build())
                       );
@@ -605,11 +599,7 @@ jobs:
                                   if (a instanceof Player p) {
                                       Bukkit.getScheduler().runTask(plugin, () -> {
                                           executeDirectAhPurchase(p, ref, "[AH] ");
-                                          if (returnMode != null && returnMode != AhSortMode.DEFAULT) {
-                                              openSortedAhView(p, returnPage, returnMode);
-                                          } else {
-                                              p.performCommand("ah");
-                                          }
+                                          openSortedAhView(p, returnPage, returnMode != null ? returnMode : AhSortMode.DEFAULT);
                                       });
                                   }
                               }, ClickCallback.Options.builder().uses(1).build())
@@ -3503,8 +3493,7 @@ jobs:
 
               private void openAhForPlayer(Player player, int page) {
                   AhSortMode mode = ahSortModes.getOrDefault(player.getUniqueId(), AhSortMode.DEFAULT);
-                  if (mode == AhSortMode.DEFAULT) { player.closeInventory(); Bukkit.getScheduler().runTask(plugin, () -> player.performCommand("ah")); }
-                  else openSortedAhView(player, page, mode);
+                  openSortedAhView(player, page, mode);
               }
 
               private void openSortedAhView(Player player, int page, AhSortMode mode) {
@@ -3516,7 +3505,7 @@ jobs:
                   int perPage = 45, maxPages = Math.max(1, (int) Math.ceil((double) listings.size() / perPage));
                   int safePage = Math.max(0, Math.min(page, maxPages - 1));
                   SortedAhHolder holder = new SortedAhHolder(safePage, mode);
-                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Auction House • " + (mode == AhSortMode.HIGHEST_TO_LOWEST ? "High -> Low" : "Low -> High") + " (" + (safePage + 1) + "/" + maxPages + ")", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
+                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Auction House - Page " + (safePage + 1) + "/" + maxPages, NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
                   holder.inv = inv;
 
                   int start = safePage * perPage, end = Math.min(start + perPage, listings.size());
@@ -3533,7 +3522,7 @@ jobs:
                       if (!hasPriceLine) {
                           lore.add(Component.empty());
                           lore.add(Component.text("Price: ", NamedTextColor.GRAY).append(Component.text(formatMoney(ref.totalPrice()), NamedTextColor.GREEN, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false));
-                          lore.add(Component.text("Click to buy", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false));
+                          lore.add((ref.sellerUuid() != null && ref.sellerUuid().equals(player.getUniqueId())) ? Component.text("Your listing - click to remove", NamedTextColor.RED).decoration(TextDecoration.ITALIC, false) : Component.text("Click to buy", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false));
                       }
                       meta.lore(lore); display.setItemMeta(meta);
                       int slot = i - start; inv.setItem(slot, display); holder.slotListings.put(slot, ref);
@@ -3586,12 +3575,7 @@ jobs:
                   String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
                   if ("SHULKER_PREV_BACK".equals(act)) {
                       player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
-                      if (holder.returnMode != null && holder.returnMode != AhSortMode.DEFAULT) {
-                          openSortedAhView(player, holder.returnPage, holder.returnMode);
-                      } else {
-                          player.closeInventory();
-                          Bukkit.getScheduler().runTask(plugin, () -> player.performCommand("ah"));
-                      }
+                      openSortedAhView(player, holder.returnPage, holder.returnMode != null ? holder.returnMode : AhSortMode.DEFAULT);
                   }
               }
 
@@ -3619,8 +3603,7 @@ jobs:
                           case "SAH_FILTER" -> {
                               AhSortMode next = holder.mode.next();
                               ahSortModes.put(player.getUniqueId(), next);
-                              if (next == AhSortMode.DEFAULT) { player.closeInventory(); Bukkit.getScheduler().runTask(plugin, () -> player.performCommand("ah")); }
-                              else openSortedAhView(player, 0, next);
+                              openSortedAhView(player, 0, next);
                           }
                       }
                       return;
@@ -4014,8 +3997,8 @@ jobs:
                       if (parts.length >= 2 && (parts[1].equalsIgnoreCase("add") || parts[1].equalsIgnoreCase("admin"))) { event.setCancelled(true); handleAdminBulkAhAdd(p, parts); return; }
                       if (parts.length >= 3 && handleAhListAutoMatchOrders(p, parts)) { event.setCancelled(true); return; }
                       if (parts.length == 1) {
-                          AhSortMode mode = ahSortModes.getOrDefault(p.getUniqueId(), AhSortMode.DEFAULT);
-                          if (mode != AhSortMode.DEFAULT) { event.setCancelled(true); openSortedAhView(p, 0, mode); }
+                          event.setCancelled(true);
+                          openSortedAhView(p, 0, ahSortModes.getOrDefault(p.getUniqueId(), AhSortMode.DEFAULT));
                       }
                       return;
                   }
