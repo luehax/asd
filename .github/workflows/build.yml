@@ -571,6 +571,39 @@ jobs:
                   return true;
               }
 
+              private boolean canReceivePaymentFromCore(UUID sender, UUID target) {
+                  Plugin core = Bukkit.getPluginManager().getPlugin("StrudSMPCore");
+                  if (core != null && core.isEnabled()) {
+                      try {
+                          Object res = core.getClass().getMethod("canReceivePayment", UUID.class, UUID.class).invoke(core, sender, target);
+                          if (res instanceof Boolean b) return b;
+                      } catch (Exception ignored) {}
+                  }
+                  return true;
+              }
+
+              private boolean hasPayAlertsFromCore(UUID target) {
+                  Plugin core = Bukkit.getPluginManager().getPlugin("StrudSMPCore");
+                  if (core != null && core.isEnabled()) {
+                      try {
+                          Object res = core.getClass().getMethod("hasPayAlerts", UUID.class).invoke(core, target);
+                          if (res instanceof Boolean b) return b;
+                      } catch (Exception ignored) {}
+                  }
+                  return true;
+              }
+
+              private boolean canPayFromFriends(UUID target, UUID sender) {
+                  Plugin fr = Bukkit.getPluginManager().getPlugin("StrudFriends");
+                  if (fr != null && fr.isEnabled()) {
+                      try {
+                          Object res = fr.getClass().getMethod("canPay", UUID.class, UUID.class).invoke(fr, target, sender);
+                          if (res instanceof Boolean b) return b;
+                      } catch (Exception ignored) {}
+                  }
+                  return true;
+              }
+
               private void openAhConfirmDialog(Player player, AhListingRef ref, int returnPage, AhSortMode returnMode) {
                   if (player == null || !player.isOnline() || ref == null) return;
                   Bukkit.getScheduler().runTask(plugin, () -> {
@@ -4423,7 +4456,7 @@ jobs:
                   }
                   if (base.equals("/bal") || base.equals("/balance") || base.equals("/strudeconomy:bal") || base.equals("/strudeconomy:balance")) { event.setCancelled(true); handleExactBalanceCommand(p, parts); return; }
                   if (base.equals("/shop") || base.equals("/strudeconomy:shop")) { event.setCancelled(true); openPreferredShop(p); return; }
-                  if (base.equals("/pay") || base.equals("/strudeconomy:pay") || base.equals("/sendmoney")) { event.setCancelled(true); handleOfflineCapablePay(p, Arrays.copyOfRange(parts, 1, parts.length)); return; }
+                  if (base.equals("/pay") || base.equals("/epay") || base.equals("/strudeconomy:pay") || base.equals("/sendmoney")) { if (event.isCancelled()) return; event.setCancelled(true); handleOfflineCapablePay(p, Arrays.copyOfRange(parts, 1, parts.length)); return; }
                   if (base.equals("/itemshop") || base.equals("/serveritemshop") || base.equals("/ishop") || base.equals("/strudeconomy:itemshop")) { event.setCancelled(true); handleItemShopCommand(p, Arrays.copyOfRange(parts, 1, parts.length)); return; }
                   if (base.equals("/regear") || base.equals("/regears") || base.equals("/regearkit") || base.equals("/strudeconomy:regear")) { event.setCancelled(true); openRegearHub(p); return; }
                   if (base.equals("/orders") || base.equals("/order") || base.equals("/strudeconomy:orders") || base.equals("/strudeconomy:order")) { event.setCancelled(true); openOrdersMain(p); return; }
@@ -4466,6 +4499,17 @@ jobs:
                       sender.sendMessage(Component.text("[Pay] You cannot pay yourself!", NamedTextColor.RED));
                       return;
                   }
+                  String targetName = target.getName() != null ? target.getName() : args[0];
+                  if (!canReceivePaymentFromCore(sender.getUniqueId(), target.getUniqueId())) {
+                      sender.playSound(sender.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                      sender.sendMessage(Component.text("[Pay] " + targetName + " is not accepting payments right now.", NamedTextColor.RED));
+                      return;
+                  }
+                  if (!canPayFromFriends(target.getUniqueId(), sender.getUniqueId())) {
+                      sender.playSound(sender.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                      sender.sendMessage(Component.text("[Pay] " + targetName + " has disabled payments from you.", NamedTextColor.RED));
+                      return;
+                  }
                   long amount;
                   try {
                       amount = parseMoneyInput(args[1]);
@@ -4480,18 +4524,19 @@ jobs:
                       return;
                   }
                   depositMoney(target.getUniqueId(), amount);
-                  String targetName = target.getName() != null ? target.getName() : args[0];
                   sender.playSound(sender.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.4f);
                   if (online != null && online.isOnline()) {
                       sender.sendMessage(Component.text("[Pay] ", NamedTextColor.GREEN)
                               .append(Component.text("Sent ", NamedTextColor.GRAY))
                               .append(Component.text(formatMoney(amount), NamedTextColor.GOLD, TextDecoration.BOLD))
                               .append(Component.text(" to " + targetName + "!", NamedTextColor.GRAY)));
-                      online.playSound(online.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.4f);
-                      online.sendMessage(Component.text("[Pay] ", NamedTextColor.GREEN)
-                              .append(Component.text("Received ", NamedTextColor.GRAY))
-                              .append(Component.text(formatMoney(amount), NamedTextColor.GOLD, TextDecoration.BOLD))
-                              .append(Component.text(" from " + sender.getName() + "!", NamedTextColor.GRAY)));
+                      if (hasPayAlertsFromCore(target.getUniqueId())) {
+                          online.playSound(online.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.4f);
+                          online.sendMessage(Component.text("[Pay] ", NamedTextColor.GREEN)
+                                  .append(Component.text("Received ", NamedTextColor.GRAY))
+                                  .append(Component.text(formatMoney(amount), NamedTextColor.GOLD, TextDecoration.BOLD))
+                                  .append(Component.text(" from " + sender.getName() + "!", NamedTextColor.GRAY)));
+                      }
                   } else {
                       sender.sendMessage(Component.text("[Pay] ", NamedTextColor.GREEN)
                               .append(Component.text("Sent ", NamedTextColor.GRAY))
