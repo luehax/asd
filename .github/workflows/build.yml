@@ -65,7 +65,6 @@ jobs:
           import io.papermc.paper.registry.data.dialog.action.DialogAction;
           import io.papermc.paper.registry.data.dialog.body.DialogBody;
           import io.papermc.paper.registry.data.dialog.input.DialogInput;
-          import io.papermc.paper.registry.data.dialog.input.SingleOptionDialogInput;
           import io.papermc.paper.registry.data.dialog.type.DialogType;
           import net.kyori.adventure.text.Component;
           import net.kyori.adventure.text.event.ClickCallback;
@@ -1318,6 +1317,10 @@ jobs:
               }
 
               public void openEnchantPickerDialog(Player player, int targetShopSlot, QuickShopEntry draft, boolean forOrder) {
+                  openEnchantPickerDialog(player, targetShopSlot, draft, forOrder, false);
+              }
+
+              private void openEnchantPickerDialog(Player player, int targetShopSlot, QuickShopEntry draft, boolean forOrder, boolean fromDialog) {
                   List<Enchantment> applicable = getApplicableEnchantments(draft.material);
                   if (applicable.isEmpty()) {
                       if (forOrder) openCreateOrderConfirmDialog(player, draft);
@@ -1326,66 +1329,100 @@ jobs:
                       return;
                   }
 
-                  player.closeInventory();
-                  Bukkit.getScheduler().runTask(plugin, () -> {
+                  Runnable showTask = () -> {
                       if (!player.isOnline()) return;
 
-                      List<DialogInput> inputs = new ArrayList<>();
+                      List<ActionButton> gridButtons = new ArrayList<>();
+                      int maxButtons = 95;
+
                       for (Enchantment ench : applicable) {
+                          if (gridButtons.size() >= maxButtons) break;
                           String key = ench.getKey().getKey();
                           int currentLvl = draft.enchants.getOrDefault(key, 0);
                           int maxLvl = Math.max(1, Math.min(5, ench.getMaxLevel()));
                           boolean isCurse = key.contains("curse");
 
-                          List<SingleOptionDialogInput.OptionEntry> entries = new ArrayList<>();
-                          entries.add(SingleOptionDialogInput.OptionEntry.create("0", Component.text("Off", NamedTextColor.GRAY), currentLvl == 0));
-                          for (int lvl = 1; lvl <= maxLvl; lvl++) {
-                              entries.add(SingleOptionDialogInput.OptionEntry.create(
-                                      String.valueOf(lvl),
-                                      Component.text(toRoman(lvl), isCurse ? NamedTextColor.RED : NamedTextColor.GREEN),
-                                      currentLvl == lvl
-                              ));
+                          boolean conflicts = false;
+                          for (String selKey : draft.enchants.keySet()) {
+                              if (selKey.equals(key)) continue;
+                              Enchantment selEnch = resolveEnchant(selKey);
+                              if (selEnch != null && selEnch.conflictsWith(ench)) { conflicts = true; break; }
                           }
 
-                          inputs.add(DialogInput.singleOption(
-                                  "ench_" + key,
-                                  Component.text(formatEnchantName(ench), isCurse ? NamedTextColor.RED : NamedTextColor.WHITE),
-                                  entries
-                          ).width(220).build());
+                          NamedTextColor labelColor = (currentLvl > 0) ? NamedTextColor.GREEN : (isCurse ? NamedTextColor.RED : NamedTextColor.WHITE);
+                          String baseName = formatEnchantName(ench);
+                          String displayName = (maxLvl > 1 && currentLvl > 0) ? (baseName + " " + toRoman(currentLvl)) : (maxLvl > 1 ? (baseName + " I") : baseName);
+
+                          gridButtons.add(ActionButton.create(Component.text(displayName, labelColor), null, 150,
+                                  DialogAction.customClick((r, a) -> {
+                                      if (a instanceof Player p) {
+                                          if (draft.enchants.containsKey(key)) draft.enchants.remove(key);
+                                          else { removeConflictingEnchants(draft, ench); draft.enchants.put(key, 1); }
+                                          openEnchantPickerDialog(p, targetShopSlot, draft, forOrder, true);
+                                      }
+                                  }, ClickCallback.Options.builder().uses(1).build())));
+
+                          for (int lvl = 1; lvl <= 5; lvl++) {
+                              if (lvl <= maxLvl) {
+                                  final int targetLvl = lvl;
+                                  NamedTextColor numColor = (currentLvl == targetLvl) ? NamedTextColor.GREEN : (conflicts ? NamedTextColor.RED : NamedTextColor.WHITE);
+                                  gridButtons.add(ActionButton.create(Component.text(toRoman(targetLvl), numColor), null, 34,
+                                          DialogAction.customClick((r, a) -> {
+                                              if (a instanceof Player p) {
+                                                  if (draft.enchants.getOrDefault(key, 0) == targetLvl) draft.enchants.remove(key);
+                                                  else { removeConflictingEnchants(draft, ench); draft.enchants.put(key, targetLvl); }
+                                                  openEnchantPickerDialog(p, targetShopSlot, draft, forOrder, true);
+                                              }
+                                          }, ClickCallback.Options.builder().uses(1).build())));
+                              } else {
+                                  gridButtons.add(ActionButton.create(Component.text(" ", NamedTextColor.DARK_GRAY), null, 34,
+                                          DialogAction.customClick((r, a) -> {
+                                              if (a instanceof Player p) openEnchantPickerDialog(p, targetShopSlot, draft, forOrder, true);
+                                          }, ClickCallback.Options.builder().uses(1).build())));
+                              }
+                          }
                       }
 
-                      ActionButton continueBtn = ActionButton.create(Component.text("Continue", NamedTextColor.GREEN), null, 150,
-                              DialogAction.customClick((response, audience) -> {
-                                  if (audience instanceof Player p) {
+                      ActionButton backBtn = ActionButton.create(Component.text("Back to Items", NamedTextColor.WHITE), null, 155,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openQuickShopItemPicker(p, targetShopSlot, 0, "", forOrder));
+                              }, ClickCallback.Options.builder().uses(1).build()));
+
+                      ActionButton skipBtn = ActionButton.create(Component.text("Skip Enchantments", NamedTextColor.YELLOW), null, 155,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p) {
                                       draft.enchants.clear();
-                                      for (Enchantment ench : applicable) {
-                                          String key = ench.getKey().getKey();
-                                          String val = response.getText("ench_" + key);
-                                          int lvl = 0;
-                                          try { if (val != null) lvl = Integer.parseInt(val.trim()); } catch (Exception ignored) {}
-                                          if (lvl > 0) {
-                                              removeConflictingEnchants(draft, ench);
-                                              draft.enchants.put(key, Math.min(lvl, ench.getMaxLevel()));
-                                          }
-                                      }
                                       if (forOrder) Bukkit.getScheduler().runTask(plugin, () -> openCreateOrderConfirmDialog(p, draft));
                                       else if (draft.material.getMaxStackSize() > 1) Bukkit.getScheduler().runTask(plugin, () -> openQuickShopAmountDialog(p, targetShopSlot, draft));
                                       else Bukkit.getScheduler().runTask(plugin, () -> finalizeQuickShopEntry(p, targetShopSlot, draft));
                                   }
                               }, ClickCallback.Options.builder().uses(1).build()));
 
-                      ActionButton backBtn = ActionButton.create(Component.text("Back to Items", NamedTextColor.RED), null, 150,
+                      ActionButton continueBtn = ActionButton.create(Component.text("Continue", NamedTextColor.GREEN), null, 160,
                               DialogAction.customClick((r, a) -> {
-                                  if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openQuickShopItemPicker(p, targetShopSlot, 0, "", forOrder));
+                                  if (a instanceof Player p) {
+                                      if (forOrder) Bukkit.getScheduler().runTask(plugin, () -> openCreateOrderConfirmDialog(p, draft));
+                                      else if (draft.material.getMaxStackSize() > 1) Bukkit.getScheduler().runTask(plugin, () -> openQuickShopAmountDialog(p, targetShopSlot, draft));
+                                      else Bukkit.getScheduler().runTask(plugin, () -> finalizeQuickShopEntry(p, targetShopSlot, draft));
+                                  }
                               }, ClickCallback.Options.builder().uses(1).build()));
+
+                      gridButtons.add(backBtn);
+                      gridButtons.add(skipBtn);
 
                       ItemStack preview = buildConfiguredPreviewStack(draft);
                       player.showDialog(Dialog.create(b -> b.empty()
                               .base(DialogBase.builder(Component.text("Choose Enchantments", NamedTextColor.WHITE))
-                                      .body(List.of(DialogBody.item(preview).description(DialogBody.plainMessage(Component.text("Click any enchantment to cycle its level, then click Continue.", NamedTextColor.GRAY))).build()))
-                                      .inputs(inputs).build())
-                              .type(DialogType.confirmation(continueBtn, backBtn))));
-                  });
+                                      .afterAction(DialogBase.DialogAfterAction.NONE)
+                                      .body(List.of(DialogBody.item(preview).build())).build())
+                              .type(DialogType.multiAction(gridButtons).exitAction(continueBtn).columns(6).build())));
+                  };
+                  if (fromDialog) {
+                      showTask.run();
+                  } else {
+                      player.closeInventory();
+                      Bukkit.getScheduler().runTask(plugin, showTask);
+                  }
               }
 
               private void removeConflictingEnchants(QuickShopEntry draft, Enchantment incoming) {
@@ -2104,76 +2141,111 @@ jobs:
               }
 
               public void openServerShopEnchantDialog(Player player, QuickShopEntry draft) {
+                  openServerShopEnchantDialog(player, draft, false);
+              }
+
+              private void openServerShopEnchantDialog(Player player, QuickShopEntry draft, boolean fromDialog) {
                   List<Enchantment> applicable = getApplicableEnchantments(draft.material);
                   if (applicable.isEmpty()) {
                       openServerItemShop(player);
                       return;
                   }
-                  player.closeInventory();
-                  Bukkit.getScheduler().runTask(plugin, () -> {
+                  Runnable showTask = () -> {
                       if (!player.isOnline()) return;
 
-                      List<DialogInput> inputs = new ArrayList<>();
+                      List<ActionButton> gridButtons = new ArrayList<>();
+                      int maxButtons = 95;
+
                       for (Enchantment ench : applicable) {
+                          if (gridButtons.size() >= maxButtons) break;
                           String key = ench.getKey().getKey();
                           int currentLvl = draft.enchants.getOrDefault(key, 0);
                           int maxLvl = Math.max(1, Math.min(5, ench.getMaxLevel()));
                           boolean isCurse = key.contains("curse");
 
-                          List<SingleOptionDialogInput.OptionEntry> entries = new ArrayList<>();
-                          entries.add(SingleOptionDialogInput.OptionEntry.create("0", Component.text("Off", NamedTextColor.GRAY), currentLvl == 0));
-                          for (int lvl = 1; lvl <= maxLvl; lvl++) {
-                              entries.add(SingleOptionDialogInput.OptionEntry.create(
-                                      String.valueOf(lvl),
-                                      Component.text(toRoman(lvl), isCurse ? NamedTextColor.RED : NamedTextColor.GREEN),
-                                      currentLvl == lvl
-                              ));
+                          boolean conflicts = false;
+                          for (String selKey : draft.enchants.keySet()) {
+                              if (selKey.equals(key)) continue;
+                              Enchantment selEnch = resolveEnchant(selKey);
+                              if (selEnch != null && selEnch.conflictsWith(ench)) { conflicts = true; break; }
                           }
 
-                          inputs.add(DialogInput.singleOption(
-                                  "ench_" + key,
-                                  Component.text(formatEnchantName(ench), isCurse ? NamedTextColor.RED : NamedTextColor.WHITE),
-                                  entries
-                          ).width(220).build());
+                          NamedTextColor labelColor = (currentLvl > 0) ? NamedTextColor.GREEN : (isCurse ? NamedTextColor.RED : NamedTextColor.WHITE);
+                          String baseName = formatEnchantName(ench);
+                          String displayName = (maxLvl > 1 && currentLvl > 0) ? (baseName + " " + toRoman(currentLvl)) : (maxLvl > 1 ? (baseName + " I") : baseName);
+
+                          gridButtons.add(ActionButton.create(Component.text(displayName, labelColor), null, 150,
+                                  DialogAction.customClick((r, a) -> {
+                                      if (a instanceof Player p) {
+                                          if (draft.enchants.containsKey(key)) draft.enchants.remove(key);
+                                          else { removeConflictingEnchants(draft, ench); draft.enchants.put(key, 1); }
+                                          openServerShopEnchantDialog(p, draft, true);
+                                      }
+                                  }, ClickCallback.Options.builder().uses(1).build())));
+
+                          for (int lvl = 1; lvl <= 5; lvl++) {
+                              if (lvl <= maxLvl) {
+                                  final int targetLvl = lvl;
+                                  NamedTextColor numColor = (currentLvl == targetLvl) ? NamedTextColor.GREEN : (conflicts ? NamedTextColor.RED : NamedTextColor.WHITE);
+                                  gridButtons.add(ActionButton.create(Component.text(toRoman(targetLvl), numColor), null, 34,
+                                          DialogAction.customClick((r, a) -> {
+                                              if (a instanceof Player p) {
+                                                  if (draft.enchants.getOrDefault(key, 0) == targetLvl) draft.enchants.remove(key);
+                                                  else { removeConflictingEnchants(draft, ench); draft.enchants.put(key, targetLvl); }
+                                                  openServerShopEnchantDialog(p, draft, true);
+                                              }
+                                          }, ClickCallback.Options.builder().uses(1).build())));
+                              } else {
+                                  gridButtons.add(ActionButton.create(Component.text(" ", NamedTextColor.DARK_GRAY), null, 34,
+                                          DialogAction.customClick((r, a) -> {
+                                              if (a instanceof Player p) openServerShopEnchantDialog(p, draft, true);
+                                          }, ClickCallback.Options.builder().uses(1).build())));
+                              }
+                          }
                       }
 
-                      ActionButton saveBtn = ActionButton.create(Component.text("Save Preset", NamedTextColor.GREEN), null, 150,
-                              DialogAction.customClick((response, audience) -> {
-                                  if (audience instanceof Player p) {
+                      ActionButton clearBtn = ActionButton.create(Component.text("Clear Enchants", NamedTextColor.RED), null, 155,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p) {
                                       draft.enchants.clear();
-                                      for (Enchantment ench : applicable) {
-                                          String key = ench.getKey().getKey();
-                                          String val = response.getText("ench_" + key);
-                                          int lvl = 0;
-                                          try { if (val != null) lvl = Integer.parseInt(val.trim()); } catch (Exception ignored) {}
-                                          if (lvl > 0) {
-                                              removeConflictingEnchants(draft, ench);
-                                              draft.enchants.put(key, Math.min(lvl, ench.getMaxLevel()));
-                                          }
-                                      }
-                                      savePlayerItemShopPreset(p.getUniqueId(), draft);
-                                      long newCost = getServerShopTotalPrice(draft);
-                                      p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.4f);
-                                      p.sendMessage(Component.text("[ItemShop] Saved your custom " + formatMat(draft.material) + " preset (" + formatMoney(newCost) + ")! Left-click it to buy.", NamedTextColor.GREEN));
-                                      Bukkit.getScheduler().runTask(plugin, () -> openServerItemShop(p));
+                                      openServerShopEnchantDialog(p, draft, true);
                                   }
                               }, ClickCallback.Options.builder().uses(1).build()));
 
-                      ActionButton cancelBtn = ActionButton.create(Component.text("Cancel", NamedTextColor.RED), null, 150,
+                      ActionButton cancelBtn = ActionButton.create(Component.text("Cancel", NamedTextColor.WHITE), null, 155,
                               DialogAction.customClick((r, a) -> {
                                   if (a instanceof Player p) Bukkit.getScheduler().runTask(plugin, () -> openServerItemShop(p));
                               }, ClickCallback.Options.builder().uses(1).build()));
 
-                      ItemStack preview = buildConfiguredPreviewStack(draft);
                       long totalCost = getServerShopTotalPrice(draft);
-                      Component costLine = Component.text("Current Preset Cost: ", NamedTextColor.GRAY)
+                      ActionButton saveBtn = ActionButton.create(Component.text("Save Preset (" + formatMoney(totalCost) + ")", NamedTextColor.GREEN), null, 175,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p) {
+                                      savePlayerItemShopPreset(p.getUniqueId(), draft);
+                                      p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.4f);
+                                      p.sendMessage(Component.text("[ItemShop] Saved your custom " + formatMat(draft.material) + " preset! Left-click it to buy.", NamedTextColor.GREEN));
+                                      Bukkit.getScheduler().runTask(plugin, () -> openServerItemShop(p));
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build()));
+
+                      gridButtons.add(clearBtn);
+                      gridButtons.add(cancelBtn);
+
+                      ItemStack preview = buildConfiguredPreviewStack(draft);
+                      Component costLine = Component.text("Preset Cost: ", NamedTextColor.GRAY)
                               .append(Component.text(formatMoney(totalCost), NamedTextColor.GREEN, TextDecoration.BOLD));
                       player.showDialog(Dialog.create(b -> b.empty()
                               .base(DialogBase.builder(Component.text("Customize " + formatMat(draft.material), NamedTextColor.WHITE))
-                                      .body(List.of(DialogBody.item(preview).description(DialogBody.plainMessage(costLine)).build()))
-                                      .inputs(inputs).build())
-                              .type(DialogType.confirmation(saveBtn, cancelBtn))));
-                  });
+                                      .afterAction(DialogBase.DialogAfterAction.NONE)
+                                      .body(List.of(DialogBody.item(preview).description(DialogBody.plainMessage(costLine)).build())).build())
+                              .type(DialogType.multiAction(gridButtons).exitAction(saveBtn).columns(6).build())));
+                  };
+                  if (fromDialog) {
+                      showTask.run();
+                  } else {
+                      player.closeInventory();
+                      Bukkit.getScheduler().runTask(plugin, showTask);
+                  }
               }
 
               public void openServerShopAmountDialog(Player player, QuickShopEntry draft) {
