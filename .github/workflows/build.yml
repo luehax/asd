@@ -72,6 +72,7 @@ jobs:
           import net.kyori.adventure.text.format.TextDecoration;
           import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
           import org.bukkit.Bukkit;
+          import org.bukkit.Location;
           import org.bukkit.Material;
           import org.bukkit.NamespacedKey;
           import org.bukkit.OfflinePlayer;
@@ -85,6 +86,7 @@ jobs:
           import org.bukkit.configuration.ConfigurationSection;
           import org.bukkit.configuration.file.YamlConfiguration;
           import org.bukkit.enchantments.Enchantment;
+          import org.bukkit.entity.Item;
           import org.bukkit.entity.Player;
           import org.bukkit.event.EventHandler;
           import org.bukkit.event.EventPriority;
@@ -98,7 +100,9 @@ jobs:
           import org.bukkit.event.player.PlayerCommandPreprocessEvent;
           import org.bukkit.event.player.PlayerItemHeldEvent;
           import org.bukkit.event.player.PlayerJoinEvent;
+          import org.bukkit.event.player.PlayerQuitEvent;
           import org.bukkit.event.player.PlayerSwapHandItemsEvent;
+          import org.bukkit.event.player.PlayerToggleSneakEvent;
           import org.bukkit.inventory.Inventory;
           import org.bukkit.inventory.InventoryHolder;
           import org.bukkit.inventory.ItemFlag;
@@ -113,6 +117,8 @@ jobs:
           import org.bukkit.persistence.PersistentDataType;
           import org.bukkit.plugin.Plugin;
           import org.bukkit.plugin.java.JavaPlugin;
+          import org.bukkit.scheduler.BukkitTask;
+          import org.bukkit.util.Vector;
 
           import java.io.File;
           import java.io.IOException;
@@ -173,6 +179,9 @@ jobs:
               private final Map<UUID, AhSortMode> ahSortModes = new HashMap<>();
               private final Map<UUID, PendingAhBuy> pendingAhBuys = new HashMap<>();
               private final Map<UUID, AdminAhState> adminAhStates = new HashMap<>();
+              private final Set<UUID> orderDropModePlayers = new HashSet<>();
+              private final Map<UUID, BukkitTask> activeOrderDropTasks = new HashMap<>();
+              private final Map<UUID, String> activeOrderDropIds = new HashMap<>();
 
               private record SaleRecord(long timestampMs, double unitPrice, int quantity, String buyerId, String sellerId) {}
               private record PendingAhBuy(Material material, int clickedAmount, long loreTotalPrice, int invCountBefore, String sellerId, long timestampMs) {}
@@ -5049,8 +5058,31 @@ jobs:
                   display.setItemMeta(meta); inv.setItem(10, display);
 
                   long refund = (long) o.remaining() * o.pricePerItem;
+                  boolean dropMode = orderDropModePlayers.contains(player.getUniqueId());
+                  int availCount = countCollected(o);
                   inv.setItem(13, menuBtn(Material.RED_TERRACOTTA, "Cancel", List.of("Click to cancel this order", "Refunds " + formatMoney(refund) + " for undelivered items"), "CANCEL_ORDER"));
-                  inv.setItem(15, menuBtn(Material.CHEST, "Collect", List.of("Click to collect items", "Available: " + countCollected(o) + " items"), "COLLECT_ORDER"));
+                  inv.setItem(15, menuBtn(Material.CHEST, "Collect",
+                          List.of(
+                                  dropMode ? "Click to shoot items out of your head" : "Click to collect items into your inventory",
+                                  "Available: " + String.format(Locale.US, "%,d", availCount) + " items",
+                                  "Mode: " + (dropMode ? "Shoot Out / Drop" : "Inventory")
+                          ), "COLLECT_ORDER"));
+                  inv.setItem(16, menuBtn(
+                          dropMode ? Material.DISPENSER : Material.DROPPER,
+                          dropMode ? "Drop Mode: ON (Shoot Out)" : "Drop Mode: OFF (Inventory)",
+                          dropMode
+                                  ? List.of(
+                                          "Collect closes the menu & shoots stacks",
+                                          "straight out of your head where you aim!",
+                                          "Press SHIFT anytime to pause the stream.",
+                                          "Click to switch back to Inventory Mode"
+                                  )
+                                  : List.of(
+                                          "Items go into your inventory (up to what fits)",
+                                          "Click to enable Shoot-Out / Drop Mode",
+                                          "Great for aiming into hoppers or water streams!"
+                                  ),
+                          "TOGGLE_ORDER_DROP"));
                   inv.setItem(22, menuBtn(Material.ARROW, "Back", List.of("Return to Your Orders"), "YOUR_ORDERS"));
                   player.openInventory(inv);
               }
@@ -5179,7 +5211,17 @@ jobs:
                           case "YOUR_ORDERS" -> openYourOrders(player);
                           case "CREATE_ORDER" -> openQuickShopItemPicker(player, -1, 0, "", true);
                           case "BACK_MAIN" -> openOrdersMain(player);
+                          case "TOGGLE_ORDER_DROP" -> {
+                              UUID pid = player.getUniqueId();
+                              if (orderDropModePlayers.contains(pid)) orderDropModePlayers.remove(pid);
+                              else orderDropModePlayers.add(pid);
+                              saveAdminSettings();
+                              BuyOrder o = orders.get(holder.editOrderId);
+                              if (o != null) openEditOrder(player, o);
+                              else openYourOrders(player);
+                          }
                           case "CANCEL_ORDER" -> {
+                              stopShootingOrderItems(player, true);
                               BuyOrder o = orders.get(holder.editOrderId);
                               if (o != null) {
                                   long refund = (long) o.remaining() * o.pricePerItem;
@@ -5201,10 +5243,15 @@ jobs:
                               BuyOrder o = orders.get(holder.editOrderId);
                               if (o != null) {
                                   if (o.collectedItems.isEmpty()) { player.sendMessage(Component.text("[Orders] No items ready to collect yet.", NamedTextColor.RED)); return; }
+                                  if (orderDropModePlayers.contains(player.getUniqueId())) {
+                                      player.closeInventory();
+                                      startShootingOrderItems(player, o);
+                                      return;
+                                  }
                                   int taken = collectIntoInventoryUpToFit(player, o);
                                   if (taken <= 0) {
                                       player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
-                                      player.sendMessage(Component.text("[Orders] Your inventory is full! Clear some space and click Collect again.", NamedTextColor.RED));
+                                      player.sendMessage(Component.text("[Orders] Your inventory is full! Clear space or enable Drop Mode (Shoot Out) to shoot items into a collector.", NamedTextColor.RED));
                                       return;
                                   }
                                   int leftInStorage = countCollected(o);
@@ -5230,6 +5277,108 @@ jobs:
                   if (holder.screen.equals("MAIN")) {
                       if (order.buyer.equals(player.getUniqueId())) { openEditOrder(player, order); return; }
                       deliverMatchingItemsAnyDurability(player, order);
+                  }
+              }
+
+              private void startShootingOrderItems(Player player, BuyOrder order) {
+                  UUID pid = player.getUniqueId();
+                  stopShootingOrderItems(player, true);
+                  if (order == null || order.collectedItems.isEmpty()) {
+                      player.sendMessage(Component.text("[Orders] No items ready to shoot.", NamedTextColor.RED));
+                      return;
+                  }
+                  final int[] totalShot = {0};
+                  final int[] ticks = {0};
+                  activeOrderDropIds.put(pid, order.id);
+                  player.sendMessage(Component.text("[Orders] ", NamedTextColor.LIGHT_PURPLE)
+                          .append(Component.text("Shooting " + String.format(Locale.US, "%,d", countCollected(order)) + "x " + formatMat(order.material) + " out of your head! ", NamedTextColor.GREEN))
+                          .append(Component.text("Aim at your collector — press SHIFT to pause.", NamedTextColor.YELLOW)));
+
+                  BukkitTask task = Bukkit.getScheduler().runTaskTimer(plugin, () -> {
+                      if (!player.isOnline() || player.isDead()) {
+                          stopShootingOrderItems(player, true);
+                          return;
+                      }
+                      if (!orders.containsKey(order.id) || order.collectedItems.isEmpty()) {
+                          stopShootingOrderItems(player, true);
+                          if (orders.containsKey(order.id) && order.remaining() <= 0 && order.collectedItems.isEmpty()) {
+                              orders.remove(order.id);
+                          }
+                          saveOrders();
+                          player.sendActionBar(Component.text("✔ Finished shooting " + String.format(Locale.US, "%,d", totalShot[0]) + "x " + formatMat(order.material) + "!", NamedTextColor.GREEN, TextDecoration.BOLD));
+                          player.sendMessage(Component.text("[Orders] ", NamedTextColor.LIGHT_PURPLE)
+                                  .append(Component.text("Finished shooting " + String.format(Locale.US, "%,d", totalShot[0]) + "x " + formatMat(order.material) + "!", NamedTextColor.GREEN)));
+                          return;
+                      }
+
+                      int stacksPerTick = 2;
+                      Location eye = player.getEyeLocation();
+                      Vector dir = eye.getDirection().normalize();
+                      Location spawnLoc = eye.clone().add(dir.clone().multiply(0.45));
+
+                      for (int s = 0; s < stacksPerTick && !order.collectedItems.isEmpty(); s++) {
+                          ItemStack stack = order.collectedItems.remove(0);
+                          if (stack == null || stack.getType().isAir() || stack.getAmount() <= 0) continue;
+                          Item dropped = player.getWorld().dropItem(spawnLoc, stack.clone());
+                          dropped.setVelocity(dir.clone().multiply(0.42));
+                          dropped.setPickupDelay(40);
+                          dropped.setThrower(pid);
+                          totalShot[0] += stack.getAmount();
+                      }
+
+                      ticks[0]++;
+                      if (ticks[0] % 3 == 1) {
+                          player.playSound(eye, Sound.BLOCK_DISPENSER_DISPENSE, 0.25f, 1.5f);
+                      }
+                      int left = countCollected(order);
+                      if (left <= 0) {
+                          stopShootingOrderItems(player, true);
+                          if (order.remaining() <= 0) orders.remove(order.id);
+                          saveOrders();
+                          player.sendActionBar(Component.text("✔ Finished shooting " + String.format(Locale.US, "%,d", totalShot[0]) + "x " + formatMat(order.material) + "!", NamedTextColor.GREEN, TextDecoration.BOLD));
+                          player.sendMessage(Component.text("[Orders] ", NamedTextColor.LIGHT_PURPLE)
+                                  .append(Component.text("Finished shooting " + String.format(Locale.US, "%,d", totalShot[0]) + "x " + formatMat(order.material) + "!", NamedTextColor.GREEN)));
+                      } else {
+                          player.sendActionBar(Component.text("✦ Shooting " + formatMat(order.material) + ": ", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD)
+                                  .append(Component.text(String.format(Locale.US, "%,d", left) + " left", NamedTextColor.GOLD, TextDecoration.BOLD))
+                                  .append(Component.text(" | Press SHIFT to pause", NamedTextColor.GRAY).decoration(TextDecoration.BOLD, false)));
+                          if (ticks[0] % 20 == 0) {
+                              saveOrders();
+                          }
+                      }
+                  }, 1L, 1L);
+                  activeOrderDropTasks.put(pid, task);
+              }
+
+              private void stopShootingOrderItems(Player player, boolean silent) {
+                  if (player == null) return;
+                  UUID pid = player.getUniqueId();
+                  BukkitTask task = activeOrderDropTasks.remove(pid);
+                  String orderId = activeOrderDropIds.remove(pid);
+                  if (task != null) {
+                      task.cancel();
+                      saveOrders();
+                      if (!silent && player.isOnline()) {
+                          BuyOrder o = orderId != null ? orders.get(orderId) : null;
+                          int left = o != null ? countCollected(o) : 0;
+                          player.sendActionBar(Component.text("⏸ Paused shooting items (" + String.format(Locale.US, "%,d", left) + " left)", NamedTextColor.YELLOW));
+                          player.sendMessage(Component.text("[Orders] ", NamedTextColor.LIGHT_PURPLE)
+                                  .append(Component.text("Paused shooting items! " + String.format(Locale.US, "%,d", left) + "x still stored safely in /orders -> Your Orders.", NamedTextColor.YELLOW)));
+                      }
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onOrderDropSneak(PlayerToggleSneakEvent event) {
+                  if (event.isSneaking() && activeOrderDropTasks.containsKey(event.getPlayer().getUniqueId())) {
+                      stopShootingOrderItems(event.getPlayer(), false);
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR)
+              public void onOrderDropQuit(PlayerQuitEvent event) {
+                  if (activeOrderDropTasks.containsKey(event.getPlayer().getUniqueId())) {
+                      stopShootingOrderItems(event.getPlayer(), true);
                   }
               }
 
@@ -5600,6 +5749,10 @@ jobs:
                   } else {
                       initDefaultRegearSupplyCatalog();
                   }
+                  orderDropModePlayers.clear();
+                  for (String uid : settingsConfig.getStringList("orderDropModePlayers")) {
+                      try { orderDropModePlayers.add(UUID.fromString(uid)); } catch (Exception ignored) {}
+                  }
               }
               private void saveAdminSettings() {
                   settingsConfig = new YamlConfiguration();
@@ -5617,6 +5770,9 @@ jobs:
                   for (Map.Entry<Material, Long> e : regearSinOverrides.entrySet()) settingsConfig.set("regearSinOverrides." + e.getKey().name(), e.getValue());
                   settingsConfig.set("regearSupplyCatalogCustomized", regearSupplyCatalogCustomized);
                   for (Map.Entry<Integer, Material> e : regearSupplyCatalog.entrySet()) settingsConfig.set("regearSupplyCatalog." + e.getKey(), e.getValue().name());
+                  List<String> dropModeIds = new ArrayList<>();
+                  for (UUID uid : orderDropModePlayers) dropModeIds.add(uid.toString());
+                  settingsConfig.set("orderDropModePlayers", dropModeIds);
                   try { settingsConfig.save(settingsFile); } catch (IOException ignored) {}
               }
               private void loadOrders() {
