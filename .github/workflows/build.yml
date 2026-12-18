@@ -3635,6 +3635,20 @@ jobs:
                       Bukkit.getScheduler().runTask(plugin, () -> openShulkerPreviewGui(player, shulkerCopy, null, retPage, retMode));
                       return;
                   }
+                  if (chosen.sellerUuid() != null && chosen.sellerUuid().equals(player.getUniqueId())) {
+                      if (removeAhListing(chosen)) {
+                          saveAhStoreIfPossible();
+                          ItemStack returned = stripHoverWorthLore(chosen.item());
+                          for (ItemStack rem : player.getInventory().addItem(returned).values()) {
+                              player.getWorld().dropItemNaturally(player.getLocation(), rem);
+                          }
+                          player.playSound(player.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.85f, 1.2f);
+                          player.sendMessage(Component.text("[AH] ", NamedTextColor.AQUA)
+                                  .append(Component.text("Removed your listing (" + returned.getAmount() + "x " + formatMat(returned.getType()) + ") and returned it to your inventory.", NamedTextColor.YELLOW)));
+                          openSortedAhView(player, holder.page, holder.mode);
+                      }
+                      return;
+                  }
                   if (hasAhConfirmEnabled(player.getUniqueId())) {
                       player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
                       openAhConfirmDialog(player, chosen, holder.page, holder.mode);
@@ -3835,6 +3849,8 @@ jobs:
                       return;
                   }
 
+                  if (isOwnListingLore(clicked)) return;
+
                   long clickedTotalPrice = parsePriceFromLore(clicked);
                   if (clickedTotalPrice <= 0L) return;
                   Material mat = clicked.getType(); long now = System.currentTimeMillis();
@@ -3850,6 +3866,9 @@ jobs:
                           }
                       }
                   }
+                  if (matchedRef != null && matchedRef.sellerUuid() != null && matchedRef.sellerUuid().equals(uuid)) {
+                      return;
+                  }
                   if (matchedRef != null && hasAhConfirmEnabled(uuid)) {
                       event.setCancelled(true);
                       player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
@@ -3861,6 +3880,16 @@ jobs:
                   Bukkit.getScheduler().runTaskLater(plugin, () -> { if (player.isOnline()) finalizePendingNormalAhBuy(player, balBefore); }, 1L);
               }
 
+              private boolean isOwnListingLore(ItemStack item) {
+                  if (item == null || !item.hasItemMeta() || !item.getItemMeta().hasLore()) return false;
+                  for (Component line : item.getItemMeta().lore()) {
+                      String plain = PlainTextComponentSerializer.plainText().serialize(line).toLowerCase(Locale.ROOT);
+                      if (plain.contains("your listing") || plain.contains("click to remove") || plain.contains("click to cancel")) {
+                          return true;
+                      }
+                  }
+                  return false;
+              }
               private long parsePriceFromLore(ItemStack item) {
                   if (item == null || !item.hasItemMeta() || !item.getItemMeta().hasLore()) return -1L;
                   for (Component line : item.getItemMeta().lore()) {
