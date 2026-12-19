@@ -39,6 +39,12 @@ jobs:
               adds.append('  itemshop:\n    description: Open Item Shop\n    usage: /itemshop [increase|markup|enchantmarkup|setitem|resetitem|reset|info]\n    aliases: [serveritemshop, ishop]\n')
           if '\n  regear:' not in txt:
               adds.append('  regear:\n    description: Open Custom Regear Shulkers (Sins)\n    usage: /regear\n    aliases: [regears, regearkit]\n')
+          if '\n  disposal:' not in txt:
+              adds.append('  disposal:\n    description: Open Disposal (Banned Players Loot) or adjust disposal prices (OP)\n    usage: /disposal [increase|markup|edit|info|reset]\n    aliases: [seized, confiscated, bannedloot]\n')
+          if '\n  wipe:' not in txt:
+              adds.append('  wipe:\n    description: OP-only wipe player money forever and move all inventory & EC loot to /disposal\n    usage: /wipe <player>\n    aliases: [wipeplayer]\n')
+          if '\n  enchantprice:' not in txt:
+              adds.append('  enchantprice:\n    description: OP-only global & standalone enchanted gear price markup/markdown\n    usage: /enchantprice <info|increase|mult|item|ah|reset>\n    aliases: [eprice, ep]\n')
           if adds:
               block = ''.join(adds)
               if 'commands:\n' in txt:
@@ -132,8 +138,8 @@ jobs:
 
               private static volatile StrudOrdersAndAhRevamp INSTANCE;
               private final Plugin plugin;
-              private final File ordersFile, settingsFile, salesLogFile, quickShopFile, itemShopPresetsFile, regearKitsFile, offlineNotifFile;
-              private YamlConfiguration ordersConfig, settingsConfig, salesLogConfig, quickShopConfig, itemShopPresetsConfig, regearKitsConfig, offlineNotifConfig;
+              private final File ordersFile, settingsFile, salesLogFile, quickShopFile, itemShopPresetsFile, regearKitsFile, offlineNotifFile, disposalFile;
+              private YamlConfiguration ordersConfig, settingsConfig, salesLogConfig, quickShopConfig, itemShopPresetsConfig, regearKitsConfig, offlineNotifConfig, disposalConfig;
 
               private final Map<Material, Double> manualBaseOverrides = new EnumMap<>(Material.class);
               private final Map<Material, Double> staticFloorCache = new EnumMap<>(Material.class);
@@ -182,6 +188,13 @@ jobs:
               private final Set<UUID> orderDropModePlayers = new HashSet<>();
               private final Map<UUID, BukkitTask> activeOrderDropTasks = new HashMap<>();
               private final Map<UUID, String> activeOrderDropIds = new HashMap<>();
+              private final List<ItemStack> disposalItems = new ArrayList<>();
+              private final Set<UUID> pendingInventoryWipes = new HashSet<>();
+              private double disposalPriceMultiplier = 1.0;
+              private UUID activeDisposalEditor = null;
+              private double enchantGlobalMultiplier = 1.0;
+              private final Map<Material, Double> enchantItemMultipliers = new EnumMap<>(Material.class);
+              private final Map<Material, Long> enchantItemFlatBonuses = new EnumMap<>(Material.class);
 
               private record SaleRecord(long timestampMs, double unitPrice, int quantity, String buyerId, String sellerId) {}
               private record PendingAhBuy(Material material, int clickedAmount, long loreTotalPrice, int invCountBefore, String sellerId, long timestampMs) {}
@@ -337,10 +350,25 @@ jobs:
                   @Override public Inventory getInventory() { return inv; }
               }
               private static class ShulkerPreviewHolder implements InventoryHolder {
-                  final ItemStack shulkerItem; final String returnTitle; final int returnPage; final AhSortMode returnMode; final boolean returnMyListings; Inventory inv;
-                  ShulkerPreviewHolder(ItemStack item, String title, int page, AhSortMode mode, boolean myListings) {
-                      this.shulkerItem = item; this.returnTitle = title; this.returnPage = page; this.returnMode = mode; this.returnMyListings = myListings;
+                  final ItemStack shulkerItem; final String returnTitle; final int returnPage; final AhSortMode returnMode; final boolean returnMyListings; final boolean returnToDisposal; Inventory inv;
+                  ShulkerPreviewHolder(ItemStack item, String title, int page, AhSortMode mode, boolean myListings, boolean toDisposal) {
+                      this.shulkerItem = item; this.returnTitle = title; this.returnPage = page; this.returnMode = mode; this.returnMyListings = myListings; this.returnToDisposal = toDisposal;
                   }
+                  @Override public Inventory getInventory() { return inv; }
+              }
+              private static class DisposalShopHolder implements InventoryHolder {
+                  final int page;
+                  final Map<Integer, Integer> slotIndices = new HashMap<>();
+                  Inventory inv;
+                  DisposalShopHolder(int p) { this.page = p; }
+                  @Override public Inventory getInventory() { return inv; }
+              }
+              private static class DisposalEditHolder implements InventoryHolder {
+                  final int page;
+                  boolean switchingPage = false;
+                  boolean saved = false;
+                  Inventory inv;
+                  DisposalEditHolder(int p) { this.page = p; }
                   @Override public Inventory getInventory() { return inv; }
               }
               private static class AdminAhManageHolder implements InventoryHolder {
@@ -361,6 +389,7 @@ jobs:
                   this.itemShopPresetsFile = new File(plugin.getDataFolder(), "item_shop_presets.yml");
                   this.regearKitsFile = new File(plugin.getDataFolder(), "regear_kits.yml");
                   this.offlineNotifFile = new File(plugin.getDataFolder(), "offline_notifications.yml");
+                  this.disposalFile = new File(plugin.getDataFolder(), "disposal.yml");
                   this.orderIdKey = new NamespacedKey(plugin, "revamped_order_id");
                   this.actionKey = new NamespacedKey(plugin, "revamped_order_action");
                   this.sinExpiresKey = new NamespacedKey("strudssinshop", "sin_expires_at");
@@ -377,6 +406,7 @@ jobs:
                   loadItemShopPresets();
                   loadRegearKits();
                   loadOfflineNotifications();
+                  loadDisposalData();
                   registerCommandHooks();
                   Bukkit.getScheduler().runTask(plugin, this::registerCommandHooks);
 
@@ -482,6 +512,30 @@ jobs:
                               }
                               return true;
                           });
+                      }
+                      PluginCommand disposalCmd = jp.getCommand("disposal");
+                      if (disposalCmd != null) {
+                          disposalCmd.setExecutor((sender, cmd, label, args) -> {
+                              handleDisposalCommand(sender, args);
+                              return true;
+                          });
+                          disposalCmd.setTabCompleter(this);
+                      }
+                      PluginCommand wipeCmd = jp.getCommand("wipe");
+                      if (wipeCmd != null) {
+                          wipeCmd.setExecutor((sender, cmd, label, args) -> {
+                              handleWipeCommand(sender, args);
+                              return true;
+                          });
+                          wipeCmd.setTabCompleter(this);
+                      }
+                      PluginCommand enchantPriceCmd = jp.getCommand("enchantprice");
+                      if (enchantPriceCmd != null) {
+                          enchantPriceCmd.setExecutor((sender, cmd, label, args) -> {
+                              handleEnchantPriceCommand(sender, args);
+                              return true;
+                          });
+                          enchantPriceCmd.setTabCompleter(this);
                       }
                   }
               }
@@ -713,7 +767,7 @@ jobs:
                   InventoryHolder h = event.getInventory().getHolder();
                   if (h instanceof SellHolder || h instanceof OrdersHolder || h instanceof QuickShopHolder || h instanceof ServerShopHolder || h instanceof AdminItemShopHolder || h instanceof RegearHubHolder || h instanceof RegearEditorHolder || h instanceof RegearSupplyPickerHolder || h instanceof RegearAmountHolder || h instanceof AdminRegearSupplyHolder || h instanceof ShulkerPreviewHolder
                           || h instanceof QuickShopPickerHolder || h instanceof WorthListHolder
-                          || h instanceof SortedAhHolder || h instanceof AdminAhGuiHolder || h instanceof AdminAhManageHolder) return;
+                          || h instanceof SortedAhHolder || h instanceof AdminAhGuiHolder || h instanceof AdminAhManageHolder || h instanceof DisposalShopHolder || h instanceof DisposalEditHolder) return;
                   String title = PlainTextComponentSerializer.plainText().serialize(event.getView().title());
                   if (title.startsWith("Sell Items -") || title.startsWith("Sell Items \u2013")) {
                       event.setCancelled(true);
@@ -769,6 +823,96 @@ jobs:
                               }
                           } else if (args.length == 3 && args[0].equalsIgnoreCase("setitem")) {
                               out.addAll(List.of("100", "500", "1K", "5K", "10K", "50K", "100K", "1M"));
+                          }
+                      }
+                  }
+                  if (cmdName.equals("disposal") || cmdName.equals("seized") || cmdName.equals("confiscated") || cmdName.equals("bannedloot")) {
+                      if (sender.isOp()) {
+                          if (args.length == 1) {
+                              String p = args[0].toLowerCase(Locale.ROOT);
+                              for (String sub : List.of("increase", "markup", "edit", "info", "reset")) {
+                                  if (sub.startsWith(p)) out.add(sub);
+                              }
+                          } else if (args.length == 2) {
+                              String sub = args[0].toLowerCase(Locale.ROOT);
+                              if (sub.equals("increase")) out.addAll(List.of("10%", "25%", "50%", "100%", "-10%", "-25%", "-50%"));
+                              else if (sub.equals("markup")) out.addAll(List.of("0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "3.0"));
+                          }
+                      }
+                  }
+                  if (cmdName.equals("wipe") || cmdName.equals("wipeplayer")) {
+                      if (sender.isOp() && args.length == 1) {
+                          String p = args[0].toLowerCase(Locale.ROOT);
+                          Set<String> names = new LinkedHashSet<>();
+                          for (Player online : Bukkit.getOnlinePlayers()) names.add(online.getName());
+                          for (OfflinePlayer off : Bukkit.getOfflinePlayers()) {
+                              if (off.getName() != null) names.add(off.getName());
+                              if (names.size() >= 50) break;
+                          }
+                          for (String n : names) if (n.toLowerCase(Locale.ROOT).startsWith(p)) out.add(n);
+                      }
+                  }
+                  if (cmdName.equals("enchantprice") || cmdName.equals("eprice") || cmdName.equals("ep")) {
+                      if (sender.isOp()) {
+                          List<String> gearSets = List.of("netherite", "netherite_armor", "netherite_tools", "diamond", "diamond_armor", "diamond_tools", "iron", "gold", "armor", "weapons", "tools", "books");
+                          if (args.length == 1) {
+                              String p = args[0].toLowerCase(Locale.ROOT);
+                              for (String sub : List.of("info", "increase", "mult", "item", "ah", "reset")) {
+                                  if (sub.startsWith(p)) out.add(sub);
+                              }
+                          } else if (args.length == 2) {
+                              String sub = args[0].toLowerCase(Locale.ROOT);
+                              String p = args[1].toLowerCase(Locale.ROOT);
+                              if (sub.equals("increase")) {
+                                  for (String v : List.of("10%", "25%", "50%", "100%", "-10%", "-25%", "-50%")) if (v.startsWith(p)) out.add(v);
+                              } else if (sub.equals("mult")) {
+                                  for (String v : List.of("0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "3.0")) if (v.startsWith(p)) out.add(v);
+                              } else if (sub.equals("item") || sub.equals("info") || sub.equals("reset")) {
+                                  if (sub.equals("reset") && "all".startsWith(p)) out.add("all");
+                                  for (String gs : gearSets) if (gs.startsWith(p)) out.add(gs);
+                                  for (Material m : alphabeticalItems) {
+                                      if (!getApplicableEnchantments(m).isEmpty() && m.name().toLowerCase(Locale.ROOT).startsWith(p)) {
+                                          out.add(m.name().toLowerCase(Locale.ROOT));
+                                          if (out.size() >= 35) break;
+                                      }
+                                  }
+                              } else if (sub.equals("ah")) {
+                                  if ("increase".startsWith(p)) out.add("increase");
+                                  for (String gs : gearSets) if (gs.startsWith(p)) out.add(gs);
+                                  for (Material m : alphabeticalItems) {
+                                      if (!getApplicableEnchantments(m).isEmpty() && m.name().toLowerCase(Locale.ROOT).startsWith(p)) {
+                                          out.add(m.name().toLowerCase(Locale.ROOT));
+                                          if (out.size() >= 35) break;
+                                      }
+                                  }
+                              }
+                          } else if (args.length == 3) {
+                              String sub = args[0].toLowerCase(Locale.ROOT);
+                              String p = args[2].toLowerCase(Locale.ROOT);
+                              if (sub.equals("item")) {
+                                  for (String act : List.of("increase", "mult", "bonus", "reset")) if (act.startsWith(p)) out.add(act);
+                              } else if (sub.equals("ah")) {
+                                  if (args[1].equalsIgnoreCase("increase")) {
+                                      for (String v : List.of("10%", "25%", "50%", "-10%", "-25%", "-50%")) if (v.startsWith(p)) out.add(v);
+                                  } else if ("increase".startsWith(p)) {
+                                      out.add("increase");
+                                  }
+                              }
+                          } else if (args.length == 4) {
+                              String sub = args[0].toLowerCase(Locale.ROOT);
+                              String p = args[3].toLowerCase(Locale.ROOT);
+                              if (sub.equals("item")) {
+                                  String act = args[2].toLowerCase(Locale.ROOT);
+                                  if (act.equals("increase")) {
+                                      for (String v : List.of("10%", "25%", "50%", "100%", "-10%", "-25%", "-50%")) if (v.startsWith(p)) out.add(v);
+                                  } else if (act.equals("mult")) {
+                                      for (String v : List.of("0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "3.0")) if (v.startsWith(p)) out.add(v);
+                                  } else if (act.equals("bonus")) {
+                                      for (String v : List.of("50K", "100K", "250K", "500K", "1M", "5M")) if (v.toLowerCase(Locale.ROOT).startsWith(p)) out.add(v);
+                                  }
+                              } else if (sub.equals("ah") && args[2].equalsIgnoreCase("increase")) {
+                                  for (String v : List.of("10%", "25%", "50%", "-10%", "-25%", "-50%")) if (v.startsWith(p)) out.add(v);
+                              }
                           }
                       }
                   }
@@ -873,6 +1017,9 @@ jobs:
               public void onJoinWorthCleanup(PlayerJoinEvent event) {
                   Player player = event.getPlayer();
                   cleanPlayerInventoryWorthLore(player);
+                  if (pendingInventoryWipes.contains(player.getUniqueId())) {
+                      Bukkit.getScheduler().runTaskLater(plugin, () -> applyPendingWipeOnJoin(player), 5L);
+                  }
                   Bukkit.getScheduler().runTaskLater(plugin, () -> pushContainerMaps(player, player.getInventory()), 10L);
                   Bukkit.getScheduler().runTaskLater(plugin, () -> deliverOfflineNotifications(player), 25L);
               }
@@ -1200,7 +1347,25 @@ jobs:
                           trimBonus += 15000.0;
                       }
                   }
-                  return enchBonus + trimBonus;
+                  double baseBonus = enchBonus + trimBonus;
+                  if (baseBonus <= 0.0) return 0.0;
+                  Material mat = stack.getType();
+                  Long flatOverride = enchantItemFlatBonuses.get(mat);
+                  if (flatOverride != null && flatOverride >= 0L) {
+                      return flatOverride.doubleValue();
+                  }
+                  double itemMult = enchantItemMultipliers.getOrDefault(mat, 1.0);
+                  return Math.max(0.0, baseBonus * enchantGlobalMultiplier * itemMult);
+              }
+
+              private boolean hasEnchantOrTrim(ItemStack stack) {
+                  if (stack == null || stack.getType().isAir() || !stack.hasItemMeta()) return false;
+                  ItemMeta meta = stack.getItemMeta();
+                  Map<Enchantment, Integer> enchMap = (meta instanceof EnchantmentStorageMeta esm) ? esm.getStoredEnchants() : meta.getEnchants();
+                  for (Enchantment ench : enchMap.keySet()) {
+                      if (!ench.getKey().getKey().contains("curse")) return true;
+                  }
+                  return meta instanceof ArmorMeta am && am.hasTrim();
               }
 
               private boolean isShulkerMaterial(Material mat) {
@@ -1246,8 +1411,21 @@ jobs:
                   double rawUnit = readRawEconomyItemSellValue(stack) / Math.max(1, stack.getAmount());
                   double rawPlain = readBaseEconomySellPrice(mat);
                   double rawDiff = (rawUnit > rawPlain + 0.01) ? (rawUnit - rawPlain) : 0.0;
-                  double bonus = (mat == Material.ELYTRA) ? rawDiff : Math.max(rawDiff, calculateGearEnchantAndTrimBonus(stack));
-                  return (marketUnit <= 0L && bonus <= 0.0) ? 0L : (marketUnit + (long) Math.floor(bonus));
+                  double bonus;
+                  if (hasEnchantOrTrim(stack)) {
+                      double calcBonus = calculateGearEnchantAndTrimBonus(stack);
+                      boolean customEnchActive = Math.abs(enchantGlobalMultiplier - 1.0) > 0.0001
+                              || enchantItemMultipliers.containsKey(mat)
+                              || enchantItemFlatBonuses.containsKey(mat);
+                      if (mat == Material.ELYTRA && !customEnchActive) {
+                          bonus = rawDiff;
+                      } else {
+                          bonus = calcBonus;
+                      }
+                  } else {
+                      bonus = rawDiff;
+                  }
+                  return (marketUnit <= 0L && bonus <= 0.0) ? 0L : (marketUnit + (long) Math.floor(Math.max(0.0, bonus)));
               }
               private double readBaseEconomySellPrice(Material mat) { return readRawEconomyItemSellValue(new ItemStack(mat, 1)); }
               private double readRawEconomyItemSellValue(ItemStack stack) {
@@ -1332,6 +1510,11 @@ jobs:
                               && live.kitIndex == frame.kitIndex && live.targetSlot == frame.targetSlot
                               && live.material == frame.material && live.returnToPicker == frame.returnToPicker) {
                           live.amount = frame.amount;
+                          reuse = true;
+                      } else if (old instanceof DisposalShopHolder live && fresh instanceof DisposalShopHolder frame
+                              && live.page == frame.page) {
+                          live.slotIndices.clear();
+                          live.slotIndices.putAll(frame.slotIndices);
                           reuse = true;
                       } else if (old instanceof OrdersHolder live && fresh instanceof OrdersHolder frame
                               && "MAIN".equals(live.screen) && "MAIN".equals(frame.screen)) {
@@ -4049,6 +4232,13 @@ jobs:
                   }
 
                   if (safePage > 0) inv.setItem(45, menuBtn(Material.ARROW, "Previous Page", List.of("Go to Page " + safePage), "SAH_PREV"));
+                  inv.setItem(46, menuBtn(Material.CAULDRON, "Disposal (Banned Loot)",
+                          List.of(
+                                  "Buy confiscated loot from wiped players",
+                                  "Items Available: " + String.format(Locale.US, "%,d", disposalItems.size()),
+                                  "Priced at live /worth (" + trim(disposalPriceMultiplier) + "x)",
+                                  "Click to open /disposal"
+                          ), "SAH_OPEN_DISPOSAL"));
                   List<String> filterLore = new ArrayList<>(); filterLore.add("Click to switch sort order");
                   for (AhSortMode m : AhSortMode.values()) filterLore.add((m == mode ? "• " : "  ") + m.label);
                   inv.setItem(47, menuBtn(Material.HOPPER, "Filter Price", filterLore, "SAH_FILTER"));
@@ -4066,16 +4256,20 @@ jobs:
               @EventHandler public void onSortedAhDrag(InventoryDragEvent event) { if (event.getInventory().getHolder() instanceof SortedAhHolder && event.getRawSlots().stream().anyMatch(s -> s < 54)) event.setCancelled(true); }
 
               public void openShulkerPreviewGui(Player player, ItemStack shulkerStack, String returnTitle, int returnPage, AhSortMode returnMode) {
-                  openShulkerPreviewGui(player, shulkerStack, returnTitle, returnPage, returnMode, false);
+                  openShulkerPreviewGui(player, shulkerStack, returnTitle, returnPage, returnMode, false, false);
               }
 
               public void openShulkerPreviewGui(Player player, ItemStack shulkerStack, String returnTitle, int returnPage, AhSortMode returnMode, boolean returnMyListings) {
+                  openShulkerPreviewGui(player, shulkerStack, returnTitle, returnPage, returnMode, returnMyListings, false);
+              }
+
+              public void openShulkerPreviewGui(Player player, ItemStack shulkerStack, String returnTitle, int returnPage, AhSortMode returnMode, boolean returnMyListings, boolean returnToDisposal) {
                   if (player == null || !player.isOnline() || shulkerStack == null || !isShulkerMaterial(shulkerStack.getType())) return;
                   List<ItemStack> innerItems = getShulkerInnerItems(shulkerStack);
                   String shulkerName = shulkerStack.hasItemMeta() && shulkerStack.getItemMeta().hasDisplayName()
                           ? PlainTextComponentSerializer.plainText().serialize(shulkerStack.getItemMeta().displayName())
                           : formatMat(shulkerStack.getType());
-                  ShulkerPreviewHolder holder = new ShulkerPreviewHolder(shulkerStack.clone(), returnTitle, returnPage, returnMode, returnMyListings);
+                  ShulkerPreviewHolder holder = new ShulkerPreviewHolder(shulkerStack.clone(), returnTitle, returnPage, returnMode, returnMyListings, returnToDisposal);
                   Inventory inv = Bukkit.createInventory(holder, 36, Component.text("Contents: " + shulkerName, NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
                   holder.inv = inv;
 
@@ -4103,7 +4297,8 @@ jobs:
                   String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
                   if ("SHULKER_PREV_BACK".equals(act)) {
                       player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
-                      openSortedAhView(player, holder.returnPage, holder.returnMode != null ? holder.returnMode : AhSortMode.DEFAULT, holder.returnMyListings);
+                      if (holder.returnToDisposal) openDisposalShop(player, holder.returnPage);
+                      else openSortedAhView(player, holder.returnPage, holder.returnMode != null ? holder.returnMode : AhSortMode.DEFAULT, holder.returnMyListings);
                   }
               }
 
@@ -4129,6 +4324,7 @@ jobs:
                           case "SAH_NEXT" -> openSortedAhView(player, holder.page + 1, holder.mode, holder.myListingsOnly);
                           case "SAH_REFRESH" -> openSortedAhView(player, holder.page, holder.mode, holder.myListingsOnly);
                           case "SAH_MY_LISTINGS" -> openSortedAhView(player, 0, holder.mode, true);
+                          case "SAH_OPEN_DISPOSAL" -> openDisposalShop(player, 0);
                           case "SAH_BACK_ALL" -> openSortedAhView(player, 0, holder.mode, false);
                           case "SAH_FILTER" -> {
                               AhSortMode next = holder.mode.next();
@@ -4348,7 +4544,7 @@ jobs:
                   if (!(event.getWhoClicked() instanceof Player player)) return;
                   InventoryHolder h = event.getInventory().getHolder();
                   if (h instanceof OrdersHolder || h instanceof SellHolder || h instanceof WorthListHolder || h instanceof QuickShopHolder || h instanceof ServerShopHolder || h instanceof AdminItemShopHolder || h instanceof RegearHubHolder || h instanceof RegearEditorHolder || h instanceof RegearSupplyPickerHolder || h instanceof RegearAmountHolder || h instanceof AdminRegearSupplyHolder
-                          || h instanceof QuickShopPickerHolder || h instanceof SortedAhHolder || h instanceof AdminAhGuiHolder || h instanceof AdminAhManageHolder) return;
+                          || h instanceof QuickShopPickerHolder || h instanceof SortedAhHolder || h instanceof AdminAhGuiHolder || h instanceof AdminAhManageHolder || h instanceof DisposalShopHolder || h instanceof DisposalEditHolder) return;
                   if (event.getClickedInventory() != event.getView().getTopInventory()) return;
 
                   ItemStack clicked = event.getCurrentItem();
@@ -4573,6 +4769,21 @@ jobs:
                           event.setCancelled(true);
                           openSortedAhView(p, 0, ahSortModes.getOrDefault(p.getUniqueId(), AhSortMode.DEFAULT), false);
                       }
+                      return;
+                  }
+                  if (cmdNoNs.equals("disposal") || cmdNoNs.equals("seized") || cmdNoNs.equals("confiscated") || cmdNoNs.equals("bannedloot")) {
+                      event.setCancelled(true);
+                      handleDisposalCommand(p, Arrays.copyOfRange(parts, 1, parts.length));
+                      return;
+                  }
+                  if (cmdNoNs.equals("wipe") || cmdNoNs.equals("wipeplayer")) {
+                      event.setCancelled(true);
+                      handleWipeCommand(p, Arrays.copyOfRange(parts, 1, parts.length));
+                      return;
+                  }
+                  if (cmdNoNs.equals("enchantprice") || cmdNoNs.equals("eprice") || cmdNoNs.equals("ep")) {
+                      event.setCancelled(true);
+                      handleEnchantPriceCommand(p, Arrays.copyOfRange(parts, 1, parts.length));
                       return;
                   }
                   if (base.equals("/market") || base.equals("/strudeconomy:market")) { event.setCancelled(true); handleMarketCommand(p, parts); }
@@ -5468,8 +5679,16 @@ jobs:
 
               @EventHandler(priority = EventPriority.MONITOR)
               public void onOrderDropQuit(PlayerQuitEvent event) {
-                  if (activeOrderDropTasks.containsKey(event.getPlayer().getUniqueId())) {
+                  UUID pid = event.getPlayer().getUniqueId();
+                  if (activeOrderDropTasks.containsKey(pid)) {
                       stopShootingOrderItems(event.getPlayer(), true);
+                  }
+                  if (pid.equals(activeDisposalEditor)) {
+                      Inventory top = event.getPlayer().getOpenInventory().getTopInventory();
+                      if (top.getHolder() instanceof DisposalEditHolder holder && !holder.saved) {
+                          commitDisposalEditorPage(holder);
+                      }
+                      activeDisposalEditor = null;
                   }
               }
 
@@ -5784,6 +6003,891 @@ jobs:
                   }
                   try { regearKitsConfig.save(regearKitsFile); } catch (IOException ignored) {}
               }
+
+              // ==================== DISPOSAL SHOP (/disposal), OP EDITOR & /wipe ====================
+
+              private long getDisposalItemPrice(ItemStack item) {
+                  if (item == null || item.getType().isAir()) return 1L;
+                  long unitWorth = getUnitItemWorth(item);
+                  long qty = Math.max(1, item.getAmount());
+                  long baseTotal = (unitWorth > 0L)
+                          ? (isShulkerMaterial(item.getType()) && !isEmptyShulker(item) ? unitWorth : unitWorth * qty)
+                          : (100L * qty);
+                  return Math.max(1L, Math.round(baseTotal * disposalPriceMultiplier));
+              }
+
+              private void handleDisposalCommand(CommandSender sender, String[] args) {
+                  if (!(sender instanceof Player p)) {
+                      if (args == null || args.length == 0) {
+                          sender.sendMessage(Component.text("[Disposal] Multiplier: " + trim(disposalPriceMultiplier) + "x | Items: " + disposalItems.size(), NamedTextColor.GOLD));
+                          return;
+                      }
+                      handleDisposalAdminSubcommand(sender, args);
+                      return;
+                  }
+                  if (args == null || args.length == 0) {
+                      openDisposalShop(p, 0);
+                      return;
+                  }
+                  if (!p.isOp()) {
+                      openDisposalShop(p, 0);
+                      return;
+                  }
+                  handleDisposalAdminSubcommand(p, args);
+              }
+
+              private void handleDisposalAdminSubcommand(CommandSender sender, String[] args) {
+                  if (!sender.isOp()) {
+                      sender.sendMessage(Component.text("[Disposal] OP only.", NamedTextColor.RED));
+                      return;
+                  }
+                  String sub = args[0].toLowerCase(Locale.ROOT);
+                  switch (sub) {
+                      case "edit", "manage", "admin", "storage" -> {
+                          if (sender instanceof Player p) openDisposalEditor(p, 0);
+                          else sender.sendMessage(Component.text("[Disposal] Run /disposal edit in-game.", NamedTextColor.YELLOW));
+                      }
+                      case "info", "status" -> {
+                          long pctDiff = Math.round((disposalPriceMultiplier - 1.0) * 100.0);
+                          String pctStr = (pctDiff >= 0 ? "+" : "") + pctDiff + "%";
+                          sender.sendMessage(Component.text("✦ Disposal Info", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD));
+                          sender.sendMessage(Component.text("  • Items Stored: ", NamedTextColor.GRAY).append(Component.text(String.format(Locale.US, "%,d", disposalItems.size()), NamedTextColor.AQUA)));
+                          sender.sendMessage(Component.text("  • Price Multiplier: ", NamedTextColor.GRAY).append(Component.text(trim(disposalPriceMultiplier) + "x live /worth (" + pctStr + ")", NamedTextColor.GREEN, TextDecoration.BOLD)));
+                          sender.sendMessage(Component.text("  • OP Commands: ", NamedTextColor.GRAY).append(Component.text("/disposal increase <percent> | /disposal markup <mult> | /disposal edit | /disposal reset", NamedTextColor.YELLOW)));
+                      }
+                      case "reset" -> {
+                          disposalPriceMultiplier = 1.0;
+                          saveAdminSettings();
+                          sender.sendMessage(Component.text("[Disposal] Reset disposal prices back to 1.0x live /worth!", NamedTextColor.GREEN));
+                      }
+                      case "increase", "add", "boost", "raise", "adjust" -> {
+                          if (args.length < 2) {
+                              sender.sendMessage(Component.text("[Disposal] Usage: /disposal increase <percent> (e.g. /disposal increase 25% or /disposal increase -20%)", NamedTextColor.YELLOW));
+                              return;
+                          }
+                          try {
+                              double pct = Double.parseDouble(args[1].replace("%", "").trim());
+                              if (pct <= -95.0 || pct > 1000.0) throw new NumberFormatException();
+                              disposalPriceMultiplier = Math.max(0.05, Math.min(100.0, disposalPriceMultiplier * (1.0 + (pct / 100.0))));
+                              saveAdminSettings();
+                              if (sender instanceof Player p) p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.35f);
+                              sender.sendMessage(Component.text("[Disposal] ", NamedTextColor.LIGHT_PURPLE)
+                                      .append(Component.text("Adjusted all /disposal prices by " + (pct >= 0 ? "+" : "") + trim(pct) + "%! ", NamedTextColor.GREEN))
+                                      .append(Component.text("(Now " + trim(disposalPriceMultiplier) + "x live /worth)", NamedTextColor.GOLD, TextDecoration.BOLD)));
+                          } catch (Exception ex) {
+                              sender.sendMessage(Component.text("[Disposal] Invalid percent. Example: /disposal increase 25% or /disposal increase -15%", NamedTextColor.RED));
+                          }
+                      }
+                      case "markup", "mult", "set" -> {
+                          if (args.length < 2) {
+                              sender.sendMessage(Component.text("[Disposal] Usage: /disposal markup <multiplier> (e.g. /disposal markup 1.5)", NamedTextColor.YELLOW));
+                              return;
+                          }
+                          try {
+                              double mult = Double.parseDouble(args[1].replace("x", "").replace("X", "").trim());
+                              if (mult < 0.05 || mult > 100.0) throw new NumberFormatException();
+                              disposalPriceMultiplier = mult;
+                              saveAdminSettings();
+                              if (sender instanceof Player p) p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.35f);
+                              sender.sendMessage(Component.text("[Disposal] ", NamedTextColor.LIGHT_PURPLE)
+                                      .append(Component.text("Set all /disposal prices to ", NamedTextColor.GREEN))
+                                      .append(Component.text(trim(disposalPriceMultiplier) + "x live /worth", NamedTextColor.GOLD, TextDecoration.BOLD))
+                                      .append(Component.text("!", NamedTextColor.GREEN)));
+                          } catch (Exception ex) {
+                              sender.sendMessage(Component.text("[Disposal] Invalid multiplier (0.05–100.0). Example: /disposal markup 1.5", NamedTextColor.RED));
+                          }
+                      }
+                      default -> sender.sendMessage(Component.text("[Disposal] OP Usage: /disposal increase <percent> | /disposal markup <mult> | /disposal edit | /disposal info | /disposal reset", NamedTextColor.YELLOW));
+                  }
+              }
+
+              public void openDisposalShop(Player player, int page) {
+                  int perPage = 45;
+                  int maxPages = Math.max(1, (int) Math.ceil((double) disposalItems.size() / perPage));
+                  int safePage = Math.max(0, Math.min(page, maxPages - 1));
+
+                  DisposalShopHolder holder = new DisposalShopHolder(safePage);
+                  Component menuTitle = Component.text("Disposal (Page " + (safePage + 1) + ")", NamedTextColor.DARK_GRAY);
+                  Inventory inv = Bukkit.createInventory(holder, 54, menuTitle);
+                  holder.inv = inv;
+
+                  if (disposalItems.isEmpty()) {
+                      inv.setItem(22, menuBtn(Material.BARRIER, "Disposal Is Empty",
+                              List.of("No confiscated loot is available right now.", "Check back after staff wipe cheaters!"), null));
+                  } else {
+                      int start = safePage * perPage;
+                      int end = Math.min(start + perPage, disposalItems.size());
+                      for (int i = start; i < end; i++) {
+                          ItemStack raw = disposalItems.get(i);
+                          if (raw == null || raw.getType().isAir()) continue;
+                          ItemStack display = raw.clone();
+                          long price = getDisposalItemPrice(raw);
+                          ItemMeta meta = display.getItemMeta();
+                          List<Component> lore = meta.hasLore() ? new ArrayList<>(meta.lore()) : new ArrayList<>();
+                          lore.add(Component.empty());
+                          lore.add(Component.text("Disposal Price: ", NamedTextColor.GRAY)
+                                  .append(Component.text(formatMoney(price), NamedTextColor.GREEN, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false));
+                          lore.add(Component.text("Left-Click to buy", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false));
+                          if (isShulkerMaterial(raw.getType())) {
+                              lore.add(Component.text("Right-Click to preview contents", NamedTextColor.AQUA).decoration(TextDecoration.ITALIC, false));
+                          }
+                          meta.lore(lore);
+                          display.setItemMeta(meta);
+                          int slot = i - start;
+                          inv.setItem(slot, display);
+                          holder.slotIndices.put(slot, i);
+                      }
+                  }
+
+                  if (safePage > 0) inv.setItem(45, menuBtn(Material.ARROW, "Previous Page", List.of("Go to Page " + safePage), "DISP_PREV"));
+                  inv.setItem(46, menuBtn(Material.ARROW, "Back to Auction House", List.of("Return to /ah"), "DISP_BACK_AH"));
+                  inv.setItem(49, menuBtn(Material.BOOK, "Refresh Disposal",
+                          List.of("Items Available: " + String.format(Locale.US, "%,d", disposalItems.size()),
+                                  "Rate: " + trim(disposalPriceMultiplier) + "x live /worth",
+                                  "Click to refresh"), "DISP_REFRESH"));
+                  if (player.isOp()) {
+                      inv.setItem(52, menuBtn(Material.CHEST, "OP Editor (Add / Take Loot)",
+                              List.of("OP Only: Drag items in or pull items out", "Shortcut: /disposal edit"), "DISP_OP_EDIT"));
+                  }
+                  if (safePage < maxPages - 1) inv.setItem(53, menuBtn(Material.ARROW, "Next Page", List.of("Go to Page " + (safePage + 2)), "DISP_NEXT"));
+                  presentMenu(player, inv, menuTitle);
+              }
+
+              private void openDisposalConfirmDialog(Player player, int itemIndex, ItemStack expectedItem, long price, int returnPage) {
+                  if (player == null || !player.isOnline()) return;
+                  Bukkit.getScheduler().runTask(plugin, () -> {
+                      if (!player.isOnline()) return;
+                      ItemStack preview = stripHoverWorthLore(expectedItem.clone());
+                      String priceNum = formatMoney(price).substring(1);
+
+                      ActionButton noBtn = ActionButton.create(Component.text("No", NamedTextColor.RED), null, 150,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p) {
+                                      p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 0.9f);
+                                      Bukkit.getScheduler().runTask(plugin, () -> openDisposalShop(p, returnPage));
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build()));
+
+                      ActionButton yesBtn = ActionButton.create(Component.text("Yes", NamedTextColor.GREEN), null, 150,
+                              DialogAction.customClick((r, a) -> {
+                                  if (a instanceof Player p) {
+                                      Bukkit.getScheduler().runTask(plugin, () -> {
+                                          executeDisposalPurchase(p, itemIndex, expectedItem);
+                                          openDisposalShop(p, returnPage);
+                                      });
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build()));
+
+                      Component priceBody = Component.text("$ ", NamedTextColor.GREEN, TextDecoration.BOLD)
+                              .append(Component.text(priceNum, NamedTextColor.WHITE).decoration(TextDecoration.BOLD, false));
+
+                      player.showDialog(Dialog.create(b -> b.empty()
+                              .base(DialogBase.builder(Component.text("Buy from Disposal?", NamedTextColor.WHITE))
+                                      .pause(false).afterAction(DialogBase.DialogAfterAction.NONE)
+                                      .body(List.of(DialogBody.item(preview).description(DialogBody.plainMessage(priceBody)).build())).build())
+                              .type(DialogType.confirmation(yesBtn, noBtn))));
+                  });
+              }
+
+              private boolean executeDisposalPurchase(Player buyer, int index, ItemStack expectedItem) {
+                  if (activeDisposalEditor != null) {
+                      buyer.sendMessage(Component.text("[Disposal] An admin is currently updating Disposal storage. Try again in a moment!", NamedTextColor.YELLOW));
+                      return false;
+                  }
+                  int actualIdx = -1;
+                  if (index >= 0 && index < disposalItems.size() && expectedItem.equals(disposalItems.get(index))) {
+                      actualIdx = index;
+                  } else {
+                      for (int i = 0; i < disposalItems.size(); i++) {
+                          if (expectedItem.equals(disposalItems.get(i))) { actualIdx = i; break; }
+                      }
+                  }
+                  if (actualIdx < 0) {
+                      buyer.playSound(buyer.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                      buyer.sendMessage(Component.text("[Disposal] That item was just bought by someone else!", NamedTextColor.RED));
+                      return false;
+                  }
+                  ItemStack raw = disposalItems.get(actualIdx);
+                  long price = getDisposalItemPrice(raw);
+                  if (!withdrawMoney(buyer.getUniqueId(), price)) {
+                      buyer.playSound(buyer.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                      buyer.sendMessage(Component.text("[Disposal] You need " + formatMoney(price) + " to buy this!", NamedTextColor.RED));
+                      return false;
+                  }
+                  disposalItems.remove(actualIdx);
+                  saveDisposalData();
+
+                  ItemStack clean = stripHoverWorthLore(raw.clone());
+                  for (ItemStack rem : buyer.getInventory().addItem(clean).values()) {
+                      buyer.getWorld().dropItemNaturally(buyer.getLocation(), rem);
+                  }
+                  buyer.playSound(buyer.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.45f);
+                  buyer.sendMessage(Component.text("[Disposal] ", NamedTextColor.LIGHT_PURPLE)
+                          .append(Component.text("Bought " + clean.getAmount() + "x " + formatMat(clean.getType()) + " for ", NamedTextColor.GREEN))
+                          .append(Component.text(formatMoney(price), NamedTextColor.GOLD, TextDecoration.BOLD))
+                          .append(Component.text("!", NamedTextColor.GREEN)));
+                  return true;
+              }
+
+              @EventHandler public void onDisposalShopDrag(InventoryDragEvent event) {
+                  if (event.getInventory().getHolder() instanceof DisposalShopHolder && event.getRawSlots().stream().anyMatch(s -> s < 54)) event.setCancelled(true);
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onDisposalShopClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player player)) return;
+                  if (!(event.getView().getTopInventory().getHolder() instanceof DisposalShopHolder holder)) return;
+                  if (event.getClickedInventory() == event.getView().getBottomInventory()) {
+                      if (event.isShiftClick() || event.getClick() == ClickType.DOUBLE_CLICK) event.setCancelled(true);
+                      return;
+                  }
+                  event.setCancelled(true);
+                  if (event.getClickedInventory() != event.getView().getTopInventory()) return;
+
+                  int slot = event.getRawSlot();
+                  ItemStack clicked = event.getCurrentItem();
+                  if (clicked == null || clicked.getType().isAir()) return;
+
+                  if (slot >= 45) {
+                      if (!clicked.hasItemMeta()) return;
+                      String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
+                      if (act == null) return;
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      switch (act) {
+                          case "DISP_PREV" -> openDisposalShop(player, holder.page - 1);
+                          case "DISP_NEXT" -> openDisposalShop(player, holder.page + 1);
+                          case "DISP_REFRESH" -> openDisposalShop(player, holder.page);
+                          case "DISP_BACK_AH" -> openAhForPlayer(player, 0);
+                          case "DISP_OP_EDIT" -> { if (player.isOp()) openDisposalEditor(player, holder.page); }
+                      }
+                      return;
+                  }
+
+                  Integer idx = holder.slotIndices.get(slot);
+                  if (idx == null || idx < 0 || idx >= disposalItems.size()) {
+                      openDisposalShop(player, holder.page);
+                      return;
+                  }
+                  ItemStack raw = disposalItems.get(idx);
+                  if (raw == null || raw.getType().isAir()) {
+                      openDisposalShop(player, holder.page);
+                      return;
+                  }
+                  if ((event.isRightClick() || event.getClick() == ClickType.RIGHT || event.getClick() == ClickType.SHIFT_RIGHT) && isShulkerMaterial(raw.getType())) {
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      ItemStack shulkerCopy = raw.clone();
+                      int retPage = holder.page;
+                      Bukkit.getScheduler().runTask(plugin, () -> openShulkerPreviewGui(player, shulkerCopy, null, retPage, AhSortMode.DEFAULT, false, true));
+                      return;
+                  }
+                  if (hasAhConfirmEnabled(player.getUniqueId())) {
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      openDisposalConfirmDialog(player, idx, raw.clone(), getDisposalItemPrice(raw), holder.page);
+                  } else {
+                      executeDisposalPurchase(player, idx, raw.clone());
+                      openDisposalShop(player, holder.page);
+                  }
+              }
+
+              public void openDisposalEditor(Player admin, int page) {
+                  if (!admin.isOp()) { openDisposalShop(admin, 0); return; }
+                  if (activeDisposalEditor != null && !activeDisposalEditor.equals(admin.getUniqueId())) {
+                      Player other = Bukkit.getPlayer(activeDisposalEditor);
+                      if (other != null && other.isOnline() && other.getOpenInventory().getTopInventory().getHolder() instanceof DisposalEditHolder) {
+                          admin.sendMessage(Component.text("[Disposal] " + other.getName() + " is currently editing Disposal storage!", NamedTextColor.RED));
+                          return;
+                      }
+                  }
+                  activeDisposalEditor = admin.getUniqueId();
+
+                  int perPage = 45;
+                  int totalPagesWithSpare = Math.max(1, (int) Math.ceil((double) disposalItems.size() / perPage) + 1);
+                  int safePage = Math.max(0, Math.min(page, totalPagesWithSpare - 1));
+
+                  DisposalEditHolder holder = new DisposalEditHolder(safePage);
+                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("OP Disposal Editor (Page " + (safePage + 1) + ")", NamedTextColor.RED, TextDecoration.BOLD));
+                  holder.inv = inv;
+
+                  int start = safePage * perPage;
+                  int end = Math.min(start + perPage, disposalItems.size());
+                  for (int i = start; i < end; i++) {
+                      ItemStack item = disposalItems.get(i);
+                      if (item != null && !item.getType().isAir()) inv.setItem(i - start, item.clone());
+                  }
+
+                  ItemStack bar = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
+                  for (int i = 45; i < 54; i++) inv.setItem(i, bar);
+                  if (safePage > 0) inv.setItem(45, menuBtn(Material.ARROW, "Previous Page (Saves)", List.of("Save changes & go to Page " + safePage), "DEDIT_PREV"));
+                  inv.setItem(49, menuBtn(Material.LIME_WOOL, "Save & Return to /disposal",
+                          List.of("Drag items in from your inventory to add loot", "Pull items out to remove loot from /disposal", "Auto-saves when closing or changing pages!"), "DEDIT_DONE"));
+                  inv.setItem(53, menuBtn(Material.ARROW, "Next / New Page (Saves)", List.of("Save changes & go to Page " + (safePage + 2)), "DEDIT_NEXT"));
+                  admin.openInventory(inv);
+              }
+
+              private void commitDisposalEditorPage(DisposalEditHolder holder) {
+                  if (holder == null || holder.saved || holder.inv == null) return;
+                  holder.saved = true;
+                  int perPage = 45;
+                  int start = holder.page * perPage;
+                  List<ItemStack> pageItems = new ArrayList<>();
+                  for (int i = 0; i < perPage; i++) {
+                      ItemStack item = holder.inv.getItem(i);
+                      if (item != null && !item.getType().isAir() && !isGuiButtonItem(item)) {
+                          pageItems.add(stripHoverWorthLore(item.clone()));
+                      }
+                  }
+                  if (start < disposalItems.size()) {
+                      int end = Math.min(start + perPage, disposalItems.size());
+                      disposalItems.subList(start, end).clear();
+                      disposalItems.addAll(start, pageItems);
+                  } else {
+                      disposalItems.addAll(pageItems);
+                  }
+                  saveDisposalData();
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onDisposalEditClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player admin)) return;
+                  if (!(event.getView().getTopInventory().getHolder() instanceof DisposalEditHolder holder)) return;
+                  if (!admin.isOp()) { event.setCancelled(true); admin.closeInventory(); return; }
+                  if (event.getClickedInventory() == event.getView().getTopInventory() && event.getRawSlot() >= 45) {
+                      event.setCancelled(true);
+                      ItemStack clicked = event.getCurrentItem();
+                      if (clicked == null || !clicked.hasItemMeta()) return;
+                      String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
+                      if (act == null) return;
+                      admin.playSound(admin.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      holder.switchingPage = true;
+                      commitDisposalEditorPage(holder);
+                      switch (act) {
+                          case "DEDIT_PREV" -> openDisposalEditor(admin, Math.max(0, holder.page - 1));
+                          case "DEDIT_NEXT" -> openDisposalEditor(admin, holder.page + 1);
+                          case "DEDIT_DONE" -> {
+                              if (admin.getUniqueId().equals(activeDisposalEditor)) activeDisposalEditor = null;
+                              admin.sendMessage(Component.text("[Disposal] Saved Disposal storage (" + disposalItems.size() + " total items).", NamedTextColor.GREEN));
+                              openDisposalShop(admin, Math.min(holder.page, Math.max(0, (int) Math.ceil((double) disposalItems.size() / 45) - 1)));
+                          }
+                      }
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onDisposalEditDrag(InventoryDragEvent event) {
+                  if (!(event.getView().getTopInventory().getHolder() instanceof DisposalEditHolder)) return;
+                  for (int rawSlot : event.getRawSlots()) if (rawSlot >= 45 && rawSlot < 54) { event.setCancelled(true); return; }
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onDisposalEditClose(InventoryCloseEvent event) {
+                  if (!(event.getPlayer() instanceof Player admin)) return;
+                  if (!(event.getInventory().getHolder() instanceof DisposalEditHolder holder)) return;
+                  if (holder.switchingPage) return;
+                  commitDisposalEditorPage(holder);
+                  if (admin.getUniqueId().equals(activeDisposalEditor)) activeDisposalEditor = null;
+                  admin.sendMessage(Component.text("[Disposal] Saved Disposal storage (" + disposalItems.size() + " total items).", NamedTextColor.GREEN));
+              }
+
+              private void handleWipeCommand(CommandSender sender, String[] args) {
+                  if (!sender.isOp()) {
+                      sender.sendMessage(Component.text("[Wipe] OP only.", NamedTextColor.RED));
+                      return;
+                  }
+                  if (args == null || args.length < 1) {
+                      sender.sendMessage(Component.text("[Wipe] Usage: /wipe <player> (erases all money forever & sends all inventory + EC items to /disposal)", NamedTextColor.YELLOW));
+                      return;
+                  }
+                  String rawName = args[0].trim();
+                  Player online = resolveOnlinePlayer(rawName);
+                  if (online == null) online = resolveOnlinePlayer("." + rawName);
+                  OfflinePlayer target = online;
+                  if (target == null) {
+                      for (String cand : List.of(rawName, "." + rawName)) {
+                          OfflinePlayer cached = Bukkit.getOfflinePlayerIfCached(cand);
+                          if (cached != null && (cached.hasPlayedBefore() || cached.isOnline())) { target = cached; break; }
+                      }
+                  }
+                  if (target == null) {
+                      OfflinePlayer fallback = Bukkit.getOfflinePlayer(rawName);
+                      if (fallback.hasPlayedBefore() || fallback.isOnline() || getBalance(fallback.getUniqueId()) > 0L) target = fallback;
+                  }
+                  if (target == null) {
+                      sender.sendMessage(Component.text("[Wipe] Could not find player '" + rawName + "'.", NamedTextColor.RED));
+                      return;
+                  }
+                  UUID targetUuid = target.getUniqueId();
+                  String targetName = target.getName() != null ? target.getName() : rawName;
+                  if (sender instanceof Player sp && sp.getUniqueId().equals(targetUuid) && (args.length < 2 || !args[1].equalsIgnoreCase("confirm"))) {
+                      sender.sendMessage(Component.text("[Wipe] Safety check: type /wipe " + targetName + " confirm to wipe yourself.", NamedTextColor.RED));
+                      return;
+                  }
+
+                  // 1. Permanently erase money (disappears forever — goes nowhere!)
+                  long erasedMoney = getBalance(targetUuid);
+                  if (erasedMoney > 0L) {
+                      if (!setBalance(targetUuid, 0L)) withdrawMoney(targetUuid, erasedMoney);
+                  }
+
+                  // 2. Wipe & extract Ender Chest (StrudsEChest 54-slot double EC + vanilla EC)
+                  int ecCount = 0;
+                  List<ItemStack> ecItems = extractAndWipePlayerEnderChest(targetUuid, online);
+                  for (ItemStack item : ecItems) {
+                      if (item != null && !item.getType().isAir() && !isGuiButtonItem(item)) {
+                          disposalItems.add(stripHoverWorthLore(item.clone()));
+                          ecCount++;
+                      }
+                  }
+
+                  // 3. Wipe & extract Inventory (main, hotbar, armor, offhand, cursor)
+                  int invCount = 0;
+                  boolean queuedOfflineInvWipe = false;
+                  if (online != null && online.isOnline()) {
+                      online.closeInventory();
+                      ItemStack cursor = online.getItemOnCursor();
+                      if (cursor != null && !cursor.getType().isAir() && !isGuiButtonItem(cursor)) {
+                          disposalItems.add(stripHoverWorthLore(cursor.clone()));
+                          online.setItemOnCursor(null);
+                          invCount++;
+                      }
+                      ItemStack[] contents = online.getInventory().getContents();
+                      for (int i = 0; i < contents.length; i++) {
+                          ItemStack item = contents[i];
+                          if (item != null && !item.getType().isAir() && !isGuiButtonItem(item)) {
+                              disposalItems.add(stripHoverWorthLore(item.clone()));
+                              invCount++;
+                          }
+                      }
+                      online.getInventory().clear();
+                      online.updateInventory();
+                      online.sendMessage(Component.text("[StrudSMP] Your inventory, Ender Chest, and balance have been wiped by staff.", NamedTextColor.RED));
+                  } else {
+                      pendingInventoryWipes.add(targetUuid);
+                      queuedOfflineInvWipe = true;
+                  }
+
+                  saveDisposalData();
+                  if (sender instanceof Player p) p.playSound(p.getLocation(), Sound.ENTITY_WITHER_BREAK_BLOCK, 0.7f, 1.2f);
+                  sender.sendMessage(Component.text("[Wipe] ", NamedTextColor.RED, TextDecoration.BOLD)
+                          .append(Component.text("Wiped " + targetName + "! ", NamedTextColor.YELLOW).decoration(TextDecoration.BOLD, false))
+                          .append(Component.text(formatMoney(erasedMoney) + " erased forever", NamedTextColor.RED).decoration(TextDecoration.BOLD, false))
+                          .append(Component.text(" | ", NamedTextColor.DARK_GRAY).decoration(TextDecoration.BOLD, false))
+                          .append(Component.text((invCount + ecCount) + " stack(s) (" + invCount + " inv + " + ecCount + " EC) moved to /disposal!", NamedTextColor.GREEN).decoration(TextDecoration.BOLD, false)));
+                  if (queuedOfflineInvWipe) {
+                      sender.sendMessage(Component.text("[Wipe] " + targetName + " is offline: money & StrudsEChest were wiped immediately, and their inventory is queued to wipe into /disposal if they ever rejoin.", NamedTextColor.GRAY));
+                  }
+              }
+
+              private void applyPendingWipeOnJoin(Player player) {
+                  if (player == null || !player.isOnline()) return;
+                  if (!pendingInventoryWipes.remove(player.getUniqueId())) return;
+                  long extraMoney = getBalance(player.getUniqueId());
+                  if (extraMoney > 0L) {
+                      if (!setBalance(player.getUniqueId(), 0L)) withdrawMoney(player.getUniqueId(), extraMoney);
+                  }
+                  int moved = 0;
+                  for (ItemStack item : player.getInventory().getContents()) {
+                      if (item != null && !item.getType().isAir() && !isGuiButtonItem(item)) {
+                          disposalItems.add(stripHoverWorthLore(item.clone()));
+                          moved++;
+                      }
+                  }
+                  player.getInventory().clear();
+                  for (ItemStack ecItem : extractAndWipePlayerEnderChest(player.getUniqueId(), player)) {
+                      if (ecItem != null && !ecItem.getType().isAir() && !isGuiButtonItem(ecItem)) {
+                          disposalItems.add(stripHoverWorthLore(ecItem.clone()));
+                          moved++;
+                      }
+                  }
+                  player.updateInventory();
+                  saveDisposalData();
+                  player.sendMessage(Component.text("[StrudSMP] A pending staff wipe was applied to your account.", NamedTextColor.RED));
+                  plugin.getLogger().info("[Wipe] Applied pending offline wipe for " + player.getName() + " (" + moved + " stack(s) moved to /disposal).");
+              }
+
+              @SuppressWarnings("unchecked")
+              private List<ItemStack> extractAndWipePlayerEnderChest(UUID targetUuid, Player onlinePlayer) {
+                  List<ItemStack> out = new ArrayList<>();
+                  Plugin ecPlugin = Bukkit.getPluginManager().getPlugin("StrudsEChest");
+                  boolean handledByPlugin = false;
+                  if (ecPlugin != null && ecPlugin.isEnabled()) {
+                      try {
+                          Method m = ecPlugin.getClass().getMethod("wipeAndExtractEnderChest", UUID.class);
+                          Object res = m.invoke(ecPlugin, targetUuid);
+                          if (res instanceof List<?> list) {
+                              for (Object o : list) if (o instanceof ItemStack is && !is.getType().isAir()) out.add(is);
+                              handledByPlugin = true;
+                          }
+                      } catch (Throwable ignored) {}
+                  }
+                  if (!handledByPlugin && onlinePlayer != null && onlinePlayer.isOnline()) {
+                      Inventory vEc = onlinePlayer.getEnderChest();
+                      for (int i = 0; i < vEc.getSize(); i++) {
+                          ItemStack is = vEc.getItem(i);
+                          if (is != null && !is.getType().isAir() && !isGuiButtonItem(is)) out.add(is.clone());
+                          vEc.setItem(i, null);
+                      }
+                  }
+                  return out;
+              }
+
+              private void loadDisposalData() {
+                  disposalItems.clear();
+                  pendingInventoryWipes.clear();
+                  if (!disposalFile.exists()) { plugin.getDataFolder().mkdirs(); try { disposalFile.createNewFile(); } catch (IOException ignored) {} }
+                  disposalConfig = YamlConfiguration.loadConfiguration(disposalFile);
+                  List<?> rawList = disposalConfig.getList("items");
+                  if (rawList != null) {
+                      for (Object obj : rawList) {
+                          if (obj instanceof ItemStack is && !is.getType().isAir()) disposalItems.add(is);
+                      }
+                  }
+                  for (String uid : disposalConfig.getStringList("pendingInventoryWipes")) {
+                      try { pendingInventoryWipes.add(UUID.fromString(uid)); } catch (Exception ignored) {}
+                  }
+              }
+
+              private void saveDisposalData() {
+                  disposalConfig = new YamlConfiguration();
+                  disposalConfig.set("items", new ArrayList<>(disposalItems));
+                  List<String> pending = new ArrayList<>();
+                  for (UUID uid : pendingInventoryWipes) pending.add(uid.toString());
+                  disposalConfig.set("pendingInventoryWipes", pending);
+                  try { disposalConfig.save(disposalFile); } catch (IOException ignored) {}
+              }
+
+              // ==================== GLOBAL & STANDALONE ENCHANTED PRICING (/enchantprice) ====================
+
+              private List<Material> resolveEnchantTargetMaterials(String token) {
+                  if (token == null || token.isBlank()) return List.of();
+                  String key = token.trim().toLowerCase(Locale.ROOT);
+                  return switch (key) {
+                      case "netherite", "netherite_set", "neth" -> List.of(
+                              Material.NETHERITE_HELMET, Material.NETHERITE_CHESTPLATE, Material.NETHERITE_LEGGINGS, Material.NETHERITE_BOOTS,
+                              Material.NETHERITE_SWORD, Material.NETHERITE_PICKAXE, Material.NETHERITE_AXE, Material.NETHERITE_SHOVEL, Material.NETHERITE_HOE
+                      );
+                      case "netherite_armor", "neth_armor" -> List.of(
+                              Material.NETHERITE_HELMET, Material.NETHERITE_CHESTPLATE, Material.NETHERITE_LEGGINGS, Material.NETHERITE_BOOTS
+                      );
+                      case "netherite_tools", "neth_tools" -> List.of(
+                              Material.NETHERITE_SWORD, Material.NETHERITE_PICKAXE, Material.NETHERITE_AXE, Material.NETHERITE_SHOVEL, Material.NETHERITE_HOE
+                      );
+                      case "diamond", "diamond_set" -> List.of(
+                              Material.DIAMOND_HELMET, Material.DIAMOND_CHESTPLATE, Material.DIAMOND_LEGGINGS, Material.DIAMOND_BOOTS,
+                              Material.DIAMOND_SWORD, Material.DIAMOND_PICKAXE, Material.DIAMOND_AXE, Material.DIAMOND_SHOVEL, Material.DIAMOND_HOE
+                      );
+                      case "diamond_armor" -> List.of(
+                              Material.DIAMOND_HELMET, Material.DIAMOND_CHESTPLATE, Material.DIAMOND_LEGGINGS, Material.DIAMOND_BOOTS
+                      );
+                      case "diamond_tools" -> List.of(
+                              Material.DIAMOND_SWORD, Material.DIAMOND_PICKAXE, Material.DIAMOND_AXE, Material.DIAMOND_SHOVEL, Material.DIAMOND_HOE
+                      );
+                      case "iron", "iron_set" -> List.of(
+                              Material.IRON_HELMET, Material.IRON_CHESTPLATE, Material.IRON_LEGGINGS, Material.IRON_BOOTS,
+                              Material.IRON_SWORD, Material.IRON_PICKAXE, Material.IRON_AXE, Material.IRON_SHOVEL, Material.IRON_HOE
+                      );
+                      case "gold", "golden", "gold_set" -> List.of(
+                              Material.GOLDEN_HELMET, Material.GOLDEN_CHESTPLATE, Material.GOLDEN_LEGGINGS, Material.GOLDEN_BOOTS,
+                              Material.GOLDEN_SWORD, Material.GOLDEN_PICKAXE, Material.GOLDEN_AXE, Material.GOLDEN_SHOVEL, Material.GOLDEN_HOE
+                      );
+                      case "armor" -> {
+                          List<Material> list = new ArrayList<>();
+                          for (Material m : alphabeticalItems) {
+                              String n = m.name();
+                              if (n.endsWith("_HELMET") || n.endsWith("_CHESTPLATE") || n.endsWith("_LEGGINGS") || n.endsWith("_BOOTS")) list.add(m);
+                          }
+                          yield list;
+                      }
+                      case "weapons" -> {
+                          List<Material> list = new ArrayList<>();
+                          for (Material m : alphabeticalItems) {
+                              String n = m.name();
+                              if (n.endsWith("_SWORD") || n.endsWith("_AXE") || m == Material.BOW || m == Material.CROSSBOW || m == Material.TRIDENT || m == Material.MACE) list.add(m);
+                          }
+                          yield list;
+                      }
+                      case "tools" -> {
+                          List<Material> list = new ArrayList<>();
+                          for (Material m : alphabeticalItems) {
+                              String n = m.name();
+                              if (n.endsWith("_PICKAXE") || n.endsWith("_SHOVEL") || n.endsWith("_HOE") || n.endsWith("_AXE") || m == Material.FISHING_ROD || m == Material.SHEARS) list.add(m);
+                          }
+                          yield list;
+                      }
+                      case "books", "book", "enchanted_books" -> List.of(Material.ENCHANTED_BOOK);
+                      default -> {
+                          Material mat = matchMaterialSmart(token);
+                          yield (mat != null && mat.isItem() && !mat.isAir()) ? List.of(mat) : List.of();
+                      }
+                  };
+              }
+
+              private boolean updateAhListingPrice(AhListingRef ref, long newPrice) {
+                  if (ref == null || ref.entryObj() == null || newPrice <= 0L) return false;
+                  boolean updated = false;
+                  try {
+                      for (Class<?> c = ref.entryObj().getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                          for (Field f : c.getDeclaredFields()) {
+                              f.setAccessible(true);
+                              String fn = f.getName().toLowerCase(Locale.ROOT);
+                              if (!fn.contains("price") && !fn.contains("cost")) continue;
+                              Class<?> t = f.getType();
+                              if (t == long.class || t == Long.class) { f.set(ref.entryObj(), newPrice); updated = true; }
+                              else if (t == double.class || t == Double.class) { f.set(ref.entryObj(), (double) newPrice); updated = true; }
+                              else if (t == int.class || t == Integer.class) { f.set(ref.entryObj(), (int) Math.min(Integer.MAX_VALUE, newPrice)); updated = true; }
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+                  return updated;
+              }
+
+              private void handleEnchantPriceCommand(CommandSender sender, String[] args) {
+                  if (!sender.isOp()) {
+                      sender.sendMessage(Component.text("[EnchantPrice] OP only.", NamedTextColor.RED));
+                      return;
+                  }
+                  if (args == null || args.length == 0 || args[0].equalsIgnoreCase("help")) {
+                      sendEnchantPriceHelp(sender);
+                      return;
+                  }
+                  String sub = args[0].toLowerCase(Locale.ROOT);
+                  switch (sub) {
+                      case "info", "status" -> {
+                          if (args.length >= 2) {
+                              List<Material> mats = resolveEnchantTargetMaterials(args[1]);
+                              if (mats.isEmpty()) {
+                                  sender.sendMessage(Component.text("[EnchantPrice] Unknown item or gear set: " + args[1], NamedTextColor.RED));
+                                  return;
+                              }
+                              sender.sendMessage(Component.text("✦ Enchanted Price Info: " + args[1].toUpperCase(Locale.ROOT) + " (" + mats.size() + " item" + (mats.size() == 1 ? "" : "s") + ")", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD));
+                              sender.sendMessage(Component.text("  • Global Enchant Mult: ", NamedTextColor.GRAY).append(Component.text(trim(enchantGlobalMultiplier) + "x | ItemShop Ench Markup: " + trim(serverShopEnchantMarkup) + "x", NamedTextColor.AQUA)));
+                              int shown = 0;
+                              for (Material m : mats) {
+                                  if (shown++ >= 12) {
+                                      sender.sendMessage(Component.text("  ... and " + (mats.size() - 12) + " more", NamedTextColor.DARK_GRAY));
+                                      break;
+                                  }
+                                  Long flat = enchantItemFlatBonuses.get(m);
+                                  double mult = enchantItemMultipliers.getOrDefault(m, 1.0);
+                                  String detail = (flat != null) ? ("Flat Bonus: " + formatMoney(flat)) : ("Mult: " + trim(mult) + "x (Effective: " + trim(mult * enchantGlobalMultiplier) + "x)");
+                                  sender.sendMessage(Component.text("  • " + formatMat(m) + ": ", NamedTextColor.YELLOW).append(Component.text(detail, NamedTextColor.GREEN)));
+                              }
+                              return;
+                          }
+                          long gPct = Math.round((enchantGlobalMultiplier - 1.0) * 100.0);
+                          sender.sendMessage(Component.text("✦ Enchanted Gear Pricing Summary", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD));
+                          sender.sendMessage(Component.text("  • Global Enchanted Mult (/worth, /itemshop, /disposal): ", NamedTextColor.GRAY)
+                                  .append(Component.text(trim(enchantGlobalMultiplier) + "x (" + (gPct >= 0 ? "+" : "") + gPct + "%)", NamedTextColor.GREEN, TextDecoration.BOLD)));
+                          sender.sendMessage(Component.text("  • ItemShop Extra Enchant Markup: ", NamedTextColor.GRAY)
+                                  .append(Component.text(trim(serverShopEnchantMarkup) + "x", NamedTextColor.AQUA)));
+                          sender.sendMessage(Component.text("  • Standalone Item Overrides: ", NamedTextColor.GRAY)
+                                  .append(Component.text(enchantItemMultipliers.size() + " mult(s), " + enchantItemFlatBonuses.size() + " flat bonus(es)", NamedTextColor.YELLOW)));
+                          sendEnchantPriceHelp(sender);
+                      }
+                      case "increase", "add", "boost", "adjust" -> {
+                          if (args.length < 2) {
+                              sender.sendMessage(Component.text("[EnchantPrice] Usage: /enchantprice increase <percent> (e.g. 25% or -20%)", NamedTextColor.YELLOW));
+                              return;
+                          }
+                          try {
+                              double pct = Double.parseDouble(args[1].replace("%", "").trim());
+                              if (pct <= -95.0 || pct > 1000.0) throw new NumberFormatException();
+                              double factor = 1.0 + (pct / 100.0);
+                              enchantGlobalMultiplier = Math.max(0.05, Math.min(100.0, enchantGlobalMultiplier * factor));
+                              for (Map.Entry<Material, Long> e : enchantItemFlatBonuses.entrySet()) {
+                                  e.setValue(Math.max(0L, Math.round(e.getValue() * factor)));
+                              }
+                              saveAdminSettings();
+                              if (sender instanceof Player p) p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.35f);
+                              sender.sendMessage(Component.text("[EnchantPrice] ", NamedTextColor.LIGHT_PURPLE)
+                                      .append(Component.text("Adjusted ALL enchanted gear prices by " + (pct >= 0 ? "+" : "") + trim(pct) + "% across /worth, /itemshop, and /disposal! ", NamedTextColor.GREEN))
+                                      .append(Component.text("(Global now " + trim(enchantGlobalMultiplier) + "x)", NamedTextColor.GOLD, TextDecoration.BOLD)));
+                          } catch (Exception ex) {
+                              sender.sendMessage(Component.text("[EnchantPrice] Invalid percent. Example: /enchantprice increase 25% or /enchantprice increase -15%", NamedTextColor.RED));
+                          }
+                      }
+                      case "mult", "setmult" -> {
+                          if (args.length < 2) {
+                              sender.sendMessage(Component.text("[EnchantPrice] Usage: /enchantprice mult <multiplier> (e.g. 1.5 or 0.75)", NamedTextColor.YELLOW));
+                              return;
+                          }
+                          try {
+                              double mult = Double.parseDouble(args[1].replace("x", "").replace("X", "").trim());
+                              if (mult < 0.0 || mult > 100.0) throw new NumberFormatException();
+                              enchantGlobalMultiplier = mult;
+                              saveAdminSettings();
+                              if (sender instanceof Player p) p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.35f);
+                              sender.sendMessage(Component.text("[EnchantPrice] ", NamedTextColor.LIGHT_PURPLE)
+                                      .append(Component.text("Set global enchanted gear multiplier to ", NamedTextColor.GREEN))
+                                      .append(Component.text(trim(enchantGlobalMultiplier) + "x", NamedTextColor.GOLD, TextDecoration.BOLD))
+                                      .append(Component.text(" across /worth, /itemshop, and /disposal!", NamedTextColor.GREEN)));
+                          } catch (Exception ex) {
+                              sender.sendMessage(Component.text("[EnchantPrice] Invalid multiplier (0.0–100.0).", NamedTextColor.RED));
+                          }
+                      }
+                      case "item", "gear", "set" -> {
+                          if (args.length < 3) {
+                              sender.sendMessage(Component.text("[EnchantPrice] Usage: /enchantprice item <item|netherite|diamond|...> <increase|mult|bonus|reset> [value]", NamedTextColor.YELLOW));
+                              return;
+                          }
+                          List<Material> mats = resolveEnchantTargetMaterials(args[1]);
+                          if (mats.isEmpty()) {
+                              sender.sendMessage(Component.text("[EnchantPrice] Unknown item or gear set: " + args[1], NamedTextColor.RED));
+                              return;
+                          }
+                          String act = args[2].toLowerCase(Locale.ROOT);
+                          switch (act) {
+                              case "reset" -> {
+                                  for (Material m : mats) { enchantItemMultipliers.remove(m); enchantItemFlatBonuses.remove(m); }
+                                  saveAdminSettings();
+                                  sender.sendMessage(Component.text("[EnchantPrice] Reset standalone enchanted pricing for " + args[1] + " (" + mats.size() + " item(s)).", NamedTextColor.GREEN));
+                              }
+                              case "increase", "add", "boost", "adjust" -> {
+                                  if (args.length < 4) {
+                                      sender.sendMessage(Component.text("[EnchantPrice] Usage: /enchantprice item " + args[1] + " increase <percent> (e.g. 25% or -20%)", NamedTextColor.YELLOW));
+                                      return;
+                                  }
+                                  try {
+                                      double pct = Double.parseDouble(args[3].replace("%", "").trim());
+                                      if (pct <= -95.0 || pct > 1000.0) throw new NumberFormatException();
+                                      double factor = 1.0 + (pct / 100.0);
+                                      for (Material m : mats) {
+                                          if (enchantItemFlatBonuses.containsKey(m)) {
+                                              enchantItemFlatBonuses.put(m, Math.max(0L, Math.round(enchantItemFlatBonuses.get(m) * factor)));
+                                          } else {
+                                              double cur = enchantItemMultipliers.getOrDefault(m, 1.0);
+                                              enchantItemMultipliers.put(m, Math.max(0.05, Math.min(100.0, cur * factor)));
+                                          }
+                                      }
+                                      saveAdminSettings();
+                                      if (sender instanceof Player p) p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.35f);
+                                      sender.sendMessage(Component.text("[EnchantPrice] ", NamedTextColor.LIGHT_PURPLE)
+                                              .append(Component.text("Adjusted enchanted prices for " + args[1].toUpperCase(Locale.ROOT) + " (" + mats.size() + " item(s)) by ", NamedTextColor.GREEN))
+                                              .append(Component.text((pct >= 0 ? "+" : "") + trim(pct) + "%", NamedTextColor.GOLD, TextDecoration.BOLD))
+                                              .append(Component.text("!", NamedTextColor.GREEN)));
+                                  } catch (Exception ex) {
+                                      sender.sendMessage(Component.text("[EnchantPrice] Invalid percent: " + args[3], NamedTextColor.RED));
+                                  }
+                              }
+                              case "mult", "setmult" -> {
+                                  if (args.length < 4) {
+                                      sender.sendMessage(Component.text("[EnchantPrice] Usage: /enchantprice item " + args[1] + " mult <multiplier>", NamedTextColor.YELLOW));
+                                      return;
+                                  }
+                                  try {
+                                      double mult = Double.parseDouble(args[3].replace("x", "").replace("X", "").trim());
+                                      if (mult < 0.0 || mult > 100.0) throw new NumberFormatException();
+                                      for (Material m : mats) {
+                                          enchantItemFlatBonuses.remove(m);
+                                          enchantItemMultipliers.put(m, mult);
+                                      }
+                                      saveAdminSettings();
+                                      if (sender instanceof Player p) p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.35f);
+                                      sender.sendMessage(Component.text("[EnchantPrice] ", NamedTextColor.LIGHT_PURPLE)
+                                              .append(Component.text("Set standalone enchanted multiplier for " + args[1].toUpperCase(Locale.ROOT) + " (" + mats.size() + " item(s)) to ", NamedTextColor.GREEN))
+                                              .append(Component.text(trim(mult) + "x", NamedTextColor.GOLD, TextDecoration.BOLD))
+                                              .append(Component.text("!", NamedTextColor.GREEN)));
+                                  } catch (Exception ex) {
+                                      sender.sendMessage(Component.text("[EnchantPrice] Invalid multiplier: " + args[3], NamedTextColor.RED));
+                                  }
+                              }
+                              case "bonus", "flat", "price" -> {
+                                  if (args.length < 4) {
+                                      sender.sendMessage(Component.text("[EnchantPrice] Usage: /enchantprice item " + args[1] + " bonus <amount> (e.g. 250K)", NamedTextColor.YELLOW));
+                                      return;
+                                  }
+                                  try {
+                                      long flat = parseMoneyInput(args[3]);
+                                      if (flat < 0L) throw new NumberFormatException();
+                                      for (Material m : mats) enchantItemFlatBonuses.put(m, flat);
+                                      saveAdminSettings();
+                                      if (sender instanceof Player p) p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.35f);
+                                      sender.sendMessage(Component.text("[EnchantPrice] ", NamedTextColor.LIGHT_PURPLE)
+                                              .append(Component.text("Set standalone flat enchanted bonus for " + args[1].toUpperCase(Locale.ROOT) + " (" + mats.size() + " item(s)) to ", NamedTextColor.GREEN))
+                                              .append(Component.text(formatMoney(flat), NamedTextColor.GOLD, TextDecoration.BOLD))
+                                              .append(Component.text("!", NamedTextColor.GREEN)));
+                                  } catch (Exception ex) {
+                                      sender.sendMessage(Component.text("[EnchantPrice] Invalid amount: " + args[3], NamedTextColor.RED));
+                                  }
+                              }
+                              default -> sender.sendMessage(Component.text("[EnchantPrice] Usage: /enchantprice item <item|set> <increase|mult|bonus|reset> [value]", NamedTextColor.YELLOW));
+                          }
+                      }
+                      case "ah" -> {
+                          if (args.length < 3) {
+                              sender.sendMessage(Component.text("[EnchantPrice] Usage: /enchantprice ah increase <percent>  OR  /enchantprice ah <item|set> increase <percent>", NamedTextColor.YELLOW));
+                              return;
+                          }
+                          Set<Material> filterMats = null;
+                          String pctArg;
+                          String scopeLabel;
+                          if (args[1].equalsIgnoreCase("increase") || args[1].equalsIgnoreCase("adjust")) {
+                              pctArg = args[2];
+                              scopeLabel = "ALL enchanted /ah listings";
+                          } else if (args.length >= 4 && (args[2].equalsIgnoreCase("increase") || args[2].equalsIgnoreCase("adjust"))) {
+                              List<Material> resolved = resolveEnchantTargetMaterials(args[1]);
+                              if (resolved.isEmpty()) {
+                                  sender.sendMessage(Component.text("[EnchantPrice] Unknown item or gear set: " + args[1], NamedTextColor.RED));
+                                  return;
+                              }
+                              filterMats = EnumSet.copyOf(resolved);
+                              pctArg = args[3];
+                              scopeLabel = args[1].toUpperCase(Locale.ROOT) + " enchanted /ah listings";
+                          } else {
+                              sender.sendMessage(Component.text("[EnchantPrice] Usage: /enchantprice ah increase <percent>  OR  /enchantprice ah <item|set> increase <percent>", NamedTextColor.YELLOW));
+                              return;
+                          }
+                          try {
+                              double pct = Double.parseDouble(pctArg.replace("%", "").trim());
+                              if (pct <= -95.0 || pct > 1000.0) throw new NumberFormatException();
+                              double factor = 1.0 + (pct / 100.0);
+                              int updatedCount = 0;
+                              for (AhListingRef ref : collectAllAhListings(System.currentTimeMillis())) {
+                                  if (!hasEnchantOrTrim(ref.item())) continue;
+                                  if (filterMats != null && !filterMats.contains(ref.item().getType())) continue;
+                                  long newPrice = Math.max(1L, Math.round(ref.totalPrice() * factor));
+                                  if (updateAhListingPrice(ref, newPrice)) updatedCount++;
+                              }
+                              saveAhStoreIfPossible();
+                              if (sender instanceof Player p) p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.35f);
+                              sender.sendMessage(Component.text("[EnchantPrice] ", NamedTextColor.LIGHT_PURPLE)
+                                      .append(Component.text("Updated " + updatedCount + " active " + scopeLabel + " by ", NamedTextColor.GREEN))
+                                      .append(Component.text((pct >= 0 ? "+" : "") + trim(pct) + "%", NamedTextColor.GOLD, TextDecoration.BOLD))
+                                      .append(Component.text("!", NamedTextColor.GREEN)));
+                          } catch (Exception ex) {
+                              sender.sendMessage(Component.text("[EnchantPrice] Invalid percent: " + pctArg, NamedTextColor.RED));
+                          }
+                      }
+                      case "reset" -> {
+                          if (args.length == 1 || args[1].equalsIgnoreCase("all")) {
+                              enchantGlobalMultiplier = 1.0;
+                              enchantItemMultipliers.clear();
+                              enchantItemFlatBonuses.clear();
+                              saveAdminSettings();
+                              sender.sendMessage(Component.text("[EnchantPrice] Reset ALL global & standalone enchanted gear pricing back to 1.0x default!", NamedTextColor.GREEN));
+                          } else {
+                              List<Material> mats = resolveEnchantTargetMaterials(args[1]);
+                              if (mats.isEmpty()) {
+                                  sender.sendMessage(Component.text("[EnchantPrice] Unknown item or gear set: " + args[1], NamedTextColor.RED));
+                                  return;
+                              }
+                              for (Material m : mats) { enchantItemMultipliers.remove(m); enchantItemFlatBonuses.remove(m); }
+                              saveAdminSettings();
+                              sender.sendMessage(Component.text("[EnchantPrice] Reset enchanted pricing for " + args[1].toUpperCase(Locale.ROOT) + " (" + mats.size() + " item(s)).", NamedTextColor.GREEN));
+                          }
+                      }
+                      default -> sendEnchantPriceHelp(sender);
+                  }
+              }
+
+              private void sendEnchantPriceHelp(CommandSender sender) {
+                  sender.sendMessage(Component.text("  • /enchantprice increase <percent> ", NamedTextColor.YELLOW).append(Component.text("(e.g. 25% or -20% for ALL enchanted items)", NamedTextColor.GRAY)));
+                  sender.sendMessage(Component.text("  • /enchantprice mult <mult> ", NamedTextColor.YELLOW).append(Component.text("(set global enchanted multiplier)", NamedTextColor.GRAY)));
+                  sender.sendMessage(Component.text("  • /enchantprice item <item|netherite|diamond|...> increase <percent>", NamedTextColor.YELLOW));
+                  sender.sendMessage(Component.text("  • /enchantprice item <item|set> mult <mult>  |  bonus <amount>", NamedTextColor.YELLOW));
+                  sender.sendMessage(Component.text("  • /enchantprice ah [item|set] increase <percent> ", NamedTextColor.YELLOW).append(Component.text("(mark up/down active enchanted /ah listings)", NamedTextColor.GRAY)));
+                  sender.sendMessage(Component.text("  • /enchantprice info [item|set]  |  /enchantprice reset [item|set|all]", NamedTextColor.YELLOW));
+              }
+
               private void loadAdminSettings() {
                   manualBaseOverrides.clear();
                   if (!settingsFile.exists()) { plugin.getDataFolder().mkdirs(); try { settingsFile.createNewFile(); } catch (IOException ignored) {} }
@@ -5844,6 +6948,18 @@ jobs:
                   for (String uid : settingsConfig.getStringList("orderDropModePlayers")) {
                       try { orderDropModePlayers.add(UUID.fromString(uid)); } catch (Exception ignored) {}
                   }
+                  disposalPriceMultiplier = Math.max(0.05, settingsConfig.getDouble("disposalPriceMultiplier", 1.0));
+                  enchantGlobalMultiplier = Math.max(0.0, settingsConfig.getDouble("enchantGlobalMultiplier", 1.0));
+                  enchantItemMultipliers.clear();
+                  ConfigurationSection emSec = settingsConfig.getConfigurationSection("enchantItemMultipliers");
+                  if (emSec != null) for (String key : emSec.getKeys(false)) {
+                      try { Material m = Material.valueOf(key); double v = emSec.getDouble(key, 1.0); if (v >= 0.0) enchantItemMultipliers.put(m, v); } catch (Exception ignored) {}
+                  }
+                  enchantItemFlatBonuses.clear();
+                  ConfigurationSection efSec = settingsConfig.getConfigurationSection("enchantItemFlatBonuses");
+                  if (efSec != null) for (String key : efSec.getKeys(false)) {
+                      try { Material m = Material.valueOf(key); long v = efSec.getLong(key, -1L); if (v >= 0L) enchantItemFlatBonuses.put(m, v); } catch (Exception ignored) {}
+                  }
               }
               private void saveAdminSettings() {
                   settingsConfig = new YamlConfiguration();
@@ -5864,6 +6980,10 @@ jobs:
                   List<String> dropModeIds = new ArrayList<>();
                   for (UUID uid : orderDropModePlayers) dropModeIds.add(uid.toString());
                   settingsConfig.set("orderDropModePlayers", dropModeIds);
+                  settingsConfig.set("disposalPriceMultiplier", disposalPriceMultiplier);
+                  settingsConfig.set("enchantGlobalMultiplier", enchantGlobalMultiplier);
+                  for (Map.Entry<Material, Double> e : enchantItemMultipliers.entrySet()) settingsConfig.set("enchantItemMultipliers." + e.getKey().name(), e.getValue());
+                  for (Map.Entry<Material, Long> e : enchantItemFlatBonuses.entrySet()) settingsConfig.set("enchantItemFlatBonuses." + e.getKey().name(), e.getValue());
                   try { settingsConfig.save(settingsFile); } catch (IOException ignored) {}
               }
               private void loadOrders() {
