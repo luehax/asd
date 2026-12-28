@@ -1336,7 +1336,11 @@ jobs:
           import org.bukkit.event.EventHandler;
           import org.bukkit.event.EventPriority;
           import org.bukkit.event.Listener;
+          import org.bukkit.event.entity.CreatureSpawnEvent;
           import org.bukkit.event.entity.EntityDamageEvent;
+          import org.bukkit.event.entity.EntitySpawnEvent;
+          import org.bukkit.event.world.ChunkLoadEvent;
+          import org.bukkit.event.world.WorldLoadEvent;
           import org.bukkit.event.player.PlayerCommandPreprocessEvent;
           import org.bukkit.event.player.PlayerInteractAtEntityEvent;
           import org.bukkit.event.player.PlayerInteractEntityEvent;
@@ -1392,6 +1396,7 @@ jobs:
               private Field balanceMapField = null;
               private long lastDiskSyncMs = 0L;
               private long animTick = 0L;
+              private boolean spawningOwnEntity = false;
 
               public StrudBaltopDisplay(Plugin plugin) {
                   this.plugin = plugin;
@@ -1403,6 +1408,7 @@ jobs:
 
                   // Spawn saved Baltop NPC & live board after worlds finish loading
                   Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                      loadStorage();
                       despawnAllTagged();
                       if (npcLocation != null && npcLocation.getWorld() != null) {
                           npcLocation.getWorld().getChunkAtAsync(npcLocation.getBlockX() >> 4, npcLocation.getBlockZ() >> 4, true).thenRun(() ->
@@ -1421,6 +1427,9 @@ jobs:
 
                   // Smooth 4-tick animation loop (only runs particles/rotations when a player is within 24 blocks)
                   Bukkit.getScheduler().runTaskTimer(plugin, this::animateTick, 40L, 4L);
+
+                  // Self-healing watchdog every 3 seconds so sky-island Baltop NPC & board never disappear!
+                  Bukkit.getScheduler().runTaskTimer(plugin, this::ensureBaltopAliveWatchdog, 80L, 60L);
               }
 
               private void discoverEconomyHooks() {
@@ -1679,12 +1688,19 @@ jobs:
                   if (w == null) return;
                   despawnAllTagged();
 
+                  spawningOwnEntity = true;
+                  try {
                   // 1. 3D Baltop Mannequin NPC (auto-wears #1 richest player's skin when skinMode == "top1"!)
+                  // Zero-gravity + immovable + non-despawning so sky islands 100+ blocks up NEVER drop or lose the NPC!
                   Mannequin npc = w.spawn(loc, Mannequin.class, m -> {
                       applyTargetSkin(m);
+                      m.setGravity(false);
                       m.setImmovable(true);
                       m.setInvulnerable(true);
                       m.setSilent(true);
+                      m.setCollidable(false);
+                      m.setRemoveWhenFarAway(false);
+                      m.setVisibleByDefault(true);
                       m.setPersistent(true);
                       m.customName(Component.text("✦ ", GOLD, TextDecoration.BOLD)
                               .append(gradientText("TOP BALANCES", 0xFBBF24, 0x4ADE80, true))
@@ -1711,7 +1727,7 @@ jobs:
                       d.setSeeThrough(false);
                       d.setLineWidth(250);
                       d.setAlignment(TextDisplay.TextAlignment.LEFT);
-                      d.setViewRange(0.75f);
+                      d.setViewRange(1.5f);
                       d.setBrightness(new Display.Brightness(15, 15));
                       d.setTransformation(new Transformation(
                               new Vector3f(0f, 0f, 0f),
@@ -1729,7 +1745,7 @@ jobs:
                   ItemDisplay crest = w.spawn(crestLoc, ItemDisplay.class, d -> {
                       d.setItemStack(makeGlowItem(Material.GOLD_BLOCK));
                       d.setBillboard(Display.Billboard.FIXED);
-                      d.setViewRange(0.75f);
+                      d.setViewRange(1.5f);
                       d.setBrightness(new Display.Brightness(15, 15));
                       d.setTransformation(new Transformation(
                               new Vector3f(0f, 0f, 0f),
@@ -1751,6 +1767,9 @@ jobs:
                       inter.getPersistentDataContainer().set(tagKey, PersistentDataType.STRING, "baltop");
                   });
                   spawnedIds.add(hitbox.getUniqueId());
+                  } finally {
+                      spawningOwnEntity = false;
+                  }
               }
 
               private void updateDisplayEntities() {
@@ -1989,6 +2008,100 @@ jobs:
               public void onDamage(EntityDamageEvent event) {
                   if (event.getEntity().getPersistentDataContainer().has(tagKey, PersistentDataType.STRING)) {
                       event.setCancelled(true);
+                  }
+              }
+
+              // Prevent WorldGuard mob-spawning:deny or spawn protection plugins from blocking our 3D Baltop NPC!
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+              public void onProtectedCreatureSpawn(CreatureSpawnEvent event) {
+                  if (spawningOwnEntity || event.getEntity().getPersistentDataContainer().has(tagKey, PersistentDataType.STRING)) {
+                      event.setCancelled(false);
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+              public void onProtectedEntitySpawn(EntitySpawnEvent event) {
+                  if (spawningOwnEntity || event.getEntity().getPersistentDataContainer().has(tagKey, PersistentDataType.STRING)) {
+                      event.setCancelled(false);
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR)
+              public void onWorldLoad(WorldLoadEvent event) {
+                  if (npcLocation == null) {
+                      Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                          loadStorage();
+                          if (npcLocation != null && npcLocation.getWorld() != null) {
+                              npcLocation.getWorld().getChunkAtAsync(npcLocation.getBlockX() >> 4, npcLocation.getBlockZ() >> 4, true).thenRun(() ->
+                                      Bukkit.getScheduler().runTask(plugin, () -> {
+                                          spawnDisplayAt(npcLocation);
+                                          refreshBaltop(true);
+                                      })
+                              );
+                          }
+                      }, 20L);
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR)
+              public void onChunkLoad(ChunkLoadEvent event) {
+                  if (npcLocation == null || npcLocation.getWorld() == null) return;
+                  if (event.getWorld().equals(npcLocation.getWorld())
+                          && event.getChunk().getX() == (npcLocation.getBlockX() >> 4)
+                          && event.getChunk().getZ() == (npcLocation.getBlockZ() >> 4)) {
+                      Bukkit.getScheduler().runTaskLater(plugin, this::ensureBaltopAliveWatchdog, 5L);
+                  }
+              }
+
+              private void ensureBaltopAliveWatchdog() {
+                  if (npcLocation == null || npcLocation.getWorld() == null) return;
+                  World w = npcLocation.getWorld();
+                  int cx = npcLocation.getBlockX() >> 4;
+                  int cz = npcLocation.getBlockZ() >> 4;
+                  if (!w.isChunkLoaded(cx, cz) || findNearestPlayer(npcLocation, 64.0) == null) return;
+
+                  Mannequin liveNpc = null;
+                  boolean hasBoard = false;
+                  for (UUID id : new ArrayList<>(spawnedIds)) {
+                      Entity e = Bukkit.getEntity(id);
+                      if (e == null || !e.isValid()) continue;
+                      if (e instanceof Mannequin m) liveNpc = m;
+                      else if (e instanceof TextDisplay) hasBoard = true;
+                  }
+
+                  if (liveNpc == null || !hasBoard) {
+                      // Re-adopt existing tagged entities in the loaded chunk before respawning
+                      List<UUID> adopted = new ArrayList<>();
+                      Mannequin chunkNpc = null;
+                      boolean chunkBoard = false;
+                      for (Entity ent : w.getChunkAt(cx, cz).getEntities()) {
+                          if (ent.getPersistentDataContainer().has(tagKey, PersistentDataType.STRING) && ent.isValid()) {
+                              adopted.add(ent.getUniqueId());
+                              if (ent instanceof Mannequin m) chunkNpc = m;
+                              else if (ent instanceof TextDisplay) chunkBoard = true;
+                          }
+                      }
+                      if (chunkNpc != null && chunkBoard) {
+                          spawnedIds.clear();
+                          spawnedIds.addAll(adopted);
+                          liveNpc = chunkNpc;
+                      } else {
+                          lastRenderedSignature = "";
+                          lastAppliedSkinKey = "";
+                          lastTop1Subtitle = "";
+                          spawnDisplayAt(npcLocation);
+                          refreshBaltop(false);
+                          return;
+                      }
+                  }
+
+                  if (liveNpc != null && liveNpc.isValid()) {
+                      liveNpc.setGravity(false);
+                      liveNpc.setImmovable(true);
+                      liveNpc.setRemoveWhenFarAway(false);
+                      if (liveNpc.getLocation().distanceSquared(npcLocation) > 0.25) {
+                          liveNpc.teleport(npcLocation);
+                      }
                   }
               }
 
