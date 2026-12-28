@@ -19,6 +19,21 @@ jobs:
         run: |
           find . -type f \( -name "*.yml" -o -name "*.gradle" -o -name "*.kts" -o -name "*.java" \) -exec sed -i 's/DonutEconomy/StrudEconomy/g; s/donuteconomy/strudeconomy/g' {} +
 
+          # Ensure Gradle paper-api is at least 1.21.11-R0.1-SNAPSHOT so native 3D Mannequin Baltop NPC compiles cleanly
+          python3 - << 'PYEOF_GRADLE'
+          import os, re
+          for fn in ('build.gradle', 'build.gradle.kts'):
+              if not os.path.exists(fn): continue
+              with open(fn, 'r', encoding='utf-8') as f: t = f.read()
+              def bump(m):
+                  minor = int(m.group(1))
+                  return 'paper-api:1.21.11-R0.1-SNAPSHOT' if minor < 11 else m.group(0)
+              nt = re.sub(r'paper-api:1\.21\.(\d+)-R0\.1-SNAPSHOT', bump, t)
+              if nt != t:
+                  with open(fn, 'w', encoding='utf-8') as f: f.write(nt)
+                  print(f"[StrudPatch] Bumped paper-api in {fn} to 1.21.11-R0.1-SNAPSHOT")
+          PYEOF_GRADLE
+
           # Strip Seller: and ID: lines from existing AH listing lore
           find src/main/java -type f -name "*.java" -exec sed -i '/"Seller:/d; /"ID:/d' {} +
 
@@ -1291,6 +1306,796 @@ jobs:
           }
           EOF
 
+
+          echo "$PKG_LINE" > "$PKG_DIR/StrudBaltopDisplay.java"
+          cat << 'EOF_BALTOP' >> "$PKG_DIR/StrudBaltopDisplay.java"
+
+          import io.papermc.paper.datacomponent.item.ResolvableProfile;
+          import net.kyori.adventure.text.Component;
+          import net.kyori.adventure.text.format.NamedTextColor;
+          import net.kyori.adventure.text.format.TextColor;
+          import net.kyori.adventure.text.format.TextDecoration;
+          import org.bukkit.Bukkit;
+          import org.bukkit.Color;
+          import org.bukkit.Location;
+          import org.bukkit.Material;
+          import org.bukkit.NamespacedKey;
+          import org.bukkit.OfflinePlayer;
+          import org.bukkit.Particle;
+          import org.bukkit.Sound;
+          import org.bukkit.World;
+          import org.bukkit.configuration.file.YamlConfiguration;
+          import org.bukkit.enchantments.Enchantment;
+          import org.bukkit.entity.Display;
+          import org.bukkit.entity.Entity;
+          import org.bukkit.entity.Interaction;
+          import org.bukkit.entity.ItemDisplay;
+          import org.bukkit.entity.Mannequin;
+          import org.bukkit.entity.Player;
+          import org.bukkit.entity.TextDisplay;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.EventPriority;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.entity.EntityDamageEvent;
+          import org.bukkit.event.player.PlayerCommandPreprocessEvent;
+          import org.bukkit.event.player.PlayerInteractAtEntityEvent;
+          import org.bukkit.event.player.PlayerInteractEntityEvent;
+          import org.bukkit.event.player.PlayerJoinEvent;
+          import org.bukkit.event.server.PluginDisableEvent;
+          import org.bukkit.event.server.TabCompleteEvent;
+          import org.bukkit.inventory.EntityEquipment;
+          import org.bukkit.inventory.EquipmentSlot;
+          import org.bukkit.inventory.ItemFlag;
+          import org.bukkit.inventory.ItemStack;
+          import org.bukkit.inventory.meta.ItemMeta;
+          import org.bukkit.persistence.PersistentDataType;
+          import org.bukkit.plugin.Plugin;
+          import org.bukkit.util.Transformation;
+          import org.joml.AxisAngle4f;
+          import org.joml.Vector3f;
+
+          import java.io.File;
+          import java.io.IOException;
+          import java.lang.reflect.Field;
+          import java.lang.reflect.Method;
+          import java.util.*;
+          import java.util.concurrent.ConcurrentHashMap;
+
+          public class StrudBaltopDisplay implements Listener {
+
+              private static final TextColor GOLD = TextColor.color(0xFBBF24);
+              private static final TextColor MINT = TextColor.color(0x4ADE80);
+              private static final TextColor DARK_PINK = TextColor.color(0xD63384);
+              private static final Color BOARD_BG = Color.fromARGB(185, 16, 12, 24);
+              private static final float BOARD_SCALE = 1.05f; // Strictly > 1.0 so Bedrock/Geyser players always see TextDisplay!
+
+              private record TopEntry(UUID uuid, String name, long balance) {}
+
+              private final Plugin plugin;
+              private final NamespacedKey tagKey;
+              private final File storageFile;
+
+              private Location npcLocation = null;
+              private String skinMode = "top1"; // "top1" (live auto-sync with #1 richest player), "steve", or any player username
+              private String lastAppliedSkinKey = "";
+              private String lastRenderedSignature = "";
+              private String lastTop1Subtitle = "";
+
+              private final List<UUID> spawnedIds = new ArrayList<>();
+              private final Map<UUID, Long> clickCooldownMs = new HashMap<>();
+              private final ConcurrentHashMap<UUID, Long> cachedDiskBalances = new ConcurrentHashMap<>();
+              private final ConcurrentHashMap<UUID, String> cachedNames = new ConcurrentHashMap<>();
+              private volatile List<TopEntry> cachedTop10 = Collections.emptyList();
+
+              private Method getBalanceMethod = null;
+              private Object balanceMapOwner = null;
+              private Field balanceMapField = null;
+              private long lastDiskSyncMs = 0L;
+              private long animTick = 0L;
+
+              public StrudBaltopDisplay(Plugin plugin) {
+                  this.plugin = plugin;
+                  this.tagKey = new NamespacedKey(plugin, "strud_baltop_npc");
+                  this.storageFile = new File(plugin.getDataFolder(), "baltop_npc.yml");
+
+                  discoverEconomyHooks();
+                  loadStorage();
+
+                  // Spawn saved Baltop NPC & live board after worlds finish loading
+                  Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                      despawnAllTagged();
+                      if (npcLocation != null && npcLocation.getWorld() != null) {
+                          npcLocation.getWorld().getChunkAtAsync(npcLocation.getBlockX() >> 4, npcLocation.getBlockZ() >> 4, true).thenRun(() ->
+                                  Bukkit.getScheduler().runTask(plugin, () -> {
+                                      spawnDisplayAt(npcLocation);
+                                      refreshBaltop(true);
+                                  })
+                          );
+                      } else {
+                          refreshBaltop(true);
+                      }
+                  }, 30L);
+
+                  // Live refresh every 5 seconds (100 ticks) straight from StrudEconomy in-memory balances!
+                  Bukkit.getScheduler().runTaskTimer(plugin, () -> refreshBaltop(false), 60L, 100L);
+
+                  // Smooth 4-tick animation loop (only runs particles/rotations when a player is within 24 blocks)
+                  Bukkit.getScheduler().runTaskTimer(plugin, this::animateTick, 40L, 4L);
+              }
+
+              private void discoverEconomyHooks() {
+                  try {
+                      getBalanceMethod = plugin.getClass().getMethod("getBalance", UUID.class);
+                  } catch (Throwable ignored) {}
+
+                  // Locate StrudEconomy's live in-memory Map<UUID, Long/Number> balances map (either on main class or a manager field)
+                  if (findBalanceMapOn(plugin)) return;
+                  String pkgPrefix = plugin.getClass().getPackageName();
+                  for (Field f : getAllFields(plugin.getClass())) {
+                      try {
+                          f.setAccessible(true);
+                          Object sub = f.get(plugin);
+                          if (sub != null && sub.getClass().getPackageName().startsWith(pkgPrefix)) {
+                              if (findBalanceMapOn(sub)) return;
+                          }
+                      } catch (Throwable ignored) {}
+                  }
+              }
+
+              private boolean findBalanceMapOn(Object target) {
+                  List<Field> fields = getAllFields(target.getClass());
+                  // Pass 1: prefer fields explicitly named "balances" / containing "bal"
+                  for (Field f : fields) {
+                      if (!Map.class.isAssignableFrom(f.getType())) continue;
+                      if (!f.getName().toLowerCase(Locale.ROOT).contains("bal")) continue;
+                      try {
+                          f.setAccessible(true);
+                          Object val = f.get(target);
+                          if (val instanceof Map<?, ?>) {
+                              balanceMapOwner = target;
+                              balanceMapField = f;
+                              return true;
+                          }
+                      } catch (Throwable ignored) {}
+                  }
+                  // Pass 2: any Map whose existing entries map UUID -> Number
+                  for (Field f : fields) {
+                      if (!Map.class.isAssignableFrom(f.getType())) continue;
+                      try {
+                          f.setAccessible(true);
+                          Object val = f.get(target);
+                          if (val instanceof Map<?, ?> map && !map.isEmpty()) {
+                              Map.Entry<?, ?> sample = map.entrySet().iterator().next();
+                              if (sample.getKey() instanceof UUID && sample.getValue() instanceof Number) {
+                                  balanceMapOwner = target;
+                                  balanceMapField = f;
+                                  return true;
+                              }
+                          }
+                      } catch (Throwable ignored) {}
+                  }
+                  return false;
+              }
+
+              private List<Field> getAllFields(Class<?> cls) {
+                  List<Field> out = new ArrayList<>();
+                  Class<?> cur = cls;
+                  while (cur != null && cur != Object.class) {
+                      out.addAll(Arrays.asList(cur.getDeclaredFields()));
+                      cur = cur.getSuperclass();
+                  }
+                  return out;
+              }
+
+              // ==================== /BALTOP ADMIN COMMANDS (OP ONLY) ====================
+
+              @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = false)
+              public void onBaltopAdminCommand(PlayerCommandPreprocessEvent event) {
+                  String raw = event.getMessage().trim();
+                  if (!raw.startsWith("/")) return;
+                  String[] parts = raw.split("\\s+");
+                  if (parts.length < 2) return;
+
+                  String base = parts[0].substring(1).toLowerCase(Locale.ROOT);
+                  int colon = base.indexOf(':');
+                  if (colon >= 0) base = base.substring(colon + 1);
+                  if (!base.equals("baltop") && !base.equals("balancetop")) return;
+
+                  String sub = parts[1].toLowerCase(Locale.ROOT);
+                  if (!sub.equals("setnpc") && !sub.equals("removenpc") && !sub.equals("skin") && !sub.equals("refresh")) {
+                      return; // Normal /baltop <page> passes straight through untouched!
+                  }
+
+                  event.setCancelled(true);
+                  Player p = event.getPlayer();
+                  if (!p.isOp()) {
+                      p.sendMessage(Component.text("No permission.", NamedTextColor.RED));
+                      return;
+                  }
+
+                  switch (sub) {
+                      case "setnpc" -> {
+                          if (parts.length >= 3) {
+                              skinMode = parts[2].trim();
+                          }
+                          Location loc = p.getLocation().clone();
+                          loc.setYaw(snapYaw45(loc.getYaw()));
+                          loc.setPitch(0f);
+                          npcLocation = loc;
+                          saveStorage();
+                          lastRenderedSignature = "";
+                          lastAppliedSkinKey = "";
+                          spawnDisplayAt(loc);
+                          refreshBaltop(true);
+                          p.playSound(loc, Sound.BLOCK_BEACON_ACTIVATE, 0.85f, 1.35f);
+                          p.sendMessage(Component.text("✦ ", GOLD, TextDecoration.BOLD)
+                                  .append(Component.text("Placed the live 3D Baltop NPC & Top 10 board right here! ", MINT))
+                                  .append(Component.text("(Character: " + skinMode + " • Change with /baltop skin <top1|steve|player>)", NamedTextColor.GRAY)));
+                      }
+                      case "skin" -> {
+                          if (parts.length < 3) {
+                              p.sendMessage(Component.text("Usage: /baltop skin <top1|steve|playerName> (top1 = live #1 richest player!)", NamedTextColor.YELLOW));
+                              return;
+                          }
+                          skinMode = parts[2].trim();
+                          saveStorage();
+                          lastAppliedSkinKey = "";
+                          if (npcLocation != null) {
+                              updateDisplayEntities();
+                          }
+                          p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
+                          p.sendMessage(Component.text("✦ Baltop 3D NPC character mode set to ", MINT)
+                                  .append(Component.text(skinMode, GOLD, TextDecoration.BOLD))
+                                  .append(Component.text(skinMode.equalsIgnoreCase("top1") ? " (auto-updates live to #1 richest player!)" : "!", MINT)));
+                      }
+                      case "removenpc" -> {
+                          despawnAllTagged();
+                          npcLocation = null;
+                          saveStorage();
+                          p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.8f, 0.9f);
+                          p.sendMessage(Component.text("✦ Removed the 3D Live Baltop NPC & hologram.", NamedTextColor.YELLOW));
+                      }
+                      case "refresh" -> {
+                          lastRenderedSignature = "";
+                          lastAppliedSkinKey = "";
+                          refreshBaltop(true);
+                          p.sendMessage(Component.text("✦ Refreshed live Baltop leaderboard & 3D NPC!", MINT));
+                      }
+                  }
+              }
+
+              @EventHandler
+              public void onTabComplete(TabCompleteEvent event) {
+                  if (!(event.getSender() instanceof Player p) || !p.isOp()) return;
+                  String buf = event.getBuffer();
+                  String lower = buf.toLowerCase(Locale.ROOT);
+                  if (!lower.startsWith("/baltop ") && !lower.startsWith("/balancetop ")) return;
+
+                  String[] parts = buf.split("\\s+", -1);
+                  if (parts.length == 2) {
+                      String pref = parts[1].toLowerCase(Locale.ROOT);
+                      List<String> opts = new ArrayList<>();
+                      for (String s : List.of("setnpc", "skin", "removenpc", "refresh")) {
+                          if (s.startsWith(pref)) opts.add(s);
+                      }
+                      event.setCompletions(opts);
+                  } else if (parts.length == 3 && (parts[1].equalsIgnoreCase("skin") || parts[1].equalsIgnoreCase("setnpc"))) {
+                      String pref = parts[2].toLowerCase(Locale.ROOT);
+                      List<String> opts = new ArrayList<>();
+                      for (String fixed : List.of("top1", "steve")) {
+                          if (fixed.startsWith(pref)) opts.add(fixed);
+                      }
+                      for (Player online : Bukkit.getOnlinePlayers()) {
+                          if (online.getName().toLowerCase(Locale.ROOT).startsWith(pref)) {
+                              opts.add(online.getName());
+                          }
+                      }
+                      event.setCompletions(opts);
+                  }
+              }
+
+              // ==================== LIVE IN-MEMORY + ASYNC BALTOP ENGINE ====================
+
+              private void refreshBaltop(boolean forceDisk) {
+                  if (npcLocation == null && !forceDisk) return;
+
+                  // 1. Snapshot live in-memory balances right on the main thread (microseconds, zero disk I/O!)
+                  Map<UUID, Long> liveSnap = new HashMap<>();
+                  if (balanceMapOwner != null && balanceMapField != null) {
+                      try {
+                          Object obj = balanceMapField.get(balanceMapOwner);
+                          if (obj instanceof Map<?, ?> map) {
+                              for (Map.Entry<?, ?> e : map.entrySet()) {
+                                  if (e.getKey() instanceof UUID uid && e.getValue() instanceof Number num) {
+                                      long v = Math.max(0L, num.longValue());
+                                      if (v > 0L) liveSnap.put(uid, v);
+                                  }
+                              }
+                          }
+                      } catch (Throwable ignored) {}
+                  }
+
+                  // Overlay live online player balances via getBalance(UUID) so online updates are instant!
+                  for (Player online : Bukkit.getOnlinePlayers()) {
+                      cachedNames.put(online.getUniqueId(), online.getName());
+                      if (getBalanceMethod != null) {
+                          try {
+                              Object res = getBalanceMethod.invoke(plugin, online.getUniqueId());
+                              if (res instanceof Number n) {
+                                  liveSnap.put(online.getUniqueId(), Math.max(0L, n.longValue()));
+                              }
+                          } catch (Throwable ignored) {}
+                      }
+                  }
+
+                  long now = System.currentTimeMillis();
+                  boolean readDisk = forceDisk || liveSnap.size() < 10 || (now - lastDiskSyncMs >= 30_000L);
+                  if (readDisk) lastDiskSyncMs = now;
+                  File balFile = new File(plugin.getDataFolder(), "balances.yml");
+
+                  Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+                      if (readDisk && balFile.exists()) {
+                          try {
+                              YamlConfiguration yml = YamlConfiguration.loadConfiguration(balFile);
+                              for (String k : yml.getKeys(false)) {
+                                  try {
+                                      UUID id = UUID.fromString(k);
+                                      long val = Math.max(0L, yml.getLong(k, 0L));
+                                      cachedDiskBalances.put(id, val);
+                                  } catch (Throwable ignored) {}
+                              }
+                          } catch (Throwable ignored) {}
+                      }
+
+                      Map<UUID, Long> merged = new HashMap<>(cachedDiskBalances);
+                      merged.putAll(liveSnap);
+
+                      List<Map.Entry<UUID, Long>> sorted = new ArrayList<>();
+                      for (Map.Entry<UUID, Long> e : merged.entrySet()) {
+                          if (e.getValue() > 0L) sorted.add(e);
+                      }
+                      sorted.sort((a, b) -> Long.compare(b.getValue(), a.getValue()));
+
+                      List<TopEntry> top10 = new ArrayList<>(10);
+                      for (int i = 0; i < Math.min(10, sorted.size()); i++) {
+                          UUID id = sorted.get(i).getKey();
+                          long bal = sorted.get(i).getValue();
+                          String name = cachedNames.computeIfAbsent(id, uid -> {
+                              OfflinePlayer op = Bukkit.getOfflinePlayer(uid);
+                              return op.getName() != null ? op.getName() : uid.toString().substring(0, 8);
+                          });
+                          top10.add(new TopEntry(id, name, bal));
+                      }
+                      cachedTop10 = top10;
+
+                      Bukkit.getScheduler().runTask(plugin, this::updateDisplayEntities);
+                  });
+              }
+
+              // ==================== 3D MANNEQUIN NPC & SEMI-HOLOGRAPHIC BOARD ====================
+
+              private void spawnDisplayAt(Location loc) {
+                  World w = loc.getWorld();
+                  if (w == null) return;
+                  despawnAllTagged();
+
+                  // 1. 3D Baltop Mannequin NPC (auto-wears #1 richest player's skin when skinMode == "top1"!)
+                  Mannequin npc = w.spawn(loc, Mannequin.class, m -> {
+                      applyTargetSkin(m);
+                      m.setImmovable(true);
+                      m.setInvulnerable(true);
+                      m.setSilent(true);
+                      m.setPersistent(true);
+                      m.customName(Component.text("✦ ", GOLD, TextDecoration.BOLD)
+                              .append(gradientText("TOP BALANCES", 0xFBBF24, 0x4ADE80, true))
+                              .append(Component.text(" ✦", MINT, TextDecoration.BOLD)));
+                      m.setCustomNameVisible(true);
+                      m.setDescription(buildNpcSubtitleComponent());
+
+                      EntityEquipment eq = m.getEquipment();
+                      if (eq != null) {
+                          eq.setItemInMainHand(makeGlowItem(Material.GOLD_INGOT));
+                          eq.setItemInOffHand(makeGlowItem(Material.EMERALD));
+                      }
+                      m.getPersistentDataContainer().set(tagKey, PersistentDataType.STRING, "baltop");
+                  });
+                  spawnedIds.add(npc.getUniqueId());
+
+                  // 2. Live Semi-Holographic Top 10 Panel floating cleanly above the NPC's nametag
+                  Location boardLoc = loc.clone().add(0.0, 2.70, 0.0);
+                  TextDisplay td = w.spawn(boardLoc, TextDisplay.class, d -> {
+                      d.text(buildTop10BoardComponent());
+                      d.setBillboard(Display.Billboard.FIXED);
+                      d.setBackgroundColor(BOARD_BG);
+                      d.setShadowed(true);
+                      d.setSeeThrough(false);
+                      d.setLineWidth(250);
+                      d.setAlignment(TextDisplay.TextAlignment.LEFT);
+                      d.setViewRange(0.75f);
+                      d.setBrightness(new Display.Brightness(15, 15));
+                      d.setTransformation(new Transformation(
+                              new Vector3f(0f, 0f, 0f),
+                              new AxisAngle4f(),
+                              new Vector3f(BOARD_SCALE, BOARD_SCALE, BOARD_SCALE),
+                              new AxisAngle4f()
+                      ));
+                      d.setPersistent(true);
+                      d.getPersistentDataContainer().set(tagKey, PersistentDataType.STRING, "baltop");
+                  });
+                  spawnedIds.add(td.getUniqueId());
+
+                  // 3. Spinning Glowing Gold Block crest hovering cleanly above the Top 10 board
+                  Location crestLoc = boardLoc.clone().add(0.0, 3.45, 0.0);
+                  ItemDisplay crest = w.spawn(crestLoc, ItemDisplay.class, d -> {
+                      d.setItemStack(makeGlowItem(Material.GOLD_BLOCK));
+                      d.setBillboard(Display.Billboard.FIXED);
+                      d.setViewRange(0.75f);
+                      d.setBrightness(new Display.Brightness(15, 15));
+                      d.setTransformation(new Transformation(
+                              new Vector3f(0f, 0f, 0f),
+                              new AxisAngle4f(),
+                              new Vector3f(0.55f, 0.55f, 0.55f),
+                              new AxisAngle4f()
+                      ));
+                      d.setPersistent(true);
+                      d.getPersistentDataContainer().set(tagKey, PersistentDataType.STRING, "baltop");
+                  });
+                  spawnedIds.add(crest.getUniqueId());
+
+                  // 4. Invisible Clickable Interaction Hitbox covering the panel so right-clicking opens /baltop
+                  Interaction hitbox = w.spawn(boardLoc.clone().add(0.0, -0.1, 0.0), Interaction.class, inter -> {
+                      inter.setInteractionWidth(2.4f);
+                      inter.setInteractionHeight(3.0f);
+                      inter.setResponsive(true);
+                      inter.setPersistent(true);
+                      inter.getPersistentDataContainer().set(tagKey, PersistentDataType.STRING, "baltop");
+                  });
+                  spawnedIds.add(hitbox.getUniqueId());
+              }
+
+              private void updateDisplayEntities() {
+                  if (npcLocation == null || npcLocation.getWorld() == null) return;
+                  if (!npcLocation.getWorld().isChunkLoaded(npcLocation.getBlockX() >> 4, npcLocation.getBlockZ() >> 4)) return;
+
+                  // Build compact signature so we only push entity updates when leaderboard or #1 actually changes!
+                  StringBuilder sig = new StringBuilder();
+                  for (TopEntry e : cachedTop10) {
+                      sig.append(e.name).append('=').append(e.balance).append(';');
+                  }
+                  String newSig = sig.toString();
+                  String desiredSkinKey = computeDesiredSkinKey();
+                  String desiredSubtitle = buildNpcSubtitlePlain();
+
+                  boolean textChanged = !newSig.equals(lastRenderedSignature);
+                  boolean skinChanged = !desiredSkinKey.equalsIgnoreCase(lastAppliedSkinKey);
+                  boolean subChanged = !desiredSubtitle.equals(lastTop1Subtitle);
+
+                  if (!textChanged && !skinChanged && !subChanged) return;
+
+                  Component boardComp = textChanged ? buildTop10BoardComponent() : null;
+                  Component subComp = subChanged ? buildNpcSubtitleComponent() : null;
+
+                  boolean foundAny = false;
+                  for (UUID id : new ArrayList<>(spawnedIds)) {
+                      Entity ent = Bukkit.getEntity(id);
+                      if (ent == null) continue;
+                      foundAny = true;
+                      if (ent instanceof TextDisplay td && boardComp != null) {
+                          td.text(boardComp);
+                      } else if (ent instanceof Mannequin man) {
+                          if (skinChanged) applyTargetSkin(man);
+                          if (subComp != null) man.setDescription(subComp);
+                      }
+                  }
+                  if (foundAny) {
+                      if (textChanged) lastRenderedSignature = newSig;
+                      if (skinChanged) lastAppliedSkinKey = desiredSkinKey;
+                      if (subChanged) lastTop1Subtitle = desiredSubtitle;
+                  }
+              }
+
+              private String computeDesiredSkinKey() {
+                  if (skinMode == null || skinMode.isBlank() || skinMode.equalsIgnoreCase("steve")) {
+                      return "steve";
+                  }
+                  if (skinMode.equalsIgnoreCase("top1")) {
+                      List<TopEntry> top = cachedTop10;
+                      if (top != null && !top.isEmpty()) {
+                          TopEntry first = top.get(0);
+                          Player online = Bukkit.getPlayer(first.uuid);
+                          if (online != null) return "online:" + online.getUniqueId();
+                          if (first.name != null && !first.name.isBlank() && !first.name.startsWith(".")) {
+                              return "name:" + first.name.toLowerCase(Locale.ROOT);
+                          }
+                      }
+                      return "steve";
+                  }
+                  Player onlinePin = Bukkit.getPlayerExact(skinMode);
+                  if (onlinePin != null) return "online:" + onlinePin.getUniqueId();
+                  return "name:" + skinMode.toLowerCase(Locale.ROOT);
+              }
+
+              private void applyTargetSkin(Mannequin m) {
+                  String key = computeDesiredSkinKey();
+                  lastAppliedSkinKey = key;
+
+                  if (key.equals("steve")) {
+                      m.setProfile(Mannequin.defaultProfile());
+                      return;
+                  }
+                  if (key.startsWith("online:")) {
+                      try {
+                          UUID uid = UUID.fromString(key.substring("online:".length()));
+                          Player online = Bukkit.getPlayer(uid);
+                          if (online != null) {
+                              m.setProfile(ResolvableProfile.resolvableProfile(online.getPlayerProfile()));
+                              return;
+                          }
+                      } catch (Throwable ignored) {}
+                  }
+                  if (key.startsWith("name:")) {
+                      String name = key.substring("name:".length());
+                      try {
+                          m.setProfile(ResolvableProfile.resolvableProfile().name(name).build());
+                          return;
+                      } catch (Throwable ignored) {}
+                  }
+                  m.setProfile(Mannequin.defaultProfile());
+              }
+
+              private String buildNpcSubtitlePlain() {
+                  List<TopEntry> top = cachedTop10;
+                  if (top != null && !top.isEmpty()) {
+                      TopEntry first = top.get(0);
+                      return "#1 " + first.name + " - " + StrudOrdersAndAhRevamp.formatMoney(first.balance);
+                  }
+                  return "Right-Click for /baltop!";
+              }
+
+              private Component buildNpcSubtitleComponent() {
+                  List<TopEntry> top = cachedTop10;
+                  if (top != null && !top.isEmpty()) {
+                      TopEntry first = top.get(0);
+                      return Component.text("#1 ", NamedTextColor.YELLOW, TextDecoration.BOLD)
+                              .append(Component.text(first.name, NamedTextColor.WHITE))
+                              .append(Component.text(" - ", NamedTextColor.GRAY))
+                              .append(Component.text(StrudOrdersAndAhRevamp.formatMoney(first.balance), NamedTextColor.GREEN, TextDecoration.BOLD));
+                  }
+                  return Component.text("Right-Click for /baltop!", NamedTextColor.YELLOW, TextDecoration.BOLD);
+              }
+
+              private Component buildTop10BoardComponent() {
+                  net.kyori.adventure.text.TextComponent.Builder b = Component.text();
+                  b.append(Component.text("✦ ", GOLD, TextDecoration.BOLD))
+                          .append(gradientText("TOP BALANCES (LIVE)", 0xFBBF24, 0x4ADE80, true))
+                          .append(Component.text(" ✦\n", MINT, TextDecoration.BOLD))
+                          .append(Component.text("━━━━━━━━━━━━━━━━━━━━━━\n", TextColor.color(0xCA8A04)));
+
+                  List<TopEntry> top = cachedTop10;
+                  if (top == null || top.isEmpty()) {
+                      b.append(Component.text("Loading live balances...\n", NamedTextColor.GRAY));
+                  } else {
+                      for (int i = 0; i < top.size(); i++) {
+                          TopEntry e = top.get(i);
+                          b.append(Component.text("#" + (i + 1) + " ", NamedTextColor.YELLOW, TextDecoration.BOLD))
+                                  .append(Component.text(e.name, NamedTextColor.WHITE))
+                                  .append(Component.text(" - ", NamedTextColor.GRAY))
+                                  .append(Component.text(StrudOrdersAndAhRevamp.formatMoney(e.balance) + "\n", NamedTextColor.GREEN, TextDecoration.BOLD));
+                      }
+                  }
+                  b.append(Component.text("━━━━━━━━━━━━━━━━━━━━━━\n", TextColor.color(0xCA8A04)))
+                          .append(Component.text("» Right-Click or type ", NamedTextColor.GRAY))
+                          .append(Component.text("/baltop", GOLD, TextDecoration.BOLD))
+                          .append(Component.text(" «", NamedTextColor.GRAY));
+                  return b.build();
+              }
+
+              // ==================== FLASHY ZERO-LAG ANIMATION ====================
+
+              private void animateTick() {
+                  if (npcLocation == null || npcLocation.getWorld() == null) return;
+                  World w = npcLocation.getWorld();
+                  if (!w.isChunkLoaded(npcLocation.getBlockX() >> 4, npcLocation.getBlockZ() >> 4)) return;
+
+                  Player nearest = findNearestPlayer(npcLocation, 24.0);
+                  if (nearest == null) return;
+
+                  animTick++;
+                  float spinYaw = (animTick * 7.5f) % 360f;
+                  float bobOffset = (float) Math.sin(animTick * 0.22) * 0.10f;
+
+                  for (UUID id : new ArrayList<>(spawnedIds)) {
+                      Entity ent = Bukkit.getEntity(id);
+                      if (ent instanceof ItemDisplay crest) {
+                          crest.setRotation(spinYaw, 0f);
+                          crest.setTransformation(new Transformation(
+                                  new Vector3f(0f, bobOffset, 0f),
+                                  new AxisAngle4f(),
+                                  new Vector3f(0.55f, 0.55f, 0.55f),
+                                  new AxisAngle4f()
+                          ));
+                      } else if (ent instanceof Mannequin man) {
+                          if (nearest.getLocation().distanceSquared(npcLocation) <= 64.0) {
+                              double dx = nearest.getLocation().getX() - npcLocation.getX();
+                              double dz = nearest.getLocation().getZ() - npcLocation.getZ();
+                              float lookYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+                              man.setRotation(lookYaw, 0f);
+                          }
+                      }
+                  }
+
+                  // Gold & emerald dual-helix swirl around the Baltop NPC's base
+                  double a1 = animTick * 0.35;
+                  double a2 = a1 + Math.PI;
+                  double r = 0.92;
+                  Particle.DustOptions goldDust = new Particle.DustOptions(Color.fromRGB(0xFB, 0xBF, 0x24), 1.0f);
+                  Particle.DustOptions greenDust = new Particle.DustOptions(Color.fromRGB(0x4A, 0xDE, 0x80), 1.0f);
+                  w.spawnParticle(Particle.DUST,
+                          npcLocation.getX() + Math.cos(a1) * r,
+                          npcLocation.getY() + 0.18 + (bobOffset * 0.5),
+                          npcLocation.getZ() + Math.sin(a1) * r,
+                          1, 0, 0, 0, 0, goldDust);
+                  w.spawnParticle(Particle.DUST,
+                          npcLocation.getX() + Math.cos(a2) * r,
+                          npcLocation.getY() + 0.18 - (bobOffset * 0.5),
+                          npcLocation.getZ() + Math.sin(a2) * r,
+                          1, 0, 0, 0, 0, greenDust);
+              }
+
+              private Player findNearestPlayer(Location loc, double maxDist) {
+                  double maxD2 = maxDist * maxDist;
+                  Player best = null;
+                  double bestD2 = maxD2;
+                  for (Player p : loc.getWorld().getPlayers()) {
+                      double d2 = p.getLocation().distanceSquared(loc);
+                      if (d2 < bestD2) {
+                          bestD2 = d2;
+                          best = p;
+                      }
+                  }
+                  return best;
+              }
+
+              // ==================== INTERACTION, PROTECTION & LIFECYCLE ====================
+
+              private void handleClick(Player p) {
+                  long now = System.currentTimeMillis();
+                  long prev = clickCooldownMs.getOrDefault(p.getUniqueId(), 0L);
+                  if (now - prev < 350L) return;
+                  clickCooldownMs.put(p.getUniqueId(), now);
+                  p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.8f, 1.3f);
+                  p.performCommand("baltop");
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+              public void onInteract(PlayerInteractEntityEvent event) {
+                  if (event.getHand() != EquipmentSlot.HAND) return;
+                  if (event.getRightClicked().getPersistentDataContainer().has(tagKey, PersistentDataType.STRING)) {
+                      event.setCancelled(true);
+                      handleClick(event.getPlayer());
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+              public void onInteractAt(PlayerInteractAtEntityEvent event) {
+                  if (event.getHand() != EquipmentSlot.HAND) return;
+                  if (event.getRightClicked().getPersistentDataContainer().has(tagKey, PersistentDataType.STRING)) {
+                      event.setCancelled(true);
+                      handleClick(event.getPlayer());
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+              public void onDamage(EntityDamageEvent event) {
+                  if (event.getEntity().getPersistentDataContainer().has(tagKey, PersistentDataType.STRING)) {
+                      event.setCancelled(true);
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR)
+              public void onJoin(PlayerJoinEvent event) {
+                  cachedNames.put(event.getPlayer().getUniqueId(), event.getPlayer().getName());
+              }
+
+              @EventHandler
+              public void onPluginDisable(PluginDisableEvent event) {
+                  if (event.getPlugin().equals(plugin)) {
+                      despawnAllTagged();
+                  }
+              }
+
+              private void despawnAllTagged() {
+                  for (UUID id : new ArrayList<>(spawnedIds)) {
+                      Entity e = Bukkit.getEntity(id);
+                      if (e != null) e.remove();
+                  }
+                  spawnedIds.clear();
+                  for (World w : Bukkit.getWorlds()) {
+                      for (Entity ent : w.getEntities()) {
+                          if (ent.getPersistentDataContainer().has(tagKey, PersistentDataType.STRING)) {
+                              ent.remove();
+                          }
+                      }
+                  }
+              }
+
+              private ItemStack makeGlowItem(Material mat) {
+                  ItemStack is = new ItemStack(mat);
+                  ItemMeta meta = is.getItemMeta();
+                  if (meta != null) {
+                      meta.addEnchant(Enchantment.UNBREAKING, 1, true);
+                      meta.addItemFlags(ItemFlag.HIDE_ENCHANTS, ItemFlag.HIDE_ATTRIBUTES);
+                      is.setItemMeta(meta);
+                  }
+                  return is;
+              }
+
+              private Component gradientText(String text, int startRgb, int endRgb, boolean bold) {
+                  if (text == null || text.isEmpty()) return Component.empty();
+                  int r1 = (startRgb >> 16) & 0xFF, g1 = (startRgb >> 8) & 0xFF, b1 = startRgb & 0xFF;
+                  int r2 = (endRgb >> 16) & 0xFF, g2 = (endRgb >> 8) & 0xFF, b2 = endRgb & 0xFF;
+                  int len = text.length();
+                  net.kyori.adventure.text.TextComponent.Builder out = Component.text();
+                  for (int i = 0; i < len; i++) {
+                      double t = (len == 1) ? 0.0 : ((double) i / (len - 1));
+                      int r = (int) Math.round(r1 + (r2 - r1) * t);
+                      int g = (int) Math.round(g1 + (g2 - g1) * t);
+                      int b = (int) Math.round(b1 + (b2 - b1) * t);
+                      Component ch = Component.text(String.valueOf(text.charAt(i)), TextColor.color(r, g, b));
+                      if (bold) ch = ch.decorate(TextDecoration.BOLD);
+                      out.append(ch);
+                  }
+                  return out.build();
+              }
+
+              private float snapYaw45(float yaw) {
+                  float norm = ((yaw % 360f) + 360f) % 360f;
+                  return Math.round(norm / 45f) * 45f;
+              }
+
+              private void loadStorage() {
+                  npcLocation = null;
+                  skinMode = "top1";
+                  if (!storageFile.exists()) return;
+                  YamlConfiguration cfg = YamlConfiguration.loadConfiguration(storageFile);
+                  skinMode = cfg.getString("skin-mode", "top1");
+                  if (skinMode == null || skinMode.isBlank()) skinMode = "top1";
+                  if (cfg.isConfigurationSection("loc")) {
+                      World w = Bukkit.getWorld(cfg.getString("loc.world", "world"));
+                      if (w != null) {
+                          npcLocation = new Location(
+                                  w,
+                                  cfg.getDouble("loc.x"),
+                                  cfg.getDouble("loc.y"),
+                                  cfg.getDouble("loc.z"),
+                                  (float) cfg.getDouble("loc.yaw"),
+                                  (float) cfg.getDouble("loc.pitch")
+                          );
+                      }
+                  }
+              }
+
+              private void saveStorage() {
+                  YamlConfiguration cfg = new YamlConfiguration();
+                  cfg.set("skin-mode", skinMode);
+                  if (npcLocation != null && npcLocation.getWorld() != null) {
+                      cfg.set("loc.world", npcLocation.getWorld().getName());
+                      cfg.set("loc.x", npcLocation.getX());
+                      cfg.set("loc.y", npcLocation.getY());
+                      cfg.set("loc.z", npcLocation.getZ());
+                      cfg.set("loc.yaw", npcLocation.getYaw());
+                      cfg.set("loc.pitch", npcLocation.getPitch());
+                  }
+                  try {
+                      plugin.getDataFolder().mkdirs();
+                      cfg.save(storageFile);
+                  } catch (IOException ex) {
+                      plugin.getLogger().warning("Failed saving baltop_npc.yml: " + ex.getMessage());
+                  }
+              }
+          }
+          EOF_BALTOP
+
           # Patch base DonutEconomy Java files for Trillion (T) formatting/parsing & scoreboard long Sins shorthand
           PKG_NAME=$(echo "$PKG_LINE" | sed 's/^package //; s/;//; s/[[:space:]]//g')
           python3 - "$PKG_NAME.StrudOrdersAndAhRevamp" << 'PYEOF'
@@ -1315,7 +2120,7 @@ jobs:
 
           for root, _, files in os.walk('src/main/java'):
               for fn in files:
-                  if not fn.endswith('.java') or fn in ('StrudOrdersAndAhRevamp.java', 'StrudPurchaseSoundListener.java'):
+                  if not fn.endswith('.java') or fn in ('StrudOrdersAndAhRevamp.java', 'StrudPurchaseSoundListener.java', 'StrudBaltopDisplay.java'):
                       continue
                   path = os.path.join(root, fn)
                   with open(path, 'r', encoding='utf-8') as f:
@@ -1416,7 +2221,7 @@ jobs:
                       print(f"[StrudPatch] Saw sidebar file (unpatched): {path}")
           PYEOF
 
-          sed -i 's/public void onEnable() {/public void onEnable() { getServer().getPluginManager().registerEvents(new StrudPurchaseSoundListener(this), this); getServer().getPluginManager().registerEvents(new StrudOrdersAndAhRevamp(this), this);/' "$MAIN_FILE"
+          sed -i 's/public void onEnable() {/public void onEnable() { getServer().getPluginManager().registerEvents(new StrudPurchaseSoundListener(this), this); getServer().getPluginManager().registerEvents(new StrudOrdersAndAhRevamp(this), this); getServer().getPluginManager().registerEvents(new StrudBaltopDisplay(this), this);/' "$MAIN_FILE"
 
       - uses: gradle/actions/setup-gradle@v4
 
