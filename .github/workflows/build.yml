@@ -2336,6 +2336,85 @@ jobs:
 
           sed -i 's/public void onEnable() {/public void onEnable() { getServer().getPluginManager().registerEvents(new StrudPurchaseSoundListener(this), this); getServer().getPluginManager().registerEvents(new StrudOrdersAndAhRevamp(this), this); getServer().getPluginManager().registerEvents(new StrudBaltopDisplay(this), this);/' "$MAIN_FILE"
 
+          # Forward completed cash actions and order lifecycle details to StrudAudit when installed.
+          python3 - "$MAIN_FILE" << 'PY_STRUD_AUDIT'
+          """Run after build 36 generates its source and before its Gradle task. No external dependencies."""
+          from pathlib import Path
+          import re,sys
+          main=Path(sys.argv[1])
+          mod=main.with_name('StrudOrdersAndAhRevamp.java')
+          base=main.read_text(encoding='utf-8')
+          code=mod.read_text(encoding='utf-8')
+          package=re.search(r'(?m)^package\s+[\w.]+;',base).group()
+          hook=package+'''
+          import java.util.UUID;
+          import org.bukkit.Bukkit;
+          import org.bukkit.plugin.Plugin;
+
+          final class StrudAuditHook {
+              private static volatile long lastWarning;
+              static void send(String event,UUID first,UUID second,String item,int qty,long amount,String key,String note) {
+                  try {
+                      Plugin p=Bukkit.getPluginManager().getPlugin("StrudAudit");
+                      if(p==null||!p.isEnabled())return;
+                      p.getClass().getMethod("auditCash",String.class,UUID.class,UUID.class,String.class,int.class,long.class,String.class,String.class)
+                          .invoke(p,event,first,second,item,qty,amount,key,note);
+                  } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+                      long now=System.currentTimeMillis();
+                      if(now-lastWarning>60000){
+                          lastWarning=now;
+                          Bukkit.getLogger().warning("[StrudEconomy] Audit hook unavailable: "+e.getClass().getSimpleName());
+                      }
+                  }
+              }
+          }
+          '''
+          def after(src,marker,add,n=1):
+              if src.count(marker)!=n:raise ValueError('Different source, hook not applied: '+marker)
+              return src.replace(marker,marker+'\n        '+add)
+          if 'STRUD_AUDIT_V1' in base:raise ValueError('Hook already present')
+          pattern=r'(public\s+synchronized\s+void\s+setBalance\s*\(\s*(?:java\.util\.)?UUID\s+(\w+)\s*,\s*long\s+(\w+)\s*\)\s*\{)(\s*balances\.put\s*\([^;]+;\s*)\}'
+          m=re.search(pattern,base)
+          if not m:raise ValueError('Unrecognized balance setter. Review it before adding a hook.')
+          id=m[2]
+          replacement='public static final boolean STRUD_AUDIT_V1=true;\n    '+m[1]+f'''
+                  long auditBefore=getBalance({id});{m[4]}
+                  long auditAfter=getBalance({id});
+                  if(auditAfter!=auditBefore) StrudAuditHook.send("CASH",{id},null,"",0,auditAfter-auditBefore,"","Cash change from "+auditBefore+" to "+auditAfter);
+              }}'''
+          base=base[:m.start()]+replacement+base[m.end():]
+          if 'deposit(target.getUniqueId(), amount);' in base:
+              base=after(base,'deposit(target.getUniqueId(), amount);','StrudAuditHook.send("PAY",p.getUniqueId(),target.getUniqueId(),"",0,amount,"","Base pay · sender to recipient");')
+          if 'balances.remove(id);' in base:
+              base=after(base,'balances.remove(id);','StrudAuditHook.send("CASH",id,null,"",0,getBalance(id),"","Account reset · new balance");')
+          def append(marker,add,count=1):
+              global code
+              code=after(code,marker,add,count)
+          def order(event,o,qty,payment,note,other='null'):
+              return f'StrudAuditHook.send("{event}",{o}.buyer,{other},{o}.material.name(),{qty},{payment},"order-"+{o}.id+"-"+{o}.createdAt,"Order "+{o}.id+" · {note}");'
+          marker='depositMoney(target.getUniqueId(), amount);'
+          if code.count(marker)!=1:raise ValueError('Unexpected pay system')
+          code=code.replace(marker,'''long auditRecipientBefore=getBalance(target.getUniqueId());
+                      depositMoney(target.getUniqueId(), amount);
+                      if(getBalance(target.getUniqueId())-auditRecipientBefore==amount)
+                          StrudAuditHook.send("PAY",sender.getUniqueId(),target.getUniqueId(),"",0,amount,"","Payment · sender to recipient");''')
+          append('orders.put(order.id, order);',order('ORDER','order','qty','totalCost','cash reserved, unit price $"+priceEach+"'))
+          append('if (refund > 0) depositMoney(player.getUniqueId(), refund);',order('ORDER_CANCEL','o','o.remaining()','refund','cancellation, refund requested'))
+          append('o.expired = true;', 'if(o.remaining()>0) '+order('ORDER_EXPIRE','o','o.remaining()','0L','expired'),2)
+          append('int taken = collectIntoInventoryUpToFit(player, o);','if(taken>0) '+order('ORDER_COLLECT','o','taken','0L','inventory collection'),2)
+          append('totalShot[0] += stack.getAmount();',order('ORDER_COLLECT','order','stack.getAmount()','0L','shoot-out mode'))
+          for cash,what in [('pay','via AH'),('grossPay','via sell')]:
+              append('recordCompletedSale(mat, take, '+cash+', order.buyer, seller.getUniqueId());',order('ORDER_FILL','order','take',cash,'gross value '+what,'seller.getUniqueId()'))
+          append('recordCompletedSale(order.material, deliveredCount, grossPayout, order.buyer, deliverer.getUniqueId());',order('ORDER_FILL','order','deliveredCount','grossPayout','gross value, delivery','deliverer.getUniqueId()'),2)
+          append('recordCompletedSale(mat, qty, ref.totalPrice(), buyer.getUniqueId(), ref.sellerUuid());','StrudAuditHook.send("AUCTION_MATCH",buyer.getUniqueId(),ref.sellerUuid(),mat.name(),qty,ref.totalPrice(),"","AH buyer and seller · seller net $"+sellerNet);')
+          append('recordCompletedSale(active.material(), boughtQty, verifiedTotal, uuid, sellerUuid);','StrudAuditHook.send("AUCTION_MATCH",uuid,sellerUuid,active.material().name(),boughtQty,verifiedTotal,"","AH balance-delta observation from StrudEconomy");')
+          # Require all source anchors before writing anything.
+          main.with_name('StrudAuditHook.java').write_text(hook,encoding='utf-8')
+          main.write_text(base,encoding='utf-8')
+          mod.write_text(code,encoding='utf-8')
+          print("StrudAudit cash-only link added.")
+          PY_STRUD_AUDIT
+
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Run gradle build
