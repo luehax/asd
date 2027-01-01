@@ -2262,8 +2262,8 @@ jobs:
           cat << 'EOF_WORTH_PACKET' >> "$PKG_DIR/StrudWorthPacketLore.java"
 
           import io.netty.channel.Channel;
+          import io.netty.channel.ChannelDuplexHandler;
           import io.netty.channel.ChannelHandlerContext;
-          import io.netty.channel.ChannelOutboundHandlerAdapter;
           import io.netty.channel.ChannelPipeline;
           import io.netty.channel.ChannelPromise;
           import net.kyori.adventure.text.Component;
@@ -2278,8 +2278,11 @@ jobs:
           import org.bukkit.event.EventHandler;
           import org.bukkit.event.EventPriority;
           import org.bukkit.event.Listener;
+          import org.bukkit.event.inventory.ClickType;
+          import org.bukkit.event.inventory.InventoryClickEvent;
           import org.bukkit.event.inventory.InventoryCloseEvent;
           import org.bukkit.event.inventory.InventoryCreativeEvent;
+          import org.bukkit.event.inventory.InventoryDragEvent;
           import org.bukkit.event.inventory.InventoryOpenEvent;
           import org.bukkit.event.inventory.InventoryType;
           import org.bukkit.event.player.PlayerDropItemEvent;
@@ -2289,6 +2292,7 @@ jobs:
           import org.bukkit.event.server.PluginDisableEvent;
           import org.bukkit.inventory.Inventory;
           import org.bukkit.inventory.InventoryHolder;
+          import org.bukkit.inventory.InventoryView;
           import org.bukkit.inventory.ItemStack;
           import org.bukkit.inventory.meta.ItemMeta;
           import org.bukkit.plugin.Plugin;
@@ -2300,18 +2304,20 @@ jobs:
           import java.util.*;
           import java.util.concurrent.ConcurrentHashMap;
           import java.util.concurrent.atomic.AtomicBoolean;
+          import java.util.concurrent.atomic.AtomicLong;
 
           /**
-           * Zero-mutation, 100% stack-safe client-side packet worth lore interceptor (Paper 1.21.4 - 26.2+).
-           * Displays "~ $ 65", "~ $ 130", "~ $ 1K" (auto-scaled by stack size!) directly in item tooltips
-           * across player inventory, Creative, chests, Shulker Boxes (item + inside), /ec (StrudsEChest),
-           * /invsee, vaults, and /sell without ever mutating the real server-side ItemStack.
+           * Zero-mutation, 100% stack-safe, zero-desync client-side packet worth lore interceptor (Paper 1.21.4 - 26.2+).
+           * - Outbound: injects "~ $ X" tooltips without ever mutating real server ItemStacks.
+           * - Inbound: reconciles client HashedStack LORE hashes in ServerboundContainerClickPacket back to real server
+           *   LORE hashes so AbstractContainerMenu never triggers false resyncs or ghost cursor/slot clones in ANY GUI!
            */
           public class StrudWorthPacketLore implements Listener {
 
               private static final String HANDLER_NAME = "strud_worth_lore_v1";
               private static final TextColor NEON_GREEN = TextColor.color(0x00FF00);
               private static final Object DROP_PACKET = new Object();
+              private static final Object NO_ORIGINAL_LORE = new Object();
 
               private record OpenMenuState(Inventory inv, int skipFromSlot, int topSize, boolean filterNamedGuiPanes) {}
 
@@ -2319,7 +2325,10 @@ jobs:
               private final StrudOrdersAndAhRevamp revamp;
               private final ConcurrentHashMap<UUID, OpenMenuState> openMenus = new ConcurrentHashMap<>();
               private final ConcurrentHashMap<UUID, Channel> injectedChannels = new ConcurrentHashMap<>();
+              private final ConcurrentHashMap<UUID, AtomicLong> clickSeqMap = new ConcurrentHashMap<>();
+              private final ConcurrentHashMap<Integer, Object> decoratedToOriginalLoreHash = new ConcurrentHashMap<>();
               private final AtomicBoolean loggedRuntimeError = new AtomicBoolean(false);
+              private final AtomicBoolean loggedInboundError = new AtomicBoolean(false);
 
               // Cached NMS / CraftBukkit reflection handles (initialized ONCE, fail-open if unavailable)
               private boolean hooksReady = false;
@@ -2369,6 +2378,29 @@ jobs:
               private Class<?> systemChatClass;
               private Method systemChatGetContent, systemChatGetOverlay;
               private Field systemChatContentField, systemChatOverlayField;
+
+              // Inbound ServerboundContainerClickPacket + HashedStack/HashedPatchMap reflection (eliminates ghost cursor/slot desync!)
+              private boolean inboundHashSyncReady = false;
+              private volatile Object serverHashGenerator = null;
+              private Object dataComponentLore = null;
+              private Class<?> hashGeneratorClass;
+              private Class<?> hashedStackClass;
+              private Method hashedStackCreateMethod;
+              private Class<?> hashedActualItemClass;
+              private Constructor<?> hashedActualItemCtor;
+              private Method[] hashedActualItemAccessors;
+              private int hashedActualPatchIdx = -1;
+              private Class<?> hashedPatchMapClass;
+              private Constructor<?> hashedPatchMapCtor;
+              private Method[] hashedPatchMapAccessors;
+              private int hashedPatchAddedIdx = -1;
+              private int hashedPatchRemovedIdx = -1;
+              private Class<?> serverboundClickClass;
+              private Constructor<?> serverboundClickCtor;
+              private Method[] serverboundClickAccessors;
+              private int serverboundClickChangedIdx = -1;
+              private int serverboundClickCarriedIdx = -1;
+              private Constructor<?> int2ObjectOpenHashMapCtor;
 
               public StrudWorthPacketLore(Plugin plugin, StrudOrdersAndAhRevamp revamp) {
                   this.plugin = plugin;
@@ -2564,9 +2596,13 @@ jobs:
                           systemChatClass = null;
                       }
 
+                      // 8. Inbound ServerboundContainerClickPacket + HashedStack/HashedPatchMap reflection (1.21.5 - 26.2+)
+                      initInboundHashSyncHooks();
+
                       hooksReady = (setSlotCtor != null && setContentCtor != null);
                       if (hooksReady) {
-                          plugin.getLogger().info("[StrudEconomy] Client-side packet worth tooltips enabled (stack-safe, zero item mutation).");
+                          plugin.getLogger().info("[StrudEconomy] Client-side packet worth tooltips enabled (stack-safe, zero item mutation"
+                                  + (inboundHashSyncReady ? ", zero-ghost HashedStack sync active)." : ")."));
                       } else {
                           plugin.getLogger().warning("[StrudEconomy] Packet worth tooltips disabled: matching packet constructors not found.");
                       }
@@ -2574,6 +2610,230 @@ jobs:
                       hooksReady = false;
                       plugin.getLogger().warning("[StrudEconomy] Packet worth tooltips disabled (fail-open): " + t.getClass().getSimpleName() + ": " + t.getMessage());
                   }
+              }
+
+              private void initInboundHashSyncHooks() {
+                  try {
+                      Class<?> dataComponentsClass = Class.forName("net.minecraft.core.component.DataComponents");
+                      Field loreField = dataComponentsClass.getField("LORE");
+                      dataComponentLore = loreField.get(null);
+
+                      hashedStackClass = Class.forName("net.minecraft.network.HashedStack");
+                      hashedActualItemClass = Class.forName("net.minecraft.network.HashedStack$ActualItem");
+                      hashedPatchMapClass = Class.forName("net.minecraft.network.HashedPatchMap");
+                      hashGeneratorClass = Class.forName("net.minecraft.network.HashedPatchMap$HashGenerator");
+                      hashedStackCreateMethod = hashedStackClass.getMethod("create", nmsItemStackClass, hashGeneratorClass);
+                      hashedStackCreateMethod.setAccessible(true);
+
+                      if (hashedPatchMapClass.isRecord()) {
+                          RecordComponent[] rc = hashedPatchMapClass.getRecordComponents();
+                          Class<?>[] pt = new Class<?>[rc.length];
+                          hashedPatchMapAccessors = new Method[rc.length];
+                          for (int i = 0; i < rc.length; i++) {
+                              pt[i] = rc[i].getType();
+                              hashedPatchMapAccessors[i] = rc[i].getAccessor();
+                              hashedPatchMapAccessors[i].setAccessible(true);
+                              if (Map.class.isAssignableFrom(pt[i])) hashedPatchAddedIdx = i;
+                              else if (Set.class.isAssignableFrom(pt[i])) hashedPatchRemovedIdx = i;
+                          }
+                          hashedPatchMapCtor = hashedPatchMapClass.getDeclaredConstructor(pt);
+                          hashedPatchMapCtor.setAccessible(true);
+                      }
+
+                      if (hashedActualItemClass.isRecord()) {
+                          RecordComponent[] rc = hashedActualItemClass.getRecordComponents();
+                          Class<?>[] pt = new Class<?>[rc.length];
+                          hashedActualItemAccessors = new Method[rc.length];
+                          for (int i = 0; i < rc.length; i++) {
+                              pt[i] = rc[i].getType();
+                              hashedActualItemAccessors[i] = rc[i].getAccessor();
+                              hashedActualItemAccessors[i].setAccessible(true);
+                              if (hashedPatchMapClass.isAssignableFrom(pt[i])) hashedActualPatchIdx = i;
+                          }
+                          hashedActualItemCtor = hashedActualItemClass.getDeclaredConstructor(pt);
+                          hashedActualItemCtor.setAccessible(true);
+                      }
+
+                      serverboundClickClass = Class.forName("net.minecraft.network.protocol.game.ServerboundContainerClickPacket");
+                      if (serverboundClickClass.isRecord()) {
+                          RecordComponent[] rc = serverboundClickClass.getRecordComponents();
+                          Class<?>[] pt = new Class<?>[rc.length];
+                          serverboundClickAccessors = new Method[rc.length];
+                          for (int i = 0; i < rc.length; i++) {
+                              pt[i] = rc[i].getType();
+                              serverboundClickAccessors[i] = rc[i].getAccessor();
+                              serverboundClickAccessors[i].setAccessible(true);
+                              if (Map.class.isAssignableFrom(pt[i])) serverboundClickChangedIdx = i;
+                              else if (hashedStackClass.isAssignableFrom(pt[i])) serverboundClickCarriedIdx = i;
+                          }
+                          serverboundClickCtor = serverboundClickClass.getDeclaredConstructor(pt);
+                          serverboundClickCtor.setAccessible(true);
+                      }
+
+                      Class<?> int2ObjMapCls = Class.forName("it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap");
+                      int2ObjectOpenHashMapCtor = int2ObjMapCls.getDeclaredConstructor();
+                      int2ObjectOpenHashMapCtor.setAccessible(true);
+
+                      inboundHashSyncReady = (dataComponentLore != null
+                              && hashedStackCreateMethod != null
+                              && hashedPatchMapCtor != null && hashedPatchAddedIdx >= 0 && hashedPatchRemovedIdx >= 0
+                              && hashedActualItemCtor != null && hashedActualPatchIdx >= 0
+                              && serverboundClickCtor != null && serverboundClickChangedIdx >= 0 && serverboundClickCarriedIdx >= 0
+                              && int2ObjectOpenHashMapCtor != null);
+                  } catch (Throwable ignored) {
+                      inboundHashSyncReady = false;
+                  }
+              }
+
+              private void ensureHashGenerator(Player player) {
+                  if (!inboundHashSyncReady || serverHashGenerator != null || player == null) return;
+                  try {
+                      Object handle = player.getClass().getMethod("getHandle").invoke(player);
+                      if (handle == null) return;
+
+                      // Path 1: direct field on ServerPlayer (e.g., hashOpsGenerator)
+                      Object found = findFirstFieldByAssignable(handle, hashGeneratorClass);
+                      if (found != null) { serverHashGenerator = found; return; }
+
+                      // Path 2: via ServerPlayer.containerSynchronizer -> createSlot() -> RemoteSlot.Synchronized.hasher
+                      Object syncObj = findFieldValueByNameOrType(handle, "containerSynchronizer", "ContainerSynchronizer");
+                      if (syncObj != null) {
+                          found = findFirstFieldByAssignable(syncObj, hashGeneratorClass);
+                          if (found != null) { serverHashGenerator = found; return; }
+                          Method createSlot = findMethod(syncObj.getClass(), "createSlot");
+                          if (createSlot != null) {
+                              Object remoteSlot = createSlot.invoke(syncObj);
+                              if (remoteSlot != null) {
+                                  found = findFirstFieldByAssignable(remoteSlot, hashGeneratorClass);
+                                  if (found != null) { serverHashGenerator = found; return; }
+                              }
+                          }
+                      }
+
+                      // Path 3: via inventoryMenu.remoteCarried -> hasher
+                      Object invMenu = findFieldValueByNameOrType(handle, "inventoryMenu", "InventoryMenu");
+                      if (invMenu != null) {
+                          Object remoteCarried = findFieldValueByNameOrType(invMenu, "remoteCarried", "RemoteSlot");
+                          if (remoteCarried != null) {
+                              found = findFirstFieldByAssignable(remoteCarried, hashGeneratorClass);
+                              if (found != null) { serverHashGenerator = found; return; }
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+              }
+
+              private Object findFirstFieldByAssignable(Object obj, Class<?> targetType) {
+                  if (obj == null || targetType == null) return null;
+                  Class<?> cur = obj.getClass();
+                  while (cur != null && cur != Object.class) {
+                      for (Field f : cur.getDeclaredFields()) {
+                          if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                          if (targetType.isAssignableFrom(f.getType())) {
+                              try {
+                                  f.setAccessible(true);
+                                  Object v = f.get(obj);
+                                  if (v != null) return v;
+                              } catch (Throwable ignored) {}
+                          }
+                      }
+                      cur = cur.getSuperclass();
+                  }
+                  return null;
+              }
+
+              private Integer extractLoreHashFromNms(Object nmsItem) {
+                  Object gen = serverHashGenerator;
+                  if (!inboundHashSyncReady || gen == null || nmsItem == null) return null;
+                  try {
+                      if ((boolean) nmsIsEmptyMethod.invoke(nmsItem)) return null;
+                      Object hashed = hashedStackCreateMethod.invoke(null, nmsItem, gen);
+                      if (hashed == null || !hashedActualItemClass.isInstance(hashed)) return null;
+                      Object patchMap = hashedActualItemAccessors[hashedActualPatchIdx].invoke(hashed);
+                      if (patchMap == null) return null;
+                      @SuppressWarnings("unchecked")
+                      Map<Object, Integer> added = (Map<Object, Integer>) hashedPatchMapAccessors[hashedPatchAddedIdx].invoke(patchMap);
+                      if (added == null) return null;
+                      return added.get(dataComponentLore);
+                  } catch (Throwable ignored) {
+                      return null;
+                  }
+              }
+
+              private Object reconcileHashedStack(Object hashedStack) throws Throwable {
+                  if (hashedStack == null || !hashedActualItemClass.isInstance(hashedStack)) return hashedStack;
+                  Object patchMap = hashedActualItemAccessors[hashedActualPatchIdx].invoke(hashedStack);
+                  if (patchMap == null) return hashedStack;
+                  @SuppressWarnings("unchecked")
+                  Map<Object, Integer> added = (Map<Object, Integer>) hashedPatchMapAccessors[hashedPatchAddedIdx].invoke(patchMap);
+                  if (added == null || added.isEmpty()) return hashedStack;
+
+                  Integer clientLoreHash = added.get(dataComponentLore);
+                  if (clientLoreHash == null) return hashedStack;
+
+                  Object origLore = decoratedToOriginalLoreHash.get(clientLoreHash);
+                  if (origLore == null) return hashedStack;
+
+                  Map<Object, Integer> fixedAdded = new HashMap<>(added);
+                  if (origLore == NO_ORIGINAL_LORE) {
+                      fixedAdded.remove(dataComponentLore);
+                  } else if (origLore instanceof Integer origInt) {
+                      fixedAdded.put(dataComponentLore, origInt);
+                  } else {
+                      return hashedStack;
+                  }
+
+                  Object[] patchArgs = new Object[hashedPatchMapAccessors.length];
+                  for (int i = 0; i < patchArgs.length; i++) {
+                      patchArgs[i] = (i == hashedPatchAddedIdx) ? fixedAdded : hashedPatchMapAccessors[i].invoke(patchMap);
+                  }
+                  Object fixedPatch = hashedPatchMapCtor.newInstance(patchArgs);
+
+                  Object[] itemArgs = new Object[hashedActualItemAccessors.length];
+                  for (int i = 0; i < itemArgs.length; i++) {
+                      itemArgs[i] = (i == hashedActualPatchIdx) ? fixedPatch : hashedActualItemAccessors[i].invoke(hashedStack);
+                  }
+                  return hashedActualItemCtor.newInstance(itemArgs);
+              }
+
+              private Object interceptInboundPacket(Object msg) throws Throwable {
+                  if (!inboundHashSyncReady || !serverboundClickClass.isInstance(msg) || decoratedToOriginalLoreHash.isEmpty()) {
+                      return msg;
+                  }
+
+                  @SuppressWarnings("unchecked")
+                  Map<Integer, Object> origChanged = (Map<Integer, Object>) serverboundClickAccessors[serverboundClickChangedIdx].invoke(msg);
+                  Object origCarried = serverboundClickAccessors[serverboundClickCarriedIdx].invoke(msg);
+
+                  boolean anyChanged = false;
+                  Object newCarried = reconcileHashedStack(origCarried);
+                  if (newCarried != origCarried) anyChanged = true;
+
+                  Object newChangedMap = origChanged;
+                  if (origChanged != null && !origChanged.isEmpty()) {
+                      boolean mapModified = false;
+                      @SuppressWarnings("unchecked")
+                      Map<Integer, Object> rebuilt = (Map<Integer, Object>) int2ObjectOpenHashMapCtor.newInstance();
+                      for (Map.Entry<Integer, Object> e : origChanged.entrySet()) {
+                          Object origVal = e.getValue();
+                          Object fixedVal = reconcileHashedStack(origVal);
+                          if (fixedVal != origVal) mapModified = true;
+                          rebuilt.put(e.getKey(), fixedVal);
+                      }
+                      if (mapModified) {
+                          newChangedMap = rebuilt;
+                          anyChanged = true;
+                      }
+                  }
+
+                  if (!anyChanged) return msg;
+
+                  Object[] args = new Object[serverboundClickAccessors.length];
+                  for (int i = 0; i < args.length; i++) {
+                      if (i == serverboundClickChangedIdx) args[i] = newChangedMap;
+                      else if (i == serverboundClickCarriedIdx) args[i] = newCarried;
+                      else args[i] = serverboundClickAccessors[i].invoke(msg);
+                  }
+                  return serverboundClickCtor.newInstance(args);
               }
 
               private Constructor<?> findConstructor(Class<?> cls, Class<?>... params) {
@@ -2647,19 +2907,40 @@ jobs:
                   return null;
               }
 
-              private int nextInventoryMenuStateId(Player player) {
+              // Read-only containerId & stateId from player's active containerMenu (NEVER mutates/increments stateId!)
+              private int[] readActiveContainerIdAndStateId(Player player) {
                   try {
                       Object handle = player.getClass().getMethod("getHandle").invoke(player);
-                      if (handle == null) return 0;
-                      Object invMenu = findFieldValueByNameOrType(handle, "inventoryMenu", "InventoryMenu");
-                      if (invMenu == null) return 0;
-                      Method inc = findMethod(invMenu.getClass(), "incrementStateId", "getStateId");
-                      if (inc != null) {
-                          Object res = inc.invoke(invMenu);
-                          if (res instanceof Number n) return n.intValue();
+                      if (handle == null) return new int[]{0, 0};
+                      Object menu = findFieldValueByNameOrType(handle, "containerMenu", "AbstractContainerMenu");
+                      if (menu == null) return new int[]{0, 0};
+                      int containerId = 0;
+                      try {
+                          Field f = findDeclaredFieldUpHierarchy(menu.getClass(), "containerId");
+                          if (f != null) containerId = f.getInt(menu);
+                      } catch (Throwable ignored) {}
+                      int stateId = 0;
+                      Method getState = findMethod(menu.getClass(), "getStateId");
+                      if (getState != null) {
+                          Object res = getState.invoke(menu);
+                          if (res instanceof Number n) stateId = n.intValue();
                       }
+                      return new int[]{containerId, stateId};
                   } catch (Throwable ignored) {}
-                  return 0;
+                  return new int[]{0, 0};
+              }
+
+              private Field findDeclaredFieldUpHierarchy(Class<?> cls, String name) {
+                  Class<?> cur = cls;
+                  while (cur != null && cur != Object.class) {
+                      try {
+                          Field f = cur.getDeclaredField(name);
+                          f.setAccessible(true);
+                          return f;
+                      } catch (Throwable ignored) {}
+                      cur = cur.getSuperclass();
+                  }
+                  return null;
               }
 
               private Object findFieldValueByNameOrType(Object obj, String preferredName, String simpleTypeSuffix) {
@@ -2691,6 +2972,7 @@ jobs:
 
               private void injectPlayer(Player player) {
                   if (!hooksReady || player == null) return;
+                  ensureHashGenerator(player);
                   Channel channel = extractPlayerChannel(player);
                   if (channel == null || !channel.isActive()) return;
 
@@ -2703,7 +2985,23 @@ jobs:
                           if (pipeline.get(HANDLER_NAME) != null) {
                               pipeline.remove(HANDLER_NAME);
                           }
-                          ChannelOutboundHandlerAdapter handler = new ChannelOutboundHandlerAdapter() {
+                          ChannelDuplexHandler handler = new ChannelDuplexHandler() {
+                              @Override
+                              public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+                                  Object in = msg;
+                                  if (msg != null && inboundHashSyncReady) {
+                                      try {
+                                          in = interceptInboundPacket(msg);
+                                      } catch (Throwable t) {
+                                          if (loggedInboundError.compareAndSet(false, true)) {
+                                              plugin.getLogger().warning("[StrudEconomy] Inbound HashedStack pass-through error: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+                                          }
+                                          in = msg; // Always fail-open — never kick or drop inbound packets!
+                                      }
+                                  }
+                                  super.channelRead(ctx, in);
+                              }
+
                               @Override
                               public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
                                   Object out = msg;
@@ -2735,6 +3033,7 @@ jobs:
 
               private void uninjectPlayer(UUID uuid) {
                   openMenus.remove(uuid);
+                  clickSeqMap.remove(uuid);
                   Channel channel = injectedChannels.remove(uuid);
                   if (channel == null) return;
                   try {
@@ -2875,7 +3174,6 @@ jobs:
               private static boolean isLegacyHeldWorthActionBar(String raw) {
                   if (raw == null || raw.isEmpty()) return false;
                   String t = raw.trim();
-                  // Matches "Diamond Sword - $743 each", "Netherite Sword - $375.73K each | stack ...", etc.
                   return t.contains(" - $") && (t.endsWith(" each") || t.contains(" each |") || t.contains(" each ("));
               }
 
@@ -2962,10 +3260,22 @@ jobs:
                   lore.add(worthLine);
                   meta.lore(lore);
                   bukkit.setItemMeta(meta);
-                  return asNmsCopyMethod.invoke(null, bukkit);
+                  Object decoratedNms = asNmsCopyMethod.invoke(null, bukkit);
+
+                  // Record exact LORE component hash mapping so inbound ServerboundContainerClickPacket matches server ItemStack!
+                  if (inboundHashSyncReady && serverHashGenerator != null && decoratedNms != null) {
+                      Integer decLoreHash = extractLoreHashFromNms(decoratedNms);
+                      if (decLoreHash != null) {
+                          Integer origLoreHash = extractLoreHashFromNms(nmsItem);
+                          if (decoratedToOriginalLoreHash.size() > 8192) {
+                              decoratedToOriginalLoreHash.clear();
+                          }
+                          decoratedToOriginalLoreHash.put(decLoreHash, origLoreHash != null ? origLoreHash : NO_ORIGINAL_LORE);
+                      }
+                  }
+                  return decoratedNms;
               }
 
-              // Matches exact DonutSMP compact tooltip formatting: 65 -> "65", 130 -> "130", 1040 -> "1K", 1500 -> "1.5K", 375730 -> "375.7K"
               private static String formatCompactWorth(long amount) {
                   if (amount >= 1_000_000_000_000L) return trimOneDecimal(amount / 1_000_000_000_000.0) + "T";
                   if (amount >= 1_000_000_000L) return trimOneDecimal(amount / 1_000_000_000.0) + "B";
@@ -2979,7 +3289,16 @@ jobs:
                   return s.endsWith(".0") ? s.substring(0, s.length() - 2) : s;
               }
 
-              // ==================== LIFECYCLE, MENU TRACKING & CREATIVE ANTI-BAKE GUARD ====================
+              private long bumpClickSeq(UUID uuid) {
+                  return clickSeqMap.computeIfAbsent(uuid, k -> new AtomicLong()).incrementAndGet();
+              }
+
+              private long getClickSeq(UUID uuid) {
+                  AtomicLong a = clickSeqMap.get(uuid);
+                  return a != null ? a.get() : 0L;
+              }
+
+              // ==================== LIFECYCLE, MENU TRACKING, SPLIT/MERGE SYNC & CREATIVE GUARD ====================
 
               @EventHandler(priority = EventPriority.LOWEST)
               public void onJoin(PlayerJoinEvent event) {
@@ -3017,39 +3336,156 @@ jobs:
                   return -1;
               }
 
-              private void pushSinglePlayerSlotPacket(Player player, int bukkitSlot, ItemStack stack) {
-                  if (!hooksReady || player == null || !player.isOnline() || stack == null || stack.getType().isAir()) return;
+              private void sendPacketDirect(Player player, Object packet) {
+                  if (packet == null || player == null || !player.isOnline()) return;
                   Channel ch = injectedChannels.get(player.getUniqueId());
                   if (ch == null || !ch.isActive()) {
                       injectPlayer(player);
                       ch = injectedChannels.get(player.getUniqueId());
                   }
                   if (ch == null || !ch.isActive()) return;
+                  final Channel targetCh = ch;
+                  targetCh.eventLoop().execute(() -> {
+                      try {
+                          if (targetCh.isActive()) {
+                              targetCh.writeAndFlush(packet);
+                          }
+                      } catch (Throwable ignored) {}
+                  });
+              }
+
+              private void pushContainerSlotPacketReadOnly(Player player, int rawSlot, ItemStack stack) {
+                  if (!hooksReady || setSlotCtor == null || player == null || !player.isOnline() || stack == null || stack.getType().isAir()) return;
+                  try {
+                      int[] ids = readActiveContainerIdAndStateId(player);
+                      Object nms = asNmsCopyMethod.invoke(null, stack);
+                      Object pkt = setSlotCtor.newInstance(ids[0], ids[1], rawSlot, nms);
+                      sendPacketDirect(player, pkt);
+                  } catch (Throwable ignored) {}
+              }
+
+              private void pushCursorPacket(Player player, ItemStack stack) {
+                  if (!hooksReady || setCursorCtor == null || player == null || !player.isOnline() || stack == null || stack.getType().isAir()) return;
                   try {
                       Object nms = asNmsCopyMethod.invoke(null, stack);
-                      List<Object> packets = new ArrayList<>(2);
-                      int menuSlot = bukkitSlotToMenuSlot(bukkitSlot);
-                      if (setSlotCtor != null && menuSlot >= 0) {
-                          int stateId = nextInventoryMenuStateId(player);
-                          packets.add(setSlotCtor.newInstance(0, stateId, menuSlot, nms));
-                      }
-                      if (setPlayerInvCtor != null && bukkitSlot >= 0 && bukkitSlot <= 40) {
-                          packets.add(setPlayerInvCtor.newInstance(bukkitSlot, nms));
-                      }
-                      if (!packets.isEmpty()) {
-                          final Channel targetCh = ch;
-                          targetCh.eventLoop().execute(() -> {
-                              try {
-                                  if (targetCh.isActive()) {
-                                      for (Object pkt : packets) {
-                                          targetCh.write(pkt);
-                                      }
-                                      targetCh.flush();
-                                  }
-                              } catch (Throwable ignored) {}
-                          });
-                      }
+                      Object pkt = setCursorCtor.newInstance(nms);
+                      sendPacketDirect(player, pkt);
                   } catch (Throwable ignored) {}
+              }
+
+              private void pushSingleCreativePlayerSlotPacket(Player player, int bukkitSlot, ItemStack stack) {
+                  if (!hooksReady || player == null || !player.isOnline() || stack == null || stack.getType().isAir()) return;
+                  try {
+                      Object nms = asNmsCopyMethod.invoke(null, stack);
+                      Object pkt = null;
+                      if (setPlayerInvCtor != null && bukkitSlot >= 0 && bukkitSlot <= 40) {
+                          pkt = setPlayerInvCtor.newInstance(bukkitSlot, nms);
+                      } else if (setSlotCtor != null) {
+                          int menuSlot = bukkitSlotToMenuSlot(bukkitSlot);
+                          if (menuSlot >= 0) {
+                              int[] ids = readActiveContainerIdAndStateId(player);
+                              pkt = setSlotCtor.newInstance(0, ids[1], menuSlot, nms);
+                          }
+                      }
+                      if (pkt != null) sendPacketDirect(player, pkt);
+                  } catch (Throwable ignored) {}
+              }
+
+              // Refresh worth tooltip ONLY when stack size actually changes (split/merge/shift/drag), never causing ghost cursors!
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onSurvivalClickStackResizeSync(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player player)) return;
+                  if (player.getGameMode() == GameMode.CREATIVE) return;
+                  long seq = bumpClickSeq(player.getUniqueId());
+                  if (!inboundHashSyncReady) return;
+
+                  ClickType ct = event.getClick();
+                  ItemStack curBefore = event.getCursor();
+                  ItemStack slotBefore = event.getCurrentItem();
+                  boolean sameTypeMerge = curBefore != null && !curBefore.getType().isAir()
+                          && slotBefore != null && !slotBefore.getType().isAir()
+                          && curBefore.getType() == slotBefore.getType();
+                  boolean amountMayChange = event.isRightClick()
+                          || ct == ClickType.DOUBLE_CLICK
+                          || event.isShiftClick()
+                          || sameTypeMerge;
+                  if (!amountMayChange) return;
+
+                  InventoryView view = event.getView();
+                  Inventory topInv = view.getTopInventory();
+                  int rawSlot = event.getRawSlot();
+                  Material focusMat = (slotBefore != null && !slotBefore.getType().isAir())
+                          ? slotBefore.getType()
+                          : (curBefore != null ? curBefore.getType() : null);
+
+                  Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                      if (!player.isOnline()) return;
+                      InventoryView liveView = player.getOpenInventory();
+                      if (liveView.getTopInventory() != topInv) return;
+
+                      if (ct == ClickType.SHIFT_LEFT || ct == ClickType.SHIFT_RIGHT || ct == ClickType.DOUBLE_CLICK) {
+                          if (focusMat == null || focusMat.isAir()) return;
+                          int totalSlots = liveView.countSlots();
+                          OpenMenuState state = openMenus.get(player.getUniqueId());
+                          for (int i = 0; i < totalSlots; i++) {
+                              if (state != null && state.skipFromSlot() >= 0 && i >= state.skipFromSlot() && i < state.topSize()) continue;
+                              ItemStack is = liveView.getItem(i);
+                              if (is != null && is.getType() == focusMat && is.getAmount() > 0) {
+                                  pushContainerSlotPacketReadOnly(player, i, is);
+                              }
+                          }
+                      } else if (rawSlot >= 0 && rawSlot < liveView.countSlots()) {
+                          OpenMenuState state = openMenus.get(player.getUniqueId());
+                          if (state == null || state.skipFromSlot() < 0 || rawSlot < state.skipFromSlot() || rawSlot >= state.topSize()) {
+                              ItemStack live = liveView.getItem(rawSlot);
+                              if (live != null && !live.getType().isAir() && live.getAmount() > 0) {
+                                  pushContainerSlotPacketReadOnly(player, rawSlot, live);
+                              }
+                          }
+                      }
+                  }, 1L);
+
+                  // Update cursor tooltip ONLY if the player stopped clicking for 4 ticks (200ms) and still holds an item!
+                  Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                      if (!player.isOnline() || getClickSeq(player.getUniqueId()) != seq) return;
+                      ItemStack liveCur = player.getItemOnCursor();
+                      if (liveCur != null && !liveCur.getType().isAir() && liveCur.getAmount() > 0) {
+                          pushCursorPacket(player, liveCur);
+                      }
+                  }, 4L);
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onSurvivalDragStackResizeSync(InventoryDragEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player player)) return;
+                  if (player.getGameMode() == GameMode.CREATIVE) return;
+                  long seq = bumpClickSeq(player.getUniqueId());
+                  if (!inboundHashSyncReady) return;
+
+                  Inventory topInv = event.getView().getTopInventory();
+                  Set<Integer> rawSlots = new LinkedHashSet<>(event.getRawSlots());
+                  Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                      if (!player.isOnline()) return;
+                      InventoryView liveView = player.getOpenInventory();
+                      if (liveView.getTopInventory() != topInv) return;
+                      OpenMenuState state = openMenus.get(player.getUniqueId());
+                      for (int rSlot : rawSlots) {
+                          if (rSlot < 0 || rSlot >= liveView.countSlots()) continue;
+                          if (state != null && state.skipFromSlot() >= 0 && rSlot >= state.skipFromSlot() && rSlot < state.topSize()) continue;
+                          ItemStack live = liveView.getItem(rSlot);
+                          if (live != null && !live.getType().isAir() && live.getAmount() > 0) {
+                              pushContainerSlotPacketReadOnly(player, rSlot, live);
+                          }
+                      }
+                  }, 1L);
+
+                  Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                      if (!player.isOnline() || getClickSeq(player.getUniqueId()) != seq) return;
+                      ItemStack liveCur = player.getItemOnCursor();
+                      if (liveCur != null && !liveCur.getType().isAir() && liveCur.getAmount() > 0) {
+                          pushCursorPacket(player, liveCur);
+                      }
+                  }, 4L);
               }
 
               private OpenMenuState classifyOpenInventory(InventoryOpenEvent event) {
@@ -3123,6 +3559,7 @@ jobs:
               @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
               public void onInventoryOpenEarly(InventoryOpenEvent event) {
                   if (!(event.getPlayer() instanceof Player player)) return;
+                  ensureHashGenerator(player);
                   openMenus.put(player.getUniqueId(), classifyOpenInventory(event));
               }
 
@@ -3142,6 +3579,7 @@ jobs:
               @EventHandler(priority = EventPriority.MONITOR)
               public void onInventoryClose(InventoryCloseEvent event) {
                   if (!(event.getPlayer() instanceof Player player)) return;
+                  bumpClickSeq(player.getUniqueId());
                   OpenMenuState cur = openMenus.get(player.getUniqueId());
                   if (cur != null && cur.inv() == event.getInventory()) {
                       openMenus.remove(player.getUniqueId(), cur);
@@ -3160,11 +3598,17 @@ jobs:
                   }
               }
 
-              // Push single-slot worth packets back to Creative players whenever they grab/place/hotkey/middle-click items in Creative!
+              // Push a single safe slot packet back to Creative players ONLY when placing a non-air item (never resurrects picked-up items or desyncs stateId!)
               @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
               public void onCreativeSlotSync(InventoryCreativeEvent event) {
                   if (!(event.getWhoClicked() instanceof Player player)) return;
                   if (player.getGameMode() != GameMode.CREATIVE) return;
+                  long seq = bumpClickSeq(player.getUniqueId());
+
+                  ItemStack placed = event.getCursor();
+                  if (placed == null || placed.getType().isAir() || placed.getAmount() <= 0) return;
+                  Material placedMat = placed.getType();
+                  int placedAmt = placed.getAmount();
 
                   Set<Integer> slotsToSync = new LinkedHashSet<>();
                   int s = event.getSlot();
@@ -3175,26 +3619,25 @@ jobs:
                   if (hotbarBtn >= 0 && hotbarBtn <= 8) slotsToSync.add(hotbarBtn);
                   if (slotsToSync.isEmpty()) return;
 
-                  Runnable syncTask = () -> {
-                      if (!player.isOnline()) return;
+                  Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                      if (!player.isOnline() || getClickSeq(player.getUniqueId()) != seq) return;
                       for (int bukkitSlot : slotsToSync) {
                           ItemStack live = player.getInventory().getItem(bukkitSlot);
-                          if (live == null || live.getType().isAir()) continue;
+                          if (live == null || live.getType() != placedMat || live.getAmount() != placedAmt) continue;
                           ItemStack cleaned = revamp.stripHoverWorthLoreIfNeeded(live);
                           if (cleaned != null) {
                               player.getInventory().setItem(bukkitSlot, cleaned);
                               live = cleaned;
                           }
-                          pushSinglePlayerSlotPacket(player, bukkitSlot, live);
+                          pushSingleCreativePlayerSlotPacket(player, bukkitSlot, live);
                       }
-                  };
-                  Bukkit.getScheduler().runTaskLater(plugin, syncTask, 1L);
-                  Bukkit.getScheduler().runTaskLater(plugin, syncTask, 3L);
+                  }, 1L);
               }
 
               @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
               public void onGameModeChange(PlayerGameModeChangeEvent event) {
                   Player p = event.getPlayer();
+                  bumpClickSeq(p.getUniqueId());
                   Bukkit.getScheduler().runTaskLater(plugin, () -> {
                       if (!p.isOnline()) return;
                       revamp.cleanPlayerInventoryWorthLore(p);
@@ -3221,6 +3664,8 @@ jobs:
                           uninjectPlayer(uid);
                       }
                       openMenus.clear();
+                      clickSeqMap.clear();
+                      decoratedToOriginalLoreHash.clear();
                   }
               }
           }
